@@ -46,6 +46,23 @@ function readFloatShellBridge(): FloatShellBridge | null {
     return bridge ?? null;
 }
 
+async function resolveFloatShellBridge(): Promise<FloatShellBridge | null> {
+    let bridge = readFloatShellBridge();
+    if (bridge && (typeof bridge.saveBase64File === "function" || typeof bridge.beginChunkedFile === "function")) {
+        return bridge;
+    }
+    if (typeof navigator !== "undefined" && navigator.userAgent && navigator.userAgent.includes(FLOAT_SHELL_UA_MARK)) {
+        for (let i = 0; i < 5; i++) {
+            await new Promise(r => setTimeout(r, 80));
+            bridge = readFloatShellBridge();
+            if (bridge && (typeof bridge.saveBase64File === "function" || typeof bridge.beginChunkedFile === "function")) {
+                return bridge;
+            }
+        }
+    }
+    return bridge;
+}
+
 /** 是否运行在 android-shell 壳内（普通浏览器/iOS 均为 false）。 */
 export function isFloatShell(): boolean {
     return readFloatShellBridge() !== null;
@@ -176,7 +193,7 @@ async function downloadFileInternal(blob: Blob, filename: string, options: Downl
     }
 
     // 壳环境中 blob: + a[download] 通常无法落盘，必须使用原生桥；失败时不再假装浏览器兜底成功。
-    const shell = readFloatShellBridge();
+    const shell = await resolveFloatShellBridge();
     if (shell) {
         if (!shell.saveBase64File) {
             emitDownloadNotice("error", `${filename} 保存失败：当前 APK 没有文件保存能力，请更新到包含下载桥的版本。`);
