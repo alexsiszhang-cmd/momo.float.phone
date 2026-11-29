@@ -2636,17 +2636,10 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         }
     }.getOrNull()
 
-    /** 按扩展名猜 MIME，MediaStore 用；猜不中给通用二进制。 */
+    /** 按扩展名猜 MIME，MediaStore Downloads 库用；统一使用通用二进制或基础下载包，防止不同 ROM 拒收特定媒体/文本类型。 */
     private fun guessMimeType(fileName: String): String = when (fileName.substringAfterLast('.', "").lowercase()) {
         "json" -> "application/json"
         "zip" -> "application/zip"
-        "png" -> "image/png"
-        "jpg", "jpeg" -> "image/jpeg"
-        "gif" -> "image/gif"
-        "webp" -> "image/webp"
-        "mp3" -> "audio/mpeg"
-        "wav" -> "audio/wav"
-        "mp4" -> "video/mp4"
         else -> "application/octet-stream"
     }
 
