@@ -1133,7 +1133,7 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         webView.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 trustedShellUrl = url ?: trustedShellUrl
-                runCatching { view.evaluateJavascript(secureBridgeBootstrapScript(), null) }
+                view.evaluateJavascript(secureBridgeBootstrapScript(), null)
                 recoveryOverlay?.let { rootContainer.removeView(it) }
                 recoveryOverlay = null
             }
@@ -1145,7 +1145,6 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
 
             override fun onPageFinished(view: WebView, url: String?) {
                 super.onPageFinished(view, url)
-                runCatching { view.evaluateJavascript(secureBridgeBootstrapScript(), null) }
                 if (isTrustedShellOrigin(url)) {
                     trustedShellUrl = url
                     getSharedPreferences("float_startup_diagnostics", Context.MODE_PRIVATE)
