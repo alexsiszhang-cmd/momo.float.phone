@@ -2640,8 +2640,6 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
     private fun guessMimeType(fileName: String): String = when (fileName.substringAfterLast('.', "").lowercase()) {
         "json" -> "application/json"
         "zip" -> "application/zip"
-        "txt" -> "text/plain"
-        "md" -> "text/markdown"
         "png" -> "image/png"
         "jpg", "jpeg" -> "image/jpeg"
         "gif" -> "image/gif"

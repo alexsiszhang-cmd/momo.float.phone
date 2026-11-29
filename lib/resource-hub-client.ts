@@ -305,8 +305,9 @@ export async function fetchShareIndex(source: ResourceHubSource): Promise<ShareI
 export async function downloadResourceHubFile(source: ResourceHubSource, path: string): Promise<void> {
     const buffer = await fetchResourceHubBinary(source, path);
     const filename = stripAssetImageMark(path.split("/").pop() || "resource");
+    const mimeType = filename.endsWith(".txt") ? "text/plain;charset=utf-8" : filename.endsWith(".json") ? "application/json" : "application/octet-stream";
     const { downloadFile } = await import("./download-utils");
-    await downloadFile(new Blob([buffer]), filename);
+    await downloadFile(new Blob([buffer], { type: mimeType }), filename);
 }
 
 // ── 导入 ──
