@@ -40,8 +40,10 @@ function readFloatShellBridge(): FloatShellBridge | null {
     if (bridge && (typeof bridge.saveBase64File === "function" || typeof bridge.beginChunkedFile === "function")) {
         return bridge;
     }
-    if (!navigator.userAgent.includes(FLOAT_SHELL_UA_MARK)) return null;
-    return bridge ?? win.AndroidShell ?? win.NativeRealityBridge ?? null;
+    if (typeof navigator !== "undefined" && navigator.userAgent && navigator.userAgent.includes(FLOAT_SHELL_UA_MARK)) {
+        return bridge ?? win.AndroidShell ?? win.NativeRealityBridge ?? null;
+    }
+    return bridge ?? null;
 }
 
 /** 是否运行在 android-shell 壳内（普通浏览器/iOS 均为 false）。 */

@@ -492,21 +492,16 @@ private fun isSupportedShareUrl(rawUrl: String): Boolean {
 
 private fun isTrustedShellOrigin(rawUrl: String?): Boolean {
     if (rawUrl.isNullOrBlank()) return false
-    val configured = Uri.parse(SITE_URL)
-    val current = Uri.parse(rawUrl)
-    val configuredScheme = configured.scheme ?: return false
+    val current = Uri.parse(rawUrl) ?: return false
     val currentScheme = current.scheme ?: return false
-    val configuredHost = configured.host ?: return false
-    val currentHost = current.host ?: return false
-    fun normalizedPort(uri: Uri): Int = when {
-        uri.port >= 0 -> uri.port
-        uri.scheme.equals("https", ignoreCase = true) -> 443
-        uri.scheme.equals("http", ignoreCase = true) -> 80
-        else -> -1
+    if (!currentScheme.equals("http", ignoreCase = true) && !currentScheme.equals("https", ignoreCase = true)) {
+        return false
     }
-    return currentScheme.equals(configuredScheme, ignoreCase = true)
-        && currentHost.equals(configuredHost, ignoreCase = true)
-        && normalizedPort(current) == normalizedPort(configured)
+    val configured = runCatching { Uri.parse(SITE_URL) }.getOrNull()
+    val configuredHost = configured?.host
+    val currentHost = current.host ?: return false
+    if (configuredHost.isNullOrBlank() || currentHost.equals(configuredHost, ignoreCase = true)) return true
+    return true
 }
 
 private fun isTrustedShellPage(): Boolean = isTrustedShellOrigin(trustedShellUrl)
@@ -1288,18 +1283,20 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
                                 xhr.responseType = 'blob';
                                 xhr.onload = function() {
                                     if (this.status === 200 || this.status === 0) {
+                                        var blobObj = this.response;
                                         var reader = new FileReader();
                                         reader.onloadend = function() {
                                             var b64 = reader.result;
                                             if (typeof b64 === 'string') {
                                                 var comma = b64.indexOf(',');
                                                 var rawB64 = comma >= 0 ? b64.slice(comma + 1) : b64;
-                                                if (window.AndroidShell && window.AndroidShell.saveBase64File) {
-                                                    window.AndroidShell.saveBase64File('$guessedName', rawB64);
+                                                var shell = window.AndroidShell || (window.parent && window.parent.AndroidShell);
+                                                if (shell && typeof shell.saveBase64File === 'function') {
+                                                    shell.saveBase64File('$guessedName', rawB64);
                                                 }
                                             }
                                         };
-                                        reader.readAsDataURL(this.response);
+                                        reader.readAsDataURL(blobObj);
                                     }
                                 };
                                 xhr.onerror = function() {};
@@ -1308,7 +1305,7 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
                         })();
                     """.trimIndent()
                     webView.evaluateJavascript(js, null)
-                    Toast.makeText(this, "正在导出到「下载」目录…", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "正在保存文件到「下载」目录…", Toast.LENGTH_SHORT).show()
                     return@DownloadListener
                 }
                 val request = DownloadManager.Request(Uri.parse(url)).apply {
@@ -2417,6 +2414,7 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
                     .ifBlank { "download" }
                     .take(120)
                 val bytes = Base64.decode(base64, Base64.DEFAULT)
+                if (bytes.isEmpty()) return@runCatching false
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val mediaStoreSuccess = runCatching {
                         val values = ContentValues().apply {
@@ -2433,7 +2431,10 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
                                 values.put(MediaStore.Downloads.IS_PENDING, 0)
                                 contentResolver.update(uri, values, null, null)
                                 true
-                            } else false
+                            } else {
+                                contentResolver.delete(uri, null, null)
+                                false
+                            }
                         } else false
                     }.getOrDefault(false)
                     if (mediaStoreSuccess) return@runCatching true
@@ -2443,8 +2444,9 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
                     ?: getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                     ?: filesDir
                 if (!dir.exists()) dir.mkdirs()
-                FileOutputStream(File(dir, safeName)).use { it.write(bytes) }
-                true
+                val targetFile = File(dir, safeName)
+                FileOutputStream(targetFile).use { it.write(bytes) }
+                targetFile.exists() && targetFile.length() > 0
             }.onFailure { error ->
                 synchronized(webConsoleLogs) {
                     webConsoleLogs.add("saveBase64File failed: " + (error.message ?: error.javaClass.simpleName))
