@@ -2781,10 +2781,7 @@
   padding: 6px 0 0;
 }
 
-.chat-room-wrapper[data-imessage-private] .chat-input-actions .chat-offline-toggle:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)),
-.chat-room-wrapper[data-imessage-private] .chat-input-actions .chat-emoji-toggle:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)),
-.chat-room-wrapper[data-imessage-private] .chat-input-actions .chat-sticker-toggle:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)),
-.chat-room-wrapper[data-imessage-private] .chat-input-actions .chat-ai-reply-btn:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+.chat-room-wrapper[data-imessage-private] .chat-input-actions .chat-offline-toggle:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
   display: none;
 }
 

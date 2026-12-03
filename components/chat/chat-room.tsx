@@ -806,7 +806,6 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     return (
         <div
             ref={composerRef}
-            data-compact-composer={isIMessage ? "" : undefined}
             data-panel-open={showPlusMenu || showEmojiPanel || showStickerPanel || undefined}
             className="chat-input-bar chat-room-main-pane flex flex-col"
             onFocusCapture={() => setInputFocused(true)}
@@ -857,6 +856,58 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                 />
             )}
             <Entry {...(isIMessage ? {className:"chat-composer-entry"} : {})}>
+            {isIMessage && (
+                <div className="imessage-composer-subject">
+                    <span className="imessage-composer-subject-label">主题</span>
+                    <div className="imessage-composer-shortcuts">
+                        <button
+                            type="button"
+                            onClick={onToggleEmojiPanel}
+                            disabled={inputLocked}
+                            className="imessage-composer-shortcut"
+                            {...(showEmojiPanel ? { "data-active": "" } : {})}
+                            aria-label="表情"
+                            title="表情"
+                        >
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><path d="M8 14s1.5 2 4 2 4-2 4-2" /><line x1="9" y1="9" x2="9.01" y2="9" /><line x1="15" y1="9" x2="15.01" y2="9" /></svg>
+                        </button>
+                        <button
+                            type="button"
+                            onClick={onToggleStickerPanel}
+                            disabled={inputLocked}
+                            className="imessage-composer-shortcut"
+                            {...(showStickerPanel ? { "data-active": "" } : {})}
+                            aria-label="贴纸"
+                            title="贴纸"
+                        >
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M15.5 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8.5L15.5 3Z" /><polyline points="14 3 14 8 21 8" /><path d="M8 13h0" /><path d="M16 13h0" /><path d="M10 17c.5.3 1.2.5 2 .5s1.5-.2 2-.5" /></svg>
+                        </button>
+                        {!isGenerating && (
+                            <button
+                                type="button"
+                                className="imessage-composer-shortcut imessage-composer-ai-reply"
+                                title={!inputLocked && inputText.trim() ? "发送输入框内容并触发回复" : "触发 AI 主动回复"}
+                                onClick={() => {
+                                    const trimmed = inputText.trim();
+                                    if (!inputLocked && trimmed) {
+                                        if (!onSendText(trimmed, { autoReply: true })) return;
+                                        setInputText("");
+                                        resetTextareaHeight();
+                                    } else {
+                                        onTriggerAIResponse();
+                                    }
+                                    onClosePanels();
+                                }}
+                            >
+                                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                                    <path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 0 .963L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" />
+                                    <path d="M20 3v4" /><path d="M22 5h-4" />
+                                </svg>
+                            </button>
+                        )}
+                    </div>
+                </div>
+            )}
             <textarea
                 ref={textareaRef}
                 rows={1}
