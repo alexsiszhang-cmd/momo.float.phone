@@ -114,6 +114,7 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
     const [quickActionEnabled, setQuickActionEnabled] = useState(false);
     const [roleplayDiscussionEnabled, setRoleplayDiscussionEnabled] = useState(false);
     const [combinedFloatingTools, setCombinedFloatingTools] = useState(false);
+    const [assistiveTouchEnabled, setAssistiveTouchEnabled] = useState(true);
     const [floatingDockEnabled, setFloatingDockEnabled] = useState(false);
     const [floatingDockSheetOpen, setFloatingDockSheetOpen] = useState(false);
     const [keepAlive, setKeepAlive] = useState(false);
@@ -358,6 +359,7 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
         setFloatingDockEnabled(settings.floatingDockEnabled === true);
         setRoleplayDiscussionEnabled(settings.roleplayDiscussionEnabled === true);
         setCombinedFloatingTools(settings.combinedFloatingTools === true);
+        setAssistiveTouchEnabled(settings.assistiveTouchEnabled ?? true);
         setKeepAlive(loadKeepAlive());
     }, []);
 
@@ -537,6 +539,19 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
                                         <Toggle checked={combinedFloatingTools} onChange={next => {
                                             setCombinedFloatingTools(next);
                                             saveChatAppSettings({ ...loadChatAppSettings(), combinedFloatingTools: next });
+                                        }} className="settings-toggle-control" />
+                                    </span>
+                                </div>
+                                <div className="menu-item settings-tools-menu-item">
+                                    <span className="card-icon card-icon-glass"><Wrench size={20} /></span>
+                                    <span className="settings-tools-menu-copy">
+                                        <span className="menu-label appearance-menu-item-label">辅助触控悬浮球 (六宫格)</span>
+                                        <span className="menu-desc settings-tools-menu-desc">iOS 辅助触控风格，包含 API 测试、世界书与调试</span>
+                                    </span>
+                                    <span className="menu-right settings-tools-menu-toggle">
+                                        <Toggle checked={assistiveTouchEnabled} onChange={next => {
+                                            setAssistiveTouchEnabled(next);
+                                            saveChatAppSettings({ ...loadChatAppSettings(), assistiveTouchEnabled: next });
                                         }} className="settings-toggle-control" />
                                     </span>
                                 </div>

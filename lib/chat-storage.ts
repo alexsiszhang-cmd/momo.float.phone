@@ -405,6 +405,7 @@ export type ChatAppSettings = {
     globalChatSounds?: ChatSoundsConfig;
     roleplayDiscussionEnabled?: boolean;
     combinedFloatingTools?: boolean;
+    assistiveTouchEnabled?: boolean; // 辅助触控六宫格悬浮球模式
     floatingDockEnabled?: boolean; // 悬浮球贴边半隐藏收拢模式（默认关）
     /** 用剧情 APP 取代聊天输入栏原“线下模式”入口。 */
     storyAsOfflineMode?: boolean;
