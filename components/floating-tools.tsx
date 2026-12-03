@@ -10,7 +10,6 @@ import { kvGet, kvSet } from "@/lib/kv-db";
 import { getMascotContext, subscribeMascotContext, type MascotPageContext } from "@/lib/mascot-context";
 import { OPEN_FLOATING_TOOL } from "@/lib/roleplay-discussion";
 import { focusWithoutScroll } from "@/lib/focus-without-scroll";
-import { AssistiveFloatingTools } from "@/components/assistive-floating-tools";
 
 const BALL_SIZE = 48;
 const EDGE_GAP = 12;
@@ -198,7 +197,6 @@ export function FloatingTools() {
   }
 
   return <>
-    <AssistiveFloatingTools />
     <DebugPromptPanel combined={combined} />
     <QuickActionFloat combined={combined} />
     {hasCombinedBall && <div className="phone-tools-anchor phone-tools-radial" ref={fan} style={radialStyle}
