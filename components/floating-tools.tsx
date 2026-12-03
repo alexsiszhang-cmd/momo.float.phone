@@ -21,7 +21,7 @@ function clampRatio(value: number) {
   return Math.min(1, Math.max(0, value));
 }
 
-function loadBallPosition(key: string): BallPosition | null {
+function loadBallPosition(key: string): BallPosition {
   try {
     const raw: unknown = JSON.parse(kvGet(key) || "null");
     if (raw && typeof raw === "object" && "x" in raw && "y" in raw &&
@@ -31,7 +31,7 @@ function loadBallPosition(key: string): BallPosition | null {
   } catch {
     // Use the standard position if an old saved position cannot be read.
   }
-  return null;
+  return { x: 1, y: 0.65 };
 }
 
 function useBallDrag(key: string, onActivate: () => void, onDragStart?: () => void) {
@@ -125,8 +125,11 @@ export function FloatingTools() {
   const [settings, setSettings] = useState(loadChatAppSettings);
   const [expanded, setExpanded] = useState<{ x: number; y: number } | null>(null);
   const [discussion, setDiscussion] = useState<MascotPageContext | null>(null);
-  const combined = settings.combinedFloatingTools === true;
-  const enabled = [settings.promptViewerEnabled, settings.quickActionEnabled, settings.roleplayDiscussionEnabled];
+  const combined = settings.combinedFloatingTools ?? true;
+  const promptViewerEnabled = settings.promptViewerEnabled ?? true;
+  const quickActionEnabled = settings.quickActionEnabled ?? true;
+  const roleplayDiscussionEnabled = settings.roleplayDiscussionEnabled ?? true;
+  const enabled = [promptViewerEnabled, quickActionEnabled, roleplayDiscussionEnabled];
   const hasCombinedBall = combined && enabled.some(Boolean) && !discussion;
   const context = useSyncExternalStore(subscribeMascotContext, getMascotContext, getMascotContext);
   const fan = useRef<HTMLDivElement>(null);
