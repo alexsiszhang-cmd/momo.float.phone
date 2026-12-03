@@ -815,7 +815,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
             data-ui="input"
             {...(isIMessage ? { "data-imessage-private": "" } : {})}
             {...(isIMessage && inputText.trim() ? { "data-has-text": "" } : {})}
-            {...(isIMessage && (inputFocused || inputText.trim() || isGenerating) ? { "data-show-send": "" } : {})}
+            {...(isIMessage && (inputText.trim() || isGenerating) ? { "data-show-send": "" } : {})}
         >
             {theaterMode && (
                 <div className="chat-theater-mode-strip" role="status">
@@ -989,39 +989,64 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                         </button>
                     </>
                 )}
-                <button
-                    onClick={handleSubmit}
-                    onMouseDown={e => {
-                        if (!inputText.trim()) e.preventDefault();
-                    }}
-                    disabled={!isGenerating && (inputLocked || !inputText.trim())}
-                    style={inputLocked && !isGenerating ? { opacity: 0.35 } : undefined}
-                    className={`ui-bare-btn text-[var(--c-text)] ${isIMessage ? "chat-send-btn" : ""}`}
-                    aria-label={isGenerating ? "停止本轮生成" : "发送"}
-                    title={isGenerating ? "停止本轮生成" : "发送"}
-                    {...(isGenerating ? { "data-generating": "" } : {})}
-                >
-                    {isGenerating ? (
-                        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                            <circle cx="12" cy="12" r="10" />
-                            <rect x="9" y="9" width="6" height="6" rx="1" />
-                        </svg>
+                {isIMessage ? (
+                    (inputText.trim() || isGenerating) ? (
+                        <button
+                            onClick={handleSubmit}
+                            onMouseDown={e => {
+                                if (!inputText.trim()) e.preventDefault();
+                            }}
+                            disabled={!isGenerating && (inputLocked || !inputText.trim())}
+                            style={inputLocked && !isGenerating ? { opacity: 0.35 } : undefined}
+                            className="ui-bare-btn text-[var(--c-text)] chat-send-btn"
+                            aria-label={isGenerating ? "停止本轮生成" : "发送"}
+                            title={isGenerating ? "停止本轮生成" : "发送"}
+                            {...(isGenerating ? { "data-generating": "" } : {})}
+                        >
+                            {isGenerating ? (
+                                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                    <circle cx="12" cy="12" r="10" />
+                                    <rect x="9" y="9" width="6" height="6" rx="1" />
+                                </svg>
+                            ) : (
+                                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><line x1="22" y1="2" x2="11" y2="13" /><polygon points="22 2 15 22 11 13 2 9 22 2" /></svg>
+                            )}
+                        </button>
                     ) : (
-                        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><line x1="22" y1="2" x2="11" y2="13" /><polygon points="22 2 15 22 11 13 2 9 22 2" /></svg>
-                    )}
-                </button>
-                {isIMessage && (
+                        <button
+                            type="button"
+                            className="ui-bare-btn text-[var(--c-text)] chat-voice-message-btn"
+                            onClick={() => onOpenRichModal("voice_msg")}
+                            disabled={inputLocked}
+                            aria-label="语音消息"
+                            title="语音消息"
+                        >
+                            <svg viewBox="0 0 24 24" aria-hidden="true">
+                                <path fill="currentColor" fillRule="evenodd" clipRule="evenodd" d="M12 3.25a.75.75 0 0 1 .75.75v16a.75.75 0 0 1-1.5 0V4a.75.75 0 0 1 .75-.75m-4 3a.75.75 0 0 1 .75.75v10a.75.75 0 0 1-1.5 0V7A.75.75 0 0 1 8 6.25m8 0a.75.75 0 0 1 .75.75v10a.75.75 0 0 1-1.5 0V7a.75.75 0 0 1 .75-.75m-12 4a.75.75 0 0 1 .75.75v2a.75.75 0 0 1-1.5 0v-2a.75.75 0 0 1 .75-.75m16 0a.75.75 0 0 1 .75.75v2a.75.75 0 0 1-1.5 0v-2a.75.75 0 0 1 .75-.75" />
+                            </svg>
+                        </button>
+                    )
+                ) : (
                     <button
-                        type="button"
-                        className="ui-bare-btn text-[var(--c-text)] chat-voice-message-btn"
-                        onClick={() => onOpenRichModal("voice_msg")}
-                        disabled={inputLocked}
-                        aria-label="语音消息"
-                        title="语音消息"
+                        onClick={handleSubmit}
+                        onMouseDown={e => {
+                            if (!inputText.trim()) e.preventDefault();
+                        }}
+                        disabled={!isGenerating && (inputLocked || !inputText.trim())}
+                        style={inputLocked && !isGenerating ? { opacity: 0.35 } : undefined}
+                        className="ui-bare-btn text-[var(--c-text)]"
+                        aria-label={isGenerating ? "停止本轮生成" : "发送"}
+                        title={isGenerating ? "停止本轮生成" : "发送"}
+                        {...(isGenerating ? { "data-generating": "" } : {})}
                     >
-                        <svg viewBox="0 0 24 24" aria-hidden="true">
-                            <path fill="currentColor" fillRule="evenodd" clipRule="evenodd" d="M12 3.25a.75.75 0 0 1 .75.75v16a.75.75 0 0 1-1.5 0V4a.75.75 0 0 1 .75-.75m-4 3a.75.75 0 0 1 .75.75v10a.75.75 0 0 1-1.5 0V7A.75.75 0 0 1 8 6.25m8 0a.75.75 0 0 1 .75.75v10a.75.75 0 0 1-1.5 0V7a.75.75 0 0 1 .75-.75m-12 4a.75.75 0 0 1 .75.75v2a.75.75 0 0 1-1.5 0v-2a.75.75 0 0 1 .75-.75m16 0a.75.75 0 0 1 .75.75v2a.75.75 0 0 1-1.5 0v-2a.75.75 0 0 1 .75-.75" />
-                        </svg>
+                        {isGenerating ? (
+                            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                <circle cx="12" cy="12" r="10" />
+                                <rect x="9" y="9" width="6" height="6" rx="1" />
+                            </svg>
+                        ) : (
+                            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><line x1="22" y1="2" x2="11" y2="13" /><polygon points="22 2 15 22 11 13 2 9 22 2" /></svg>
+                        )}
                     </button>
                 )}
                 {!isGenerating && !isIMessage && (

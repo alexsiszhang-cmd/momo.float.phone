@@ -2867,8 +2867,7 @@
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='5 4 6 8'%3E%3Cpath d='M8 11a.5.5 0 0 0 .5-.5V6.707l1.146 1.147a.5.5 0 0 0 .708-.708l-2-2a.5.5 0 0 0-.708 0l-2 2a.5.5 0 1 0 .708.708L7.5 6.707V10.5a.5.5 0 0 0 .5.5' fill='black'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
 }
 
-.chat-room-wrapper[data-imessage-private] .chat-input-bar[data-show-send] .chat-send-btn:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)),
-.chat-room-wrapper[data-imessage-private] .chat-input-bar:focus-within:not(:has(.chat-voice-message-btn:focus)) .chat-send-btn:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+.chat-room-wrapper[data-imessage-private] .chat-input-bar[data-show-send] .chat-send-btn:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
   display: grid;
 }
 
@@ -2894,8 +2893,7 @@
   color: rgba(255,255,255,.92);
 }
 
-.chat-room-wrapper[data-imessage-private] .chat-input-bar[data-show-send] .chat-voice-message-btn:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)),
-.chat-room-wrapper[data-imessage-private] .chat-input-bar:focus-within:not(:has(.chat-voice-message-btn:focus)) .chat-voice-message-btn:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
+.chat-room-wrapper[data-imessage-private] .chat-input-bar[data-show-send] .chat-voice-message-btn:not(:where(.character-phone-chat, .character-phone-chat *)):not(:where([data-chat-inspection], [data-chat-inspection] *)) {
   display: none;
 }
 
