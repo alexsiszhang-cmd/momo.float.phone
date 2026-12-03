@@ -895,6 +895,30 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                         >
                             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M15.5 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8.5L15.5 3Z" /><polyline points="14 3 14 8 21 8" /><path d="M8 13h0" /><path d="M16 13h0" /><path d="M10 17c.5.3 1.2.5 2 .5s1.5-.2 2-.5" /></svg>
                         </button>
+                        {!isGenerating && (
+                            <button
+                                type="button"
+                                className="imessage-composer-shortcut"
+                                title={!inputLocked && inputText.trim() ? "发送输入框内容并触发回复" : "触发 AI 主动回复"}
+                                onClick={() => {
+                                    const trimmed = inputText.trim();
+                                    if (!inputLocked && trimmed) {
+                                        if (!onSendText(trimmed, { autoReply: true })) return;
+                                        setInputText("");
+                                        resetTextareaHeight();
+                                    } else {
+                                        onTriggerAIResponse();
+                                    }
+                                    onClosePanels();
+                                }}
+                                aria-label="触发 AI 回复"
+                            >
+                                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                                    <path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 0 .963L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" />
+                                    <path d="M20 3v4" /><path d="M22 5h-4" />
+                                </svg>
+                            </button>
+                        )}
                     </div>
                 </div>
             )}
@@ -1000,9 +1024,9 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                         </svg>
                     </button>
                 )}
-                {!isGenerating && (
+                {!isGenerating && !isIMessage && (
                     <button
-                        className={`ui-bare-btn text-[var(--c-text)] ${isIMessage ? "chat-ai-reply-btn" : ""}`}
+                        className="ui-bare-btn text-[var(--c-text)]"
                         title={!inputLocked && inputText.trim() ? "发送输入框内容并触发回复" : "触发 AI 主动回复"}
                         onClick={() => {
                             const trimmed = inputText.trim();
