@@ -545,7 +545,7 @@ function pushChronologicalShortTermBlocks(params: {
         prevRole = promptRole;
         prevWasHistory = true;
 
-        let body = typeof stripStateAndInnerForPrompt === "function" ? stripStateAndInnerForPrompt(msg.content) : (msg.content || "");
+        let body = stripStateAndInnerForPrompt(msg.content);
         let imageUrl: string | undefined;
 
         if (msg.mediaType) {
@@ -554,9 +554,7 @@ function pushChronologicalShortTermBlocks(params: {
                 body = formatDirectVisionBody(msg, resolvedUserName, characterName);
                 imageUrl = visionImageUrl;
             } else {
-                body = typeof formatRichMediaForHistory === "function"
-                    ? formatRichMediaForHistory(msg, resolvedUserName, characterName)
-                    : (msg.content || "");
+                body = formatRichMediaForHistory(msg, resolvedUserName, characterName);
             }
         }
 
@@ -1007,7 +1005,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
             const showTs = ts && !(ts === prevTs && promptRole === prevRole);
             prevTs = ts;
             prevRole = promptRole;
-            let body = typeof stripStateAndInnerForPrompt === "function" ? stripStateAndInnerForPrompt(msg.content) : (msg.content || "");
+            let body = stripStateAndInnerForPrompt(msg.content);
             let imageUrl: string | undefined;
 
             // Format rich-media messages as bracket markers so the AI sees them in context
@@ -1017,9 +1015,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
                     body = formatDirectVisionBody(msg, resolvedUserName, character?.name || "对方");
                     imageUrl = visionImageUrl;
                 } else {
-                    body = typeof formatRichMediaForHistory === "function"
-                        ? formatRichMediaForHistory(msg, resolvedUserName, character?.name || "对方")
-                        : (msg.content || "");
+                    body = formatRichMediaForHistory(msg, resolvedUserName, character?.name || "对方");
                 }
             }
 
@@ -1151,7 +1147,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         finalPayload.push({ role: "system", content: CHARACTER_LISTENING_INVITE_PROTOCOL, _debugMeta: { marker: "character_listening_invite" } });
     }
     const together = appId === "chat" ? (typeof listeningRoomPrompt === "function" ? listeningRoomPrompt(character.id, history.at(-1)?.sessionId) : "") : "";
-    if (together || history.some(message => (message as any).listeningContext || message.mediaType === "music_share" || message.mediaType === "music")) {
+    if (together || history.some(message => message.listeningContext || message.mediaType === "music_share" || message.mediaType === "music")) {
         finalPayload.push({ role: "system", content: MUSIC_LISTENING_INSTRUCTION, _debugMeta: { marker: "music_listening" } });
     }
     if (appId === "chat" && together) {
@@ -1224,7 +1220,7 @@ export function formatRichMediaForHistory(msg: ChatMessage, userName: string, ch
         case "location":
             return `[位置:${d?.label ?? "位置"}]`;
         case "group_admin_notice":
-            return d?.adminAction && typeof buildGroupAdminBracketText === "function"
+            return d?.adminAction
                 ? buildGroupAdminBracketText(d.adminAction, d.adminActorName || charName, d.adminTargetName || "", d.adminMuteMinutes)
                 : msg.content;
         case "poke": {
@@ -1244,17 +1240,16 @@ export function formatRichMediaForHistory(msg: ChatMessage, userName: string, ch
         }
         case "music_share": {
             const mTitle = d?.musicTitle || "未知歌曲";
-            return `[音乐分享:${mTitle}]`;
+            const context = msg.listeningContext ?? d?.listeningContext;
+            return `[音乐分享:${mTitle}]${context?.reference?.text ? `\n用户分享的歌词：“${context.reference.text}”` : ""}${msg.content.trim() ? `\n附言：${msg.content.trim()}` : ""}`;
         }
         case "xiaohongshu_note_share":
-            return typeof formatXiaohongshuShareForPrompt === "function"
-                ? formatXiaohongshuShareForPrompt({
-                    author: d?.xiaohongshuAuthor,
-                    title: d?.xiaohongshuTitle,
-                    body: d?.xiaohongshuBody,
-                    description: d?.xiaohongshuDescription,
-                })
-                : "[小红书分享]";
+            return formatXiaohongshuShareForPrompt({
+                author: d?.xiaohongshuAuthor,
+                title: d?.xiaohongshuTitle,
+                body: d?.xiaohongshuBody,
+                description: d?.xiaohongshuDescription,
+            });
         case "accept_red_packet":
             if (isGroup && d?.claimer && d?.owner) return `[${d.claimer}领取了${d.owner}的红包]`;
             return "[领取红包]";
@@ -1281,13 +1276,7 @@ export function formatRichMediaForHistory(msg: ChatMessage, userName: string, ch
 // ── Chat Timestamp Formatting ──────────────────────────────
 
 export function formatChatTimestamp(isoStr: string, options?: PromptTimestampOptions): string {
-    if (typeof formatPromptTimestamp === "function") {
-        return formatPromptTimestamp(isoStr, options);
-    }
-    const date = new Date(isoStr);
-    if (isNaN(date.getTime())) return "";
-    const pad = (n: number) => n < 10 ? `0${n}` : `${n}`;
-    return `(${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())})`;
+    return formatPromptTimestamp(isoStr, options);
 }
 
 // ── State Value Lookup ──────────────────────────────

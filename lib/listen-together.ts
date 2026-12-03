@@ -135,11 +135,11 @@ export function getListeningRoom(): ListeningRoom | null {
     return room;
 }
 
-export function inviteListeningRoom(sessionId: string, characterId: string): ListeningRoom {
+export function inviteListeningRoom(sessionId: string, characterId: string, song?: ListeningRoom["song"]): ListeningRoom {
     const current = getListeningRoom();
     if (current && current.status !== "declined" && current.userJoined !== false && current.sessionId !== sessionId) throw new Error("请先结束当前的一起听");
     if (current) endRoom(current);
-    room = { id: createInvitationId(), identityId: null, sessionId, characterId, status: "invited", startedAt: Date.now() };
+    room = { id: createInvitationId(), identityId: null, sessionId, characterId, status: "invited", initiator: "user", userJoined: true, song, startedAt: Date.now() };
     emit(); return room;
 }
 
@@ -424,10 +424,10 @@ export async function respondToListeningInvitation(id: string, sessionId: string
                 id,
                 identityId: null,
                 sessionId,
-                characterId: inviteMsg.senderCharacterId || "",
+                characterId: loadChatSessions().find(session => session.id === sessionId)?.contactId || inviteMsg.senderCharacterId || "",
                 status: "invited",
                 initiator: "character",
-                startedAt: inviteMsg.createdAt || Date.now(),
+                startedAt: Date.parse(inviteMsg.createdAt) || Date.now(),
                 invitationMessageId: inviteMsg.id,
                 song: { title: data?.title, artist: data?.artist, coverUrl: data?.coverUrl },
             };
@@ -437,6 +437,7 @@ export async function respondToListeningInvitation(id: string, sessionId: string
             throw new Error("这份邀请已不在等待回应");
         }
     }
+    if (!current) throw new Error("这份邀请已失效");
     if (resolving.has(id)) return;
     resolving.add(id);
     try {
@@ -465,7 +466,31 @@ export async function respondToListeningInvitation(id: string, sessionId: string
         pushChatMessage({ sessionId, role: "system", content: accept ? "用户已接受一起听邀请。" : "用户暂未接受一起听邀请。" });
         emit();
         window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId } }));
-        window.dispatchEvent(new CustomEvent("chat-room-trigger-reply", { detail: { sessionId } }));
-        window.dispatchEvent(new CustomEvent(CHAT_REQUEST_REPLY_EVENT, { detail: { sessionId } }));
+        requestListeningReply(sessionId);
     } finally { resolving.delete(id); }
+}
+
+/** Route through the existing foreground/background reply owner exactly once. */
+export function requestListeningReply(sessionId: string): void {
+    const detail = { sessionId, handled: false, busy: false };
+    window.dispatchEvent(new CustomEvent(CHAT_REQUEST_REPLY_EVENT, { detail }));
+    if (!detail.handled) void import("./follow-up-service").then(module => module.requestBackgroundChatReply(sessionId)).catch(error => {
+        pushChatMessage({sessionId, role: "system", content: `一起听回复失败：${error instanceof Error ? error.message : "请重试"}`});
+        window.dispatchEvent(new CustomEvent("chat-messages-updated", {detail: {sessionId}}));
+    });
+}
+
+export function sendListeningInvitation(sessionId: string, song: NonNullable<ListeningRoom["song"]>): ListeningRoom {
+    const session = loadChatSessions().find(item => item.id === sessionId);
+    if (!session || session.isSpectator) throw new Error("当前聊天不能发起一起听");
+    if (!song.title?.trim()) throw new Error("请先选择一首歌");
+    const existing = getListeningRoom();
+    if (existing?.sessionId === sessionId && existing.status !== "declined") return existing;
+    const invitation = session.isGroup ? inviteGroupListeningRoom(sessionId) : inviteListeningRoom(sessionId, session.contactId, song);
+    const message = pushChatMessage({sessionId, role: "user", content: `邀请你一起听《${song.title}》。`, mediaType: "listening_invite", mediaData: {listeningInvite: {roomId: invitation.id, initiator: "user", ...song}}});
+    room = {...invitation, song, invitationMessageId: message.id};
+    emit();
+    window.dispatchEvent(new CustomEvent("chat-messages-updated", {detail: {sessionId}}));
+    requestListeningReply(sessionId);
+    return room!;
 }

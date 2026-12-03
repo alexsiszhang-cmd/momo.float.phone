@@ -27,6 +27,9 @@ registerKvMigration(PENDING_REACTIONS_KEY);
 // JSON blob). The caches are hydrated once at startup via hydrateMomentsStorage();
 // reads before hydration return empty (services/UI start after hydration).
 let _postsCache: MomentPost[] | null = null;
+export function refreshMomentImageRecord(row: MomentPost) {
+    if (_postsCache) _postsCache = _postsCache.map(post => post.id === row.id ? { ...post, photoUrl:row.photoUrl } : post);
+}
 let _commentsCache: MomentComment[] | null = null;
 let _hydrated = false;
 let _hydratePromise: Promise<void> | null = null;

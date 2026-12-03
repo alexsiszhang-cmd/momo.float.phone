@@ -247,83 +247,38 @@ export type NeteasePlayInfo = {
 };
 
 /** Get playable URL for a Netease song, with a concrete failure reason. */
-export async function getNeteasePlayInfo(songId: number, songMeta?: { title?: string; artist?: string }): Promise<NeteasePlayInfo> {
-    const fallbackOuterUrl = `https://music.163.com/song/media/outer/url?id=${songId}.mp3`;
+export async function getNeteasePlayInfo(songId: number, _songMeta?: { title?: string; artist?: string }): Promise<NeteasePlayInfo> {
     const base = neteaseBase();
-
-    // 1. 尝试自建/预设网易云 API（带 realIP 穿透大陆风控 + cookie 鉴权）
-    if (base) {
-        try {
-            const levels = ["higher", "standard", "exhigh"];
-            for (const lvl of levels) {
-                try {
-                    const v1Resp = await fetch(withNeteaseParams(`${base}/song/url/v1?id=${songId}&level=${lvl}&timestamp=${Date.now()}`), { signal: AbortSignal.timeout(3500) });
-                    const v1Data = await v1Resp.json();
-                    const item = v1Data?.data?.[0];
-                    if (item?.url && typeof item.url === "string") {
-                        const isShortTrial = item.freeTime && item.freeTime < 50;
-                        if (!isShortTrial) {
-                            return {
-                                url: item.url.replace(/^http:\/\//i, "https://"),
-                                trial: !!item.freeTrialInfo,
-                                reason: "",
-                            };
-                        }
-                    }
-                } catch { /* try next level */ }
-            }
-
-            // 尝试经典 /song/url
-            try {
-                const resp = await fetch(withNeteaseParams(`${base}/song/url?id=${songId}&br=320000&timestamp=${Date.now()}`), { signal: AbortSignal.timeout(3500) });
-                const data = await resp.json();
-                const item = data?.data?.[0];
-                if (item?.url && typeof item.url === "string" && !item.freeTrialInfo) {
-                    return {
-                        url: item.url.replace(/^http:\/\//i, "https://"),
-                        trial: false,
-                        reason: "",
-                    };
-                }
-            } catch { /* try next */ }
-        } catch { /* fall through */ }
-    }
-
-    // 2. Meting ID 专用跨源解密解析（和「虚拟」APP 完全对齐）
+    if (!base) return { url: null, trial: false, reason: "音乐 API 未配置" };
     try {
-        const resp = await fetch(`https://api.injahow.cn/meting/?type=url&id=${songId}`, { signal: AbortSignal.timeout(3500) });
+        const resp = await fetch(withNeteaseParams(`${base}/song/url?id=${songId}`));
         const data = await resp.json();
-        if (data?.url && typeof data.url === "string") {
-            return {
-                url: data.url.replace(/^http:\/\//i, "https://"),
-                trial: false,
-                reason: "",
-            };
+        const d = data?.data?.[0];
+        const url = d?.url;
+        if (url && typeof url === "string") {
+            // Netease returns http:// CDN links; on an HTTPS page the browser blocks
+            // them as mixed content, so the audio never loads. The CDN serves https.
+            return { url: url.replace(/^http:\/\//, "https://"), trial: !!d?.freeTrialInfo, reason: "" };
         }
-    } catch { /* try next */ }
-
-    // 3. 全网多平台 (咪咕/QQ/酷狗) 智能搜索匹配
-    if (songMeta?.title) {
+        const fee = d?.fee;
+        const loggedIn = !!loadNeteaseCookie();
+        if (fee === 1) {
+            return { url: null, trial: false, reason: loggedIn ? "VIP 歌曲，当前账号没有黑胶会员" : "VIP 歌曲，请先在设置中登录网易云账号" };
+        }
+        if (fee === 4) {
+            return { url: null, trial: false, reason: "付费专辑歌曲，需购买后才能播放" };
+        }
+        // Ask check/music for a human-readable reason (e.g. 无版权)
         try {
-            const query = `${songMeta.title} ${songMeta.artist || ""}`.trim();
-            const resp = await fetch(`https://api.injahow.cn/meting/?type=search&id=${encodeURIComponent(query)}&limit=1`, { signal: AbortSignal.timeout(3500) });
-            const data = await resp.json();
-            if (Array.isArray(data) && data[0]?.url) {
-                return {
-                    url: data[0].url.replace(/^http:\/\//i, "https://"),
-                    trial: false,
-                    reason: "",
-                };
-            }
-        } catch { /* try next */ }
+            const chk = await fetch(withNeteaseParams(`${base}/check/music?id=${songId}&timestamp=${Date.now()}`)).then(r => r.json());
+            const msg = chk?.message ? String(chk.message).replace(/^亲爱的[,，]?/, "").trim() : "";
+            if (chk?.success === false && msg) return { url: null, trial: false, reason: msg };
+        } catch { /* check endpoint unavailable — fall through */ }
+        return { url: null, trial: false, reason: "该歌曲暂时无法播放" };
+    } catch (e) {
+        console.warn("[MusicService] Get play URL failed:", e);
+        return { url: null, trial: false, reason: "网络异常，加载失败" };
     }
-
-    // 4. 网易云官方外链兜底
-    return {
-        url: fallbackOuterUrl,
-        trial: false,
-        reason: "",
-    };
 }
 
 /** Get playable URL for a Netease song */
@@ -340,26 +295,12 @@ export type NeteaseLyricData = {
 /** Get both original and translated lyrics for a Netease song */
 export async function getNeteaseLyricData(songId: number): Promise<NeteaseLyricData> {
     const base = neteaseBase();
-    if (base) {
-        try {
-            const resp = await fetch(withNeteaseParams(`${base}/lyric?id=${songId}`));
-            const data = await resp.json();
-            const lyrics = typeof data?.lrc?.lyric === "string" ? data.lrc.lyric : "";
-            const tlyrics = typeof data?.tlyric?.lyric === "string" ? data.tlyric.lyric : "";
-            if (lyrics) {
-                return { lyrics, tlyrics };
-            }
-        } catch { /* try fallback */ }
-    }
-    // Fallback: meting lrc
+    if (!base) return {lyrics: "", tlyrics: ""};
     try {
-        const resp = await fetch(`https://api.injahow.cn/meting/?type=lrc&id=${songId}`, { signal: AbortSignal.timeout(3500) });
-        const text = await resp.text();
-        if (text && text.includes("[")) {
-            return { lyrics: text, tlyrics: "" };
-        }
-    } catch { /* ignore */ }
-    return { lyrics: "", tlyrics: "" };
+        const response = await fetch(withNeteaseParams(`${base}/lyric?id=${songId}`));
+        const data = await response.json();
+        return {lyrics: typeof data?.lrc?.lyric === "string" ? data.lrc.lyric : "", tlyrics: typeof data?.tlyric?.lyric === "string" ? data.tlyric.lyric : ""};
+    } catch { return {lyrics: "", tlyrics: ""}; }
 }
 
 /** Get lyrics for a Netease song */

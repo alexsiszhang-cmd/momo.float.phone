@@ -2,7 +2,7 @@
 import { useRef, useState, useSyncExternalStore } from "react";
 import { Headphones } from "lucide-react";
 import type { ChatMessage } from "@/lib/chat-storage";
-import { getListeningRoom, subscribeListeningRoom, respondToListeningInvitation } from "@/lib/listen-together";
+import { getListeningRoom, subscribeListeningRoom, respondToListeningInvitation, requestListeningReply } from "@/lib/listen-together";
 
 const serverSnapshot = () => null;
 export function ListeningInviteCard({ msg, readOnly = false }: { msg: ChatMessage; readOnly?: boolean }) {
@@ -105,7 +105,7 @@ export function ListeningInviteCard({ msg, readOnly = false }: { msg: ChatMessag
                     className="listening-invite-trigger-reply-btn"
                     onClick={(e) => {
                         e.stopPropagation();
-                        window.dispatchEvent(new CustomEvent("chat-room-trigger-reply", { detail: { sessionId: msg.sessionId } }));
+                        requestListeningReply(msg.sessionId);
                     }}
                 >
                     提醒TA听

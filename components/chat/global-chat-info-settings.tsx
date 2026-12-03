@@ -1,11 +1,13 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { BellRing, ChevronRight, Code, Image as ImageIcon, LayoutPanelTop, Moon, Play, RotateCcw, Sparkles, User, X } from "lucide-react";
+import { StoryAutomationSettings } from "./story-automation-settings";
+import { ReversePhoneLayer } from "@/components/checkphone/reverse-phone-layer";
+import { useEffect, useId, useRef, useState } from "react";
+import { BellRing, ChevronRight, Code, Image as ImageIcon, LayoutPanelTop, ListOrdered, Moon, Play, RotateCcw, Sparkles, User, X } from "lucide-react";
 import { openChatAppearance } from "@/lib/chat-appearance";
-import { kvSet } from "@/lib/kv-db";
 import { PageShell } from "@/components/ui/page-shell";
 import CSSSchemeBar from "@/components/ui/css-scheme-picker";
+import { normalizeChineseThinkingPromptLength } from "@/lib/chinese-thinking-prompt";
 import { Toggle } from "@/components/ui/form";
 import {
     MAX_VISION_IMAGE_PROMPT_LIMIT,
@@ -128,6 +130,7 @@ function ChatSoundsSection() {
 }
 
 export function GlobalChatInfoSettings({ onBack }: { onBack: () => void }) {
+    const [storyAutomationOpen,setStoryAutomationOpen]=useState(false);
     const initial = loadChatAppSettings();
     const [avatar, setAvatar] = useState(initial.globalChatUserAvatar || "");
     const [background, setBackground] = useState(initial.globalChatBackgroundImage || "");
@@ -136,6 +139,9 @@ export function GlobalChatInfoSettings({ onBack }: { onBack: () => void }) {
     const [visionLimit, setVisionLimit] = useState(() => normalizeVisionImagePromptLimit(initial.globalVisionImagePromptLimit));
     const [status, setStatus] = useState<StatusRegionConfig>(() => getStatusRegionConfig(GLOBAL_CHAT_STATUS_REGION_ID, false));
     const [meetingInvite, setMeetingInvite] = useState<MeetingInviteCardConfig>(() => resolveMeetingInviteCardConfig(initial));
+    const [globalThinkingEnabled, setGlobalThinkingEnabled] = useState(initial.globalChineseThinkingPromptEnabled === true);
+    const [globalThinkingLength, setGlobalThinkingLength] = useState(() => normalizeChineseThinkingPromptLength(initial.globalChineseThinkingPromptLength));
+    const thinkingLengthId = useId();
     const [storyAsOfflineMode, setStoryAsOfflineMode] = useState(initial.storyAsOfflineMode === true);
     const [globalChatUiStyle, setGlobalChatUiStyle] = useState<"classic" | "imessage">(
         () => initial.globalChatUiStyle || "classic"
@@ -144,37 +150,16 @@ export function GlobalChatInfoSettings({ onBack }: { onBack: () => void }) {
         () => initial.globalBeautyPreset || "classic"
     );
 
-    const purgeAllCustomCSS = () => {
-        setCustomCSS("");
-        setDraftCSS("");
-        saveSettings({ globalChatCustomCSS: "" });
-        try { kvSet("chat-app-custom-css", ""); } catch {}
-        const sessions = loadChatSessions();
-        const updated = sessions.map(s => {
-            const copy = { ...s };
-            delete copy.customCSS;
-            delete copy.chatUiStyle;
-            delete copy.beautyPreset;
-            delete copy.glassBubblesEnabled;
-            return copy;
-        });
-        saveChatSessions(updated);
-        for (const s of sessions) {
-            window.dispatchEvent(new CustomEvent("chat-session-css-updated", { detail: { sessionId: s.id, css: "" } }));
-        }
-    };
 
     const handleSwitchUiStyle = (nextStyle: "classic" | "imessage") => {
         setGlobalChatUiStyle(nextStyle);
         saveSettings({ globalChatUiStyle: nextStyle });
-        purgeAllCustomCSS();
         window.dispatchEvent(new Event("chat-app-settings-updated"));
     };
 
     const handleSwitchBeautyPreset = (nextPreset: "classic" | "glass") => {
         setGlobalBeautyPreset(nextPreset);
         saveSettings({ globalBeautyPreset: nextPreset });
-        purgeAllCustomCSS();
         window.dispatchEvent(new Event("chat-app-settings-updated"));
     };
     const [editingCSS, setEditingCSS] = useState(false);
@@ -406,16 +391,18 @@ export function GlobalChatInfoSettings({ onBack }: { onBack: () => void }) {
         );
     }
 
+    if(storyAutomationOpen)return <ReversePhoneLayer><StoryAutomationSettings onClose={()=>setStoryAutomationOpen(false)} onChange={value=>saveSettings({storyAutomation:value})}/></ReversePhoneLayer>;
     return (
         <PageShell title="全局聊天信息" onBack={onBack} className="absolute inset-0 z-[100]">
             <div className="page-menu chat-info-menu">
                 <div className="px-4 pb-2 ts-12 text-[var(--c-text)] opacity-65">单独会话设置优先于这里；这里只改变聊天室，不会修改主页用户资料。状态栏仍仅用于私聊。</div>
                 <div className="menu-group">
+                    <button className="menu-item" onClick={()=>setStoryAutomationOpen(true)}><Sparkles size={20}/><div className="menu-label-group"><span className="menu-label">自动进入剧情 · 全局设置</span><span className="menu-desc">允许角色主动带入、检测已见面、低中高强度</span></div><ChevronRight size={16}/></button>
                     <div className="menu-item">
                         <Sparkles size={20} className="text-[var(--c-icon)]" />
                         <div className="menu-label-group">
                             <span className="menu-label">消息界面风格</span>
-                            <span className="menu-desc">经典布局或 iMessage 拟态风格（切换自动清空自定义 CSS）</span>
+                            <span className="menu-desc">经典布局或 iMessage 拟态风格，保留已有自定义 CSS</span>
                         </div>
                         <div className="menu-right">
                             <button
@@ -431,7 +418,7 @@ export function GlobalChatInfoSettings({ onBack }: { onBack: () => void }) {
                         <Sparkles size={20} className="text-[var(--c-icon)]" />
                         <div className="menu-label-group">
                             <span className="menu-label">全局美化预设</span>
-                            <span className="menu-desc">普通实色或 Liquid Glass 拟态半透玻璃质感</span>
+                            <span className="menu-desc">普通实色或 Liquid Glass 玻璃效果，保留角色单独设置</span>
                         </div>
                         <div className="menu-right">
                             <button
@@ -463,6 +450,33 @@ export function GlobalChatInfoSettings({ onBack }: { onBack: () => void }) {
                         <Play size={20} className="text-[var(--c-icon)]" />
                         <div className="menu-label-group"><span className="menu-label">剧情入口</span><span className="menu-desc">用剧情作为线下模式；旧线下记录进入时可选择迁移方式</span></div>
                         <Toggle checked={storyAsOfflineMode} onChange={changeStoryAsOfflineMode} />
+                    </div>
+                    <div className="menu-item">
+                        <Sparkles size={20} className="text-[var(--c-icon)]" />
+                        <div className="menu-label-group">
+                            <span className="menu-label">全部角色启用中文独白</span>
+                            <span className="menu-desc">统一用于线上私聊和群聊，关闭后恢复各会话的设置</span>
+                        </div>
+                        <Toggle checked={globalThinkingEnabled} onChange={value => {
+                            setGlobalThinkingEnabled(value);
+                            saveSettings({ globalChineseThinkingPromptEnabled: value });
+                        }} />
+                    </div>
+                    <div className="menu-item flex-wrap">
+                        <label htmlFor={thinkingLengthId} className="menu-label-group flex items-center gap-3" style={{ minWidth: "max-content" }}>
+                            <ListOrdered size={20} className="shrink-0 text-[var(--c-icon)]" aria-hidden="true" />
+                            <span className="menu-label whitespace-nowrap">中文独白字数</span>
+                        </label>
+                        <div className="menu-right">
+                            <select id={thinkingLengthId} className="ui-input" style={{ width: "auto", minHeight: 36, padding: "6px 8px" }}
+                                value={globalThinkingLength} onChange={event => {
+                                    const length = normalizeChineseThinkingPromptLength(Number(event.target.value));
+                                    setGlobalThinkingLength(length);
+                                    saveSettings({ globalChineseThinkingPromptLength: length });
+                                }}>
+                                {[100, 300, 500].map(length => <option key={length} value={length}>约 {length} 字</option>)}
+                            </select>
+                        </div>
                     </div>
                     <div className="menu-item cursor-pointer" role="button" tabIndex={0} onClick={() => avatarInputRef.current?.click()} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") avatarInputRef.current?.click(); }}>
                         <User size={20} className="text-[var(--c-icon)]" />

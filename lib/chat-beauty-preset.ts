@@ -13,3 +13,8 @@ export function resolveChatBeautyPreset(session?: Pick<ChatSession, "beautyPrese
     } catch {}
     return "classic";
 }
+
+export type ChatUiStyle = "classic" | "imessage";
+export function resolveChatUiStyle(session?: Pick<ChatSession, "chatUiStyle"> | null): ChatUiStyle {
+    return session?.chatUiStyle ?? loadChatAppSettings().globalChatUiStyle ?? "classic";
+}

@@ -75,53 +75,18 @@ export function ListeningStatus({ sessionId, name, avatar, onOpen }: { sessionId
     </div>;
 }
 
-type Props = { sessionId: string; characterId?: string; name: string; avatar?: string; busy: boolean; onClose: () => void; onInvite: (track?: MusicTrack) => void; onLeave: () => void; onRetry: () => void };
-export default function ChatMusicPanel(props: Props) {
-    const { sessionId, onClose, onInvite } = props;
-    const presence = useListeningPresence();
+type Props = { sessionId: string; characterId?: string; name: string; avatar?: string; onClose: () => void };
+export default function ChatMusicPanel({ sessionId, onClose }: Props) {
     const room = useListeningRoom();
-    const mine = room?.sessionId === sessionId ? room : null;
-    const player = useMusicControlsOptional();
-    const [notice, setNotice] = useState("");
-    const [showPicker, setShowPicker] = useState(false);
     const root = useRef<HTMLDivElement>(null);
     useEffect(() => {
-        const node = root.current;
         const previous = document.activeElement as HTMLElement | null;
-        node?.focus();
+        root.current?.focus({ preventScroll: true });
         return () => { if (previous?.isConnected) previous.focus({ preventScroll: true }); };
     }, []);
-
-    const handlePickTrack = (track: MusicTrack, playUrl?: string) => {
-        setShowPicker(false);
-        if (player) {
-            if (!player.queue.some(t => t.id === track.id)) {
-                player.setQueue([track, ...player.queue]);
-            }
-            if (playUrl) {
-                player.playUrl(playUrl, track);
-            } else {
-                player.playTrack(track);
-            }
-        }
-        // 携曲极速直连一起听
-        setTimeout(() => {
-            try { onInvite(track); } catch { /* ignore */ }
-        }, 80);
-    };
-
-    const hasControls = Boolean((room && !mine && room.status !== "declined") || (mine?.isGroup));
-    const controls = hasControls ? (
-        <div className={`${styles.accessory} music-hero-accessory`}>
-            {room && !mine && room.status !== "declined" && <p className={styles.note}>已有一起听会话，请先回原聊天结束。</p>}
-            {mine?.isGroup && <ListeningPlayerPresence />}
-        </div>
-    ) : undefined;
     return <div ref={root} className={styles.panel} onPointerDown={event => event.stopPropagation()} role="dialog" aria-modal="true" aria-label="音乐与一起听" tabIndex={-1} onKeyDown={event => {
         if (event.key === "Escape") { event.stopPropagation(); onClose(); }
     }}>
-        <MusicApp onClose={onClose} headerAccessory={controls} initialTogether listeningSessionId={sessionId} />
-        {showPicker && <ListeningSongPicker onClose={() => setShowPicker(false)} onSelectTrack={handlePickTrack} />}
-        {notice && <button type="button" className={styles.notice} onClick={() => setNotice("")} role="status">{notice}</button>}
+        <MusicApp onClose={onClose} headerAccessory={room && room.sessionId !== sessionId && room.status !== "declined" ? <p className={styles.note}>已有一起听会话，请先回原聊天结束。</p> : undefined} initialTogether listeningSessionId={sessionId} />
     </div>;
 }

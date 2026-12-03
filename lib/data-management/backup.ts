@@ -3,6 +3,8 @@ import { downloadFile, type DownloadFileOptions } from "../download-utils";
 import { sha256BlobHex } from "../sha256-stream";
 import { createFavoriteExportTransform, type FavoriteExportEntity } from "../favorites-transfer";
 import { CLOUD_CREDENTIAL_KV_KEYS, DATA_MODULES } from "./modules";
+import { keepResidentImage, makeContentImagePlan, prepareContentImageKv, prepareContentImageRecord, type ContentImagePlan } from "../image-backup-plan";
+import type { ImageBackupSelection } from "../image-backup-sources";
 import { clearSource, exportSource, importSource, inspectSource } from "./idb";
 import { createMediaCollector, estimateValueBytes, utf8Bytes, type MediaCollector, type MediaResolver } from "./serializers";
 import type {
@@ -152,6 +154,10 @@ export async function inspectData(): Promise<DataSnapshot> {
 }
 
 export type BackupOptions = {
+  /** Local image bytes can be exported separately; all image references stay in the ordinary data. */
+  separateContentImages?: boolean;
+  imagePackage?: ImageBackupSelection;
+  contentImagePlan?: ContentImagePlan;
   /** Standalone favorites export: all categories and account scopes for this entity. */
   favoriteEntity?: FavoriteExportEntity;
   /** Strip embedded images/audio/video (keeps text/config/structure + avatars). */
@@ -173,7 +179,7 @@ const CLOUD_CREDENTIAL_MODULE: DataModuleId = "settings";
 const CLOUD_CREDENTIAL_SOURCE_INDEX = 900;
 
 // Modules whose media is kept even in "exclude media" mode (avatars are identity).
-const MEDIA_KEEP_MODULE_IDS = new Set<DataModuleId>(["characters"]);
+const MEDIA_KEEP_MODULE_IDS = new Set<DataModuleId>(["characters", "desktop", "settings"]);
 
 const MEDIA_DATAURL_RE = /^data:(?:image|audio|video|application\/octet-stream)/i;
 const MEDIA_MIN_BYTES = 2048;
@@ -201,13 +207,13 @@ function stripMediaInString(value: string): string {
   return value;
 }
 
-function stripMediaFromSource(payload: SourceBackup): SourceBackup {
+function stripMediaFromSource(payload: SourceBackup, plan?:ContentImagePlan): SourceBackup {
   if (payload.type === "indexeddb") {
     return {
       ...payload,
       stores: payload.stores.map((store) => ({
         ...store,
-        records: store.records.map((record) => ({ ...record, value: stripMediaDeep(record.value) })),
+        records: store.records.map((record) => ({ ...record, value: keepResidentImage(plan,payload.dbName,store.name,record.value)?record.value:stripMediaDeep(record.value) })),
       })),
     };
   }
@@ -239,14 +245,19 @@ export async function buildSingleSourcePayload(
   const source = dataModule.sources[sourceIndex];
   if (!source) throw new Error(`找不到 ${dataModule.label} 的第 ${sourceIndex + 1} 个数据源`);
   const stripping = Boolean(options.excludeMedia) && !MEDIA_KEEP_MODULE_IDS.has(dataModule.id);
-  const moduleCollector = stripping ? undefined : collector;
+  const moduleCollector = stripping && !options.contentImagePlan ? undefined : collector;
   const imageCutoffMs = options.dynamicImageDays
     ? Date.now() - options.dynamicImageDays * 24 * 60 * 60 * 1000
     : undefined;
   const favoriteSource = source.type === "indexeddb" && source.dbName === "AiPhoneFavoritesDB";
+  const favoriteTransform = favoriteSource ? createFavoriteExportTransform(options.favoriteEntity, stripping, moduleCollector) : undefined;
   let sourcePayload = await exportSource(source, moduleCollector, stripping, imageCutoffMs,
-    favoriteSource ? createFavoriteExportTransform(options.favoriteEntity, stripping, moduleCollector) : undefined);
-  if (stripping) sourcePayload = stripMediaFromSource(sourcePayload);
+    async (value, storeName) => {
+      const prepared = options.contentImagePlan && source.type === "indexeddb" ? prepareContentImageRecord(options.contentImagePlan,source.dbName,storeName,value) : value;
+      return favoriteTransform ? favoriteTransform(prepared,storeName) : prepared;
+    },(value,storeName)=>source.type==="indexeddb"&&keepResidentImage(options.contentImagePlan,source.dbName,storeName,value));
+  if (options.contentImagePlan) sourcePayload = prepareContentImageKv(options.contentImagePlan,sourcePayload);
+  if (stripping) sourcePayload = stripMediaFromSource(sourcePayload,options.contentImagePlan);
   const records = countSourceRecords(sourcePayload);
   const payload: ModulePayload = { moduleId: dataModule.id, sources: [sourcePayload] };
   const warnings = sourcePayload.type === "indexeddb" && sourcePayload.error
@@ -339,6 +350,7 @@ async function buildEnvelope(moduleIds?: DataModuleId[], options: BackupOptions 
  *  - 媒体每模块写完即从 collector 里松手（zip 自己持有引用），不攒到最后。
  */
 export async function createBackupBlob(moduleIds?: DataModuleId[], options: BackupOptions = {}): Promise<{ blob: Blob; manifest: BackupManifest; warnings: string[] }> {
+  if (options.separateContentImages || options.imagePackage) options = { ...options, contentImagePlan: await makeContentImagePlan() };
   const zip = new JSZip();
   const selectedModules = getSelectedModules(moduleIds);
   const warnings: string[] = [];
@@ -406,6 +418,12 @@ export async function createBackupBlob(moduleIds?: DataModuleId[], options: Back
     }
   }
 
+  if (options.imagePackage) {
+    const {appendImagePackage} = await import("../image-backup");
+    const extra = await appendImagePackage(zip,options.imagePackage,writtenMedia);
+    totalBytes += extra.addedBytes;
+    if (extra.scan.missing) warnings.push(`${extra.scan.missing} 个图片引用缺少可读取的原图，未包含在图片专项中。`);
+  }
   const manifest: BackupManifest = {
     format: "ai-phone-backup",
     version: BACKUP_FILE_VERSION,
@@ -414,6 +432,7 @@ export async function createBackupBlob(moduleIds?: DataModuleId[], options: Back
     modules: manifestModules,
     totalBytes,
     totalRecords,
+    ...(options.imagePackage ? { imagePackage: true } : {}),
     ...(options.excludeMedia ? { mediaExcluded: true } : {}),
     ...(!options.excludeMedia && options.dynamicImageDays ? { dynamicImageDays: options.dynamicImageDays } : {}),
   };
@@ -431,7 +450,7 @@ const ZIP_FLUSH_BYTES = 8 * 1024 * 1024;
  * 一片，几百 MB 的备份到这一步仍可能被系统杀页——前面省下来的全白省。改成边压边把
  * 分片封进 Blob（浏览器通常落盘），堆里任何时刻只留最后不到 8MB。
  */
-function generateZipBlob(zip: JSZip): Promise<Blob> {
+export function generateZipBlob(zip: JSZip): Promise<Blob> {
   return new Promise((resolve, reject) => {
     const parts: Blob[] = [];
     // Cast 同 serializers.bytesToBlob：TS 5.7 把 Uint8Array 标成 <ArrayBufferLike>，
@@ -573,6 +592,21 @@ export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], o
 
   if (invalidMedia.size > 0) {
     total.errors.push(`${invalidMedia.size} 个媒体对象缺失或损坏，部分图片/文件可能丢失`);
+  }
+
+  const images = await import("../image-backup");
+  if (zip.file("image-manifest.json")) {
+    const allowed = selected ? new Set<import("../image-backup-sources").ImageBackupModule>([
+      ...(selected.has("creative") ? ["story","facing","dwelling"] as const : []),
+      ...(selected.has("chat") || selected.has("social") ? ["chat"] as const : []),
+    ]) : undefined;
+    total.images = await images.importImagePackageZip(zip,allowed);
+    total.errors.push(...total.images.errors);
+  }
+  const pending = await images.retryPendingImageImports();
+  if(pending.restored || pending.pending || pending.errors.length) {
+    total.images = {restored:(total.images?.restored??0)+pending.restored,skipped:(total.images?.skipped??0)+pending.skipped,pending:pending.pending,errors:[...(total.images?.errors??[]),...pending.errors]};
+    total.errors.push(...pending.errors);
   }
 
   return total;

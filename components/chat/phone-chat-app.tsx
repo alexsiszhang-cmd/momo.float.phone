@@ -10,6 +10,7 @@ import { UserProfilePanel } from "./user-profile-panel";
 import { MessageCircle, Users, Aperture, UserRound } from "lucide-react";
 import { ChatSession, type ChatMessage, loadChatSessions, pushChatMessage, hydrateChatStorage, markChatSessionRead, setActiveChatSessionId, loadChatAppSettings, CHAT_APP_SETTINGS_UPDATED_EVENT } from "@/lib/chat-storage";
 import type { MomentPost } from "@/lib/moments-types";
+import { useMascotScene } from "@/components/mascot/use-mascot-scene";
 import { notifyMascotPageContext } from "@/lib/mascot-events";
 import { loadCharacters } from "@/lib/character-storage";
 import { SessionCustomCSS } from "@/components/ui/session-custom-css";
@@ -21,6 +22,11 @@ import { CHAT_OPEN_SESSION_EVENT, CHAT_OPEN_ADD_CONTACT_EVENT } from "@/lib/chat
 import { CHAT_SESSIONS_MERGED_EVENT, type ChatSessionsMergedDetail } from "@/lib/chat-session-merge";
 import { getMascotSettingsSnapshot } from "@/lib/mascot-settings";
 import { CHAT_SCOPE_UPDATED_EVENT, loadChatScope, sessionMatchesChatScope, type ChatScopeState } from "@/lib/chat-scope-storage";
+import type { ReverseChatControl, ReverseScope } from "@/lib/reverse-phone-types";
+import { reverseAllowedSessions } from "@/lib/reverse-phone-actions";
+import { resolveReversePermissions } from "@/lib/reverse-phone-storage";
+import { getCharacterWorldGroup } from "@/lib/character-world-storage";
+import { WalletPanel } from "./wallet-panel";
 
 type TabKey = "messages" | "contacts" | "feeds" | "me";
 
@@ -56,7 +62,10 @@ function resolveSessionInCurrentScope(sessionId: string): ChatSession | null {
 }
 
 export type PhoneChatAppProps = {
+    inspectionControl?: ReverseChatControl;
+    inspectionViewer?: {characterId:string;scope:ReverseScope};
     onClose: () => void;
+    sceneVisible?: boolean;
     initialSessionId?: string | null;
     onSessionChange?: (session: ChatSession | null) => void;
     sharePayload?: ChatSharePayload | null;
@@ -67,7 +76,7 @@ export type PhoneChatAppProps = {
     onMomentPublished?: (post: MomentPost) => void;
 };
 
-export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSessionId, onSessionChange, sharePayload, onShareDone, onUserMessageSent, onMomentPublished }: PhoneChatAppProps) {
+export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSessionId, onSessionChange, sharePayload, onShareDone, onUserMessageSent, onMomentPublished, sceneVisible = true, inspectionControl, inspectionViewer }: PhoneChatAppProps) {
     const [activeTab, setActiveTab] = useState<TabKey>("messages");
     const [activeSession, setActiveSession] = useState<ChatSession | null>(null);
     const [activeMascot, setActiveMascot] = useState(false);
@@ -84,23 +93,62 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
         return () => window.removeEventListener(CHAT_APP_SETTINGS_UPDATED_EVENT, onSettings);
     }, []);
     const isIMessage = useMemo(
-        () => loadChatAppSettings().globalChatUiStyle === "imessage",
-        [chatAppSettingsRev]
+        () => !inspectionControl && loadChatAppSettings().globalChatUiStyle === "imessage",
+        [inspectionControl, chatAppSettingsRev]
     );
     // Cache all visited sessions so their ChatRoom stays mounted (hidden)
     const [visitedSessions, setVisitedSessions] = useState<Map<string, ChatSession>>(new Map());
     const [dbReady, setDbReady] = useState(false);
+    const [inspectionRevision, setInspectionRevision] = useState(0);
+    useEffect(() => {
+        if (!inspectionControl) return;
+        const refresh = () => setInspectionRevision(value => value + 1);
+        const events = ["reverse-phone-settings-updated", "character-worlds-updated", "characters-updated", "chat-messages-updated", "weixin-messages-updated", "chat-message-pushed", CHAT_SCOPE_UPDATED_EVENT, CHAT_SESSIONS_MERGED_EVENT];
+        events.forEach(event => window.addEventListener(event, refresh));
+        return () => events.forEach(event => window.removeEventListener(event, refresh));
+    }, [Boolean(inspectionControl)]);
+    const inspectionList = useMemo(() => {
+        if (!inspectionControl) return undefined;
+        const viewer = inspectionViewer;
+        const sessionIds = viewer && resolveReversePermissions(viewer.characterId, viewer.scope).modes.chat === "open"
+            ? reverseAllowedSessions(viewer.characterId, viewer.scope).map(item => item.id) : [];
+        return {sessionIds, characterId:viewer?.characterId ?? "", sameWorldCharacterIds:viewer ? getCharacterWorldGroup(viewer.characterId)?.memberIds ?? [viewer.characterId] : []};
+    }, [Boolean(inspectionControl), inspectionViewer?.characterId, inspectionViewer?.scope.key, inspectionRevision, dbReady]);
+    const inspectionSessionKey = inspectionList?.sessionIds.join("\n");
+    useEffect(() => {
+        const refresh = (event: Event) => {
+            const id = (event as CustomEvent<{ sessionId: string }>).detail?.sessionId;
+            const updated = id ? resolveSessionInCurrentScope(id) : null;
+            if (!updated) return;
+            setActiveSession(current => current?.id === updated.id ? updated : current);
+            setVisitedSessions(current => {
+                if (!current.has(updated.id)) return current;
+                const next = new Map(current); next.set(updated.id, updated); return next;
+            });
+        };
+        window.addEventListener("reverse-phone-contact-updated", refresh);
+        return () => window.removeEventListener("reverse-phone-contact-updated", refresh);
+    }, []);
+    useEffect(() => {
+        if (!inspectionControl || !dbReady) return;
+        const target = inspectionControl.sessionId && inspectionList?.sessionIds.includes(inspectionControl.sessionId) ? resolveSessionInCurrentScope(inspectionControl.sessionId) : null;
+        setActiveTab(inspectionControl.page === "messages" ? "messages" : "me");
+        setActiveSession(target);
+    }, [inspectionControl?.page, inspectionControl?.sessionId, inspectionSessionKey, dbReady]);
     const [hideTabBar, setHideTabBar] = useState(false);
     const [nightMode, setNightMode] = useState(loadChatNightMode);
     const [appearanceOpen, setAppearanceOpen] = useState(false);
 
     useEffect(() => {
-        const open = () => setAppearanceOpen(true);
+        const update = () => setNightMode(loadChatNightMode());
+        update();
+        window.addEventListener("chat-night-mode-updated", update);
+        const open = () => { if (!inspectionControl && sceneVisible) setAppearanceOpen(true); };
         const close = (event: KeyboardEvent) => { if (event.key === "Escape") setAppearanceOpen(false); };
         window.addEventListener(CHAT_APPEARANCE_OPEN, open);
         window.addEventListener("keydown", close);
-        return () => { window.removeEventListener(CHAT_APPEARANCE_OPEN, open); window.removeEventListener("keydown", close); };
-    }, []);
+        return () => { window.removeEventListener("chat-night-mode-updated", update); window.removeEventListener(CHAT_APPEARANCE_OPEN, open); window.removeEventListener("keydown", close); };
+    }, [inspectionControl, sceneVisible]);
 
     // Hydrate IndexedDB → in-memory caches on mount
     useEffect(() => {
@@ -139,6 +187,7 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
     }, [sharePayload]);
 
     useEffect(() => {
+        if (inspectionControl) return;
         const handler = (e: Event) => {
             const sessionId = (e as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
             if (!sessionId) return;
@@ -150,7 +199,7 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
         };
         window.addEventListener(CHAT_OPEN_SESSION_EVENT, handler);
         return () => window.removeEventListener(CHAT_OPEN_SESSION_EVENT, handler);
-    }, []);
+    }, [Boolean(inspectionControl)]);
 
     // 切换主号/小号后，旧账号的聊天室不能继续留在前台或挂载缓存中。
     useEffect(() => {
@@ -207,7 +256,16 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
         return () => window.removeEventListener(CHAT_OPEN_ADD_CONTACT_EVENT, handler);
     }, []);
 
-    // Notify parent of session changes + cache visited session + push mascot context
+    const activeSceneCharacter = activeSession && !activeSession.isGroup
+        ? loadCharacters().find(character => character.id === activeSession.contactId)
+        : undefined;
+    useMascotScene("chat", activeSession
+        ? `${activeSession.isGroup ? "群聊" : "私聊"} · ${activeSession.groupName || activeSession.alias || activeSceneCharacter?.name || "对话"}`
+        : "聊天", activeSession
+        ? { sessionId: activeSession.id, contactId: activeSession.contactId }
+        : {}, sceneVisible && !activeMascot, 0);
+
+    // Notify parent of session changes and cache visited sessions
     useEffect(() => {
         onSessionChange?.(activeSession);
         if (activeSession) {
@@ -217,15 +275,6 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
                 const next = new Map(prev);
                 next.set(activeSession.id, activeSession);
                 return next;
-            });
-            // Push session info to mascot context so 小卷 can access sessionId
-            const chars = loadCharacters();
-            const char = chars.find(c => c.id === activeSession.contactId);
-            notifyMascotPageContext({
-                page: "chat",
-                mode: "chatting",
-                label: `聊天 · ${(activeSession as Record<string, unknown>).alias as string || char?.name || "对话"}`,
-                fields: { sessionId: activeSession.id, contactId: activeSession.contactId },
             });
         }
     }, [activeSession]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -249,7 +298,7 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
     }, []);
 
     useEffect(() => {
-        if (!activeMascot) return;
+        if (!activeMascot || !sceneVisible) return;
         onSessionChange?.(null);
         notifyMascotPageContext({
             page: "chat",
@@ -257,7 +306,7 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
             label: `聊天 · ${getMascotSettingsSnapshot().nickname || "AI助手"}`,
             fields: { sessionId: "mascot", contactId: "mascot" },
         });
-    }, [activeMascot]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [activeMascot, sceneVisible]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const handleSelectContact = (sess: ChatSession | null) => {
         if (sharePayload && sess) {
@@ -267,9 +316,13 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
                     role: "user",
                     content: "",
                     mediaType: "music_share",
+                    listeningContext: sharePayload.listeningContext,
                     mediaData: {
                         musicTitle: sharePayload.title,
                         musicArtist: sharePayload.artist,
+                        musicCoverUrl: sharePayload.coverUrl,
+                        lyricMode: sharePayload.lyricMode,
+                        listeningContext: sharePayload.listeningContext,
                         label: `${sharePayload.title} - ${sharePayload.artist}`,
                     },
                 });
@@ -331,14 +384,15 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
 
     return (
         <div
-            data-chat-theme={nightMode ? "dark" : "light"}
+            data-chat-inspection={inspectionControl ? "" : undefined}
+            data-chat-theme={!inspectionControl && nightMode ? "dark" : "light"}
             className="chat-app absolute inset-0 flex flex-col overflow-hidden z-10"
             {...(activeSession || activeMascot ? { "data-room-active": "" } : {})}
             {...(hideTabBar || contactProfileOpen ? { "data-tabbar-hidden": "" } : {})}
         >
             {/* Homepage appearance CSS is the lowest chat styling layer. */}
-            {chatAppCSS && <SessionCustomCSS css={chatAppCSS} scope=".chat-app" />}
-            {appearanceOpen && (
+            {!inspectionControl && chatAppCSS && <SessionCustomCSS css={chatAppCSS} scope=".chat-app" priority />}
+            {appearanceOpen && !inspectionControl && (
                 <div className="chat-appearance-scrim" onClick={() => setAppearanceOpen(false)}>
                     <section role="dialog" aria-modal="true" aria-labelledby="chat-appearance-title" className="chat-appearance-dialog" onClick={event => event.stopPropagation()}>
                         <h2 id="chat-appearance-title">{nightMode ? "切换日间模式" : "切换夜间模式"}</h2>
@@ -357,7 +411,7 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
             )}
             {/* The Main Content Area */}
             <div className="chat-main-content relative flex-1 flex flex-col overflow-hidden" {...(activeSession || activeMascot ? { "data-covered-by-room": "" } : {})}>
-                {activeTab === "messages" && <ChatMessageList onCloseApp={onClose} activeSession={activeSession} onSelectSession={(session) => { setActiveMascot(false); setActiveSession(session); }} onSelectMascot={handleSelectMascot} />}
+                {activeTab === "messages" && <ChatMessageList defaultAppearance={Boolean(inspectionControl)} inspection={inspectionList} onCloseApp={onClose} activeSession={activeSession} onSelectSession={(session) => { setActiveMascot(false); setActiveSession(session); }} onSelectMascot={handleSelectMascot} />}
                 {activeTab === "contacts" && (
                     <ChatContactsList
                         onCloseApp={onClose}
@@ -382,8 +436,8 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
                         }}
                     />
                 )}
-                {activeTab === "feeds" && <MomentsFeed onCloseApp={onClose} onUserPublished={onMomentPublished} />}
-                {activeTab === "me" && <UserProfilePanel onClose={() => setActiveTab("messages")} />}
+                {activeTab === "feeds" && <MomentsFeed sceneVisible={sceneVisible} onCloseApp={onClose} onUserPublished={onMomentPublished} />}
+                {activeTab === "me" && (inspectionControl?.page === "wallet" ? <WalletPanel onBack={() => {}} /> : <UserProfilePanel onClose={() => setActiveTab("messages")} />)}
             </div>
 
             {/* Bottom Navigation Bar — hide when inside a chat room */}
@@ -410,6 +464,7 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
                     <span style={{ fontSize: "calc(10px*var(--app-text-scale,1))", color: activeTab === "feeds" ? undefined : "var(--c-text)" }}>动态</span>
                 </button>
                 <button
+                    data-reverse-target="profile"
                     className={`chat-tab ${activeTab === "me" ? "chat-tab-active" : ""}`}
                     onClick={() => setActiveTab("me")}
                 >
@@ -419,10 +474,11 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
             </nav>
 
             {/* Chat Rooms — all visited sessions stay mounted, only active one is visible */}
-            {[...visitedSessions.values()].map(sess => (
+            {[...visitedSessions.values()].filter(sess => !inspectionControl || (sess.id === activeSession?.id && inspectionList?.sessionIds.includes(sess.id))).map(sess => (
                 <div key={sess.id} style={{ display: activeSession?.id === sess.id ? undefined : 'none' }} className="chat-room-layer absolute inset-0">
                     <ChatRoom
                         session={sess}
+                        inspection={inspectionControl}
                         contactCallRequest={contactCall?.sessionId === sess.id ? contactCall : undefined}
                         onContactCallHandled={() => setContactCall(null)}
                         onBack={() => setActiveSession(null)}

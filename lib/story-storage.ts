@@ -1,8 +1,10 @@
+import {facingVisibleSegments} from "./facing-reply-format";
 import Dexie from "dexie";
 import { formatChatTimestamp } from "./llm-prompt-assembler";
 import { hydrateKvDb, kvGet, kvSet, registerKvMigration } from "./kv-db";
 import type { StoryAppearance, StoryAppearanceMode, StoryChromeAppearance, StoryReadingPanelMode } from "./story-appearance";
 import { stripStateAndInnerForPrompt } from "./prompt-sanitizer";
+import type { OpeningRecentMemory } from "./opening-recent-memory";
 
 export type StoryUiPrefs = {
   appearanceMode?: StoryAppearanceMode;
@@ -46,7 +48,30 @@ export type StoryGlobalSettings = {
   streamingEnabled: boolean;
   /** 每轮明确注入当前日期时间，并让历史消息按时间语义参与判断。 */
   timeAware: boolean;
+  illustration?: StoryIllustrationSettings;
 };
+
+export type StoryIllustrationSettings = {
+  referenceMode?: "text" | "depicted";
+  enabled?: boolean;
+  interval?: number;
+  placement?: "tail" | "middle";
+  descriptionPrompt?: string;
+  extraPrompt?: string;
+  includeUserReference?: boolean;
+  skipNsfw?: boolean;
+};
+export const STORY_ILLUSTRATION_INTERVAL = 5;
+
+function normalizeStoryIllustration(value?: StoryIllustrationSettings): StoryIllustrationSettings | undefined {
+  if (!value) return;
+  const interval = value.interval;
+  return { referenceMode: value.referenceMode === "depicted" ? "depicted" : "text", enabled: value.enabled === true, interval: interval && Number.isSafeInteger(interval) && interval > 0 ? interval : STORY_ILLUSTRATION_INTERVAL,
+    placement: value.placement === "middle" ? "middle" : "tail",
+    descriptionPrompt: typeof value.descriptionPrompt === "string" ? value.descriptionPrompt.slice(0, 3000) : "",
+    extraPrompt: typeof value.extraPrompt === "string" ? value.extraPrompt.slice(0, 3000) : "",
+    includeUserReference: value.includeUserReference === true, skipNsfw: value.skipNsfw === true };
+}
 
 export const STORY_GLOBAL_SETTINGS_EVENT = "story-global-settings-updated";
 const STORY_GLOBAL_SETTINGS_KEY = "ai_phone_story_global_settings_v1";
@@ -65,6 +90,7 @@ export function loadStoryGlobalSettings(): StoryGlobalSettings {
       interruptProactiveDuringStory: parsed.interruptProactiveDuringStory === true,
       streamingEnabled: parsed.streamingEnabled === true,
       timeAware: parsed.timeAware !== false,
+      illustration: normalizeStoryIllustration(parsed.illustration),
     };
   } catch {
     return { ...DEFAULT_STORY_GLOBAL_SETTINGS };
@@ -76,6 +102,7 @@ export function saveStoryGlobalSettings(settings: StoryGlobalSettings): void {
     interruptProactiveDuringStory: settings.interruptProactiveDuringStory === true,
     streamingEnabled: settings.streamingEnabled === true,
     timeAware: settings.timeAware !== false,
+    illustration: normalizeStoryIllustration(settings.illustration),
   };
   kvSet(STORY_GLOBAL_SETTINGS_KEY, JSON.stringify(normalized));
   if (typeof window !== "undefined") {
@@ -434,6 +461,9 @@ export type StoryGroup = {
 };
 
 export type StorySession = {
+  facingSourceKey?: string;
+  sourceFacingMeetingId?: string;
+  facingIdentity?: import("@/components/settings/user-identity").UserIdentity | null;
   id: string;
   characterId: string;
   title?: string;
@@ -459,8 +489,9 @@ export type StorySession = {
   /** 新分线是否允许读取创建前的最近记忆；开启后由 UI 锁定，避免反复改变语义。 */
   inheritRecentMemory?: boolean;
   inheritRecentMemoryLocked?: boolean;
-  /** 独立剧情不读取角色短期、核心和长期记忆。 */
+  /** 独立剧情不动态读取或自动写回角色记忆，可选择只读开场快照。 */
   independentStory?: boolean;
+  openingRecentMemory?: OpeningRecentMemory;
   /** 小说目录页展示的自定义标签，保存在该故事的主线会话上。 */
   catalogTags?: string[];
   /** 从相册设置的剧情封面/头像（data URL）；通常保存在主线会话。 */
@@ -474,6 +505,7 @@ export type StorySession = {
   /** 分线内容已经按时间复制并合并到主线，避免重复合并与重复注入。 */
   mergedIntoMainAt?: string;
   mergedIntoMainSessionId?: string;
+  legacyMergedBefore?: string;
   updatedAt: string;
   customCSS?: string;
   foldTags?: string;            // Comma-separated tag names to fold for this session.
@@ -484,11 +516,13 @@ export type StorySession = {
   lastMessageId?: string;
   lastMessagePreview?: string;
   lastMessageAt?: string;
+  completedRounds?: number;
 };
 
 export type StoryMessageRole = "user" | "assistant" | "system";
 
 export type StoryMessage = {
+  mergeOrigin?: { sessionId: string; messageId: string };
   id: string;
   sessionId: string;
   role: StoryMessageRole;
@@ -496,11 +530,38 @@ export type StoryMessage = {
   contextRole?: StoryMessageRole;
   rawContent: string;
   renderedContent?: string;
+  imageRef?: string;
+  illustration?: StoryIllustration;
+  round?: number;
+  activeReplyVersionId?: string;
+  replyVersions?: StoryReplyVersion[];
   storySummary?: string;
   regexSignature?: string;
   parserVersion?: number;
   createdAt: string;
 };
+
+export type StoryIllustrationDetails = {
+  referenceMode?: "text" | "depicted";
+  participantIds?: string[];
+  depictedCharacterIds?: string[];
+  userVisible?: boolean;
+  description: string;
+  characterId: string;
+  useCharacterReference: boolean;
+  useUserReference: boolean;
+};
+
+export type StoryIllustration = ({ state: "ready"; mediaRef: string } | { state: "failed" }) & {
+  details?: StoryIllustrationDetails;
+};
+export type StoryReplyContent = Pick<StoryMessage, "rawContent" | "renderedContent" | "storySummary" | "regexSignature" | "parserVersion" | "illustration">;
+export type StoryReplyVersion = StoryReplyContent & { id: string };
+
+export function storyReplyVersion(message: StoryMessage): StoryReplyVersion {
+  const { rawContent, renderedContent, storySummary, regexSignature, parserVersion, illustration } = message;
+  return { id: message.activeReplyVersionId ?? message.id, rawContent, renderedContent, storySummary, regexSignature, parserVersion, illustration };
+}
 
 export type StoryProjectionEntry = {
   id: string;
@@ -530,6 +591,11 @@ registerKvMigration(STORY_GROUPS_KEY);
 let _hydrated = false;
 let _sessionsCache: StorySession[] = [];
 let _messagesCache: StoryMessage[] = [];
+/** Restore only media fields, keeping in-flight text edits intact. */
+export function refreshStoryImageRecord(row: StoryMessage) {
+  _messagesCache = _messagesCache.map(message => message.id === row.id ? { ...message, imageRef:row.imageRef, illustration:row.illustration,
+    replyVersions:message.replyVersions?.map(version => ({...version,illustration:row.replyVersions?.find(item=>item.id===version.id)?.illustration??version.illustration})) } : message);
+}
 
 function generateId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -797,6 +863,11 @@ export type CreateStorySessionOptions = {
   branchOrder?: number;
   inheritRecentMemory?: boolean;
   independentStory?: boolean;
+  openingRecentMemory?: OpeningRecentMemory;
+  autoStartPrompt?: string;
+  autoStartRequestedAt?: string;
+  /** Used by the awaited creation helper to roll back failed writes cleanly. */
+  deferPersistence?: boolean;
   baseSession?: StorySession;
 };
 
@@ -846,6 +917,9 @@ export function createOrGetStorySession(characterId: string, options: CreateStor
     inheritRecentMemory: branchId === "main" ? true : Boolean(options.inheritRecentMemory),
     inheritRecentMemoryLocked: branchId !== "main" && Boolean(options.inheritRecentMemory),
     independentStory: branchId === "main" ? false : Boolean(options.independentStory),
+    openingRecentMemory: branchId !== "main" && options.independentStory ? options.openingRecentMemory : undefined,
+    autoStartPrompt: options.autoStartPrompt,
+    autoStartRequestedAt: options.autoStartRequestedAt,
     createdAt: now,
     updatedAt: now,
     foldTags: base?.foldTags ?? "think,thinking,story_status,story_theater",
@@ -854,9 +928,32 @@ export function createOrGetStorySession(characterId: string, options: CreateStor
     settings: base?.settings ? { ...base.settings } : undefined,
     uiPrefs: base?.uiPrefs ? { ...base.uiPrefs } : {},
   };
-  _sessionsCache.unshift(session);
-  storyDb.sessions.put(session).catch(() => undefined);
+  if (!options.deferPersistence) {
+    _sessionsCache.unshift(session);
+    storyDb.sessions.put(session).catch(() => undefined);
+  }
   return session;
+}
+
+const pendingStoryCreations = new Map<string, Promise<StorySession>>();
+export async function createStorySessionWithOpeningMemory(characterId: string,
+  options: CreateStorySessionOptions & { readOpeningRecentMemory?: boolean }): Promise<StorySession> {
+  const ownerType = options.ownerType ?? "single", ownerId = options.ownerId?.trim() || characterId, branchId = options.branchId?.trim() || "main";
+  const existing = loadStorySessionsForOwner(ownerType, ownerId).find(session => (session.branchId ?? "main") === branchId);
+  if (existing) return existing;
+  const key = JSON.stringify([ownerType, ownerId, branchId]);
+  const pending = pendingStoryCreations.get(key);
+  if (pending) return pending;
+  const creation = (async () => {
+    const openingRecentMemory = branchId !== "main" && options.independentStory && options.readOpeningRecentMemory
+      ? await (await import("./opening-recent-memory")).captureOpeningRecentMemory([characterId, ...(options.participantIds ?? [])], "story") : undefined;
+    const session = createOrGetStorySession(characterId, { ...options, openingRecentMemory, deferPersistence: true });
+    await storyDb.sessions.put(session);
+    if (!_sessionsCache.some(item => item.id === session.id)) _sessionsCache.unshift(session);
+    return session;
+  })();
+  pendingStoryCreations.set(key, creation);
+  try { return await creation; } finally { pendingStoryCreations.delete(key); }
 }
 
 export function deleteStorySessions(sessionIds: string[], options?: { allowMain?: boolean }): void {
@@ -875,6 +972,18 @@ export function deleteStorySessions(sessionIds: string[], options?: { allowMain?
   }).catch(() => undefined);
 }
 
+export async function deleteStorySessionsPersisted(sessionIds:string[]) {
+  await (await import("./generated-image-products")).collectStoryImageProducts();
+  const ids=new Set(sessionIds),sessions=_sessionsCache.filter(session=>ids.has(session.id)&&(session.branchId||"main")!=="main");
+  const removed=new Set(sessions.map(session=>session.id));
+  await storyDb.transaction("rw",storyDb.sessions,storyDb.messages,async()=>{
+    await storyDb.sessions.bulkDelete([...removed]);
+    for(const id of removed)await storyDb.messages.where("sessionId").equals(id).delete();
+  });
+  _sessionsCache=_sessionsCache.filter(session=>!removed.has(session.id));
+  _messagesCache=_messagesCache.filter(message=>!removed.has(message.sessionId));
+}
+
 export type MergeStoryBranchesResult = {
   mergedSessionIds: string[];
   skippedSessionIds: string[];
@@ -885,33 +994,56 @@ export type MergeStoryBranchesResult = {
  * 将用户选择的普通分线按原始时间并入主线。
  * 来源分线保留在目录中，但标记为已合并；其投影随后不再重复注入。
  */
-export function mergeStoryBranchesIntoMain(ownerType: StoryOwnerType, ownerId: string, sourceSessionIds: string[]): MergeStoryBranchesResult {
-  const sessions = loadStorySessionsForOwner(ownerType, ownerId);
-  const main = sessions.find((session) => (session.branchId || "main") === "main");
-  if (!main) return { mergedSessionIds: [], skippedSessionIds: sourceSessionIds, copiedMessageCount: 0 };
-  const requested = new Set(sourceSessionIds);
-  const sources = sessions.filter((session) => requested.has(session.id) && (session.branchId || "main") !== "main");
-  const eligible = sources.filter((session) => !session.independentStory && !session.mergedIntoMainAt);
-  const skippedSessionIds = sources.filter((session) => !eligible.includes(session)).map((session) => session.id);
-  const existing = loadStoryMessages(main.id);
-  const copied = eligible.flatMap((source) => loadStoryMessages(source.id).map((message) => ({
-    ...message,
-    id: generateId("story_merge"),
-    sessionId: main.id,
-  })));
-  if (copied.length) {
-    replaceStoryMessages(main.id, [...existing, ...copied].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)));
-  }
+function pendingBranchMessages(session: StorySession, main: StorySession): StoryMessage[] {
+  const copied = new Set(loadStoryMessages(main.id).filter(message => message.mergeOrigin?.sessionId === session.id).map(message => message.mergeOrigin!.messageId));
+  const legacyBefore = session.legacyMergedBefore || (copied.size === 0 ? session.mergedIntoMainAt : undefined);
+  return loadStoryMessages(session.id).filter(message => !copied.has(message.id)
+    && (!legacyBefore || message.createdAt > legacyBefore));
+}
+
+export function pendingStoryBranchIds(sessions: StorySession[]): string[] {
+  const main = sessions.find(session => (session.branchId || "main") === "main");
+  if (!main) return [];
+  return sessions.filter(session => (session.branchId || "main") !== "main" && !session.independentStory && pendingBranchMessages(session, main).length > 0).map(session => session.id);
+}
+
+/** Save the main and source records in one transaction. Retained branches can add new messages later. */
+export async function mergeStoryBranchesIntoMain(ownerType: StoryOwnerType, ownerId: string, sourceSessionIds: string[], removeSources = false): Promise<MergeStoryBranchesResult> {
+  await (await import("./generated-image-products")).collectStoryImageProducts();
+  const sessions = loadStorySessionsForOwner(ownerType, ownerId), requested = new Set(sourceSessionIds);
+  const main = sessions.find(session => (session.branchId || "main") === "main");
+  if (!main) throw new Error("找不到主线剧情，请重新打开目录。");
+  if ([...requested].some(id => !sessions.some(session => session.id === id && id !== main.id && !session.independentStory))) throw new Error("只能合并当前角色或多人组的普通分线。");
+  const eligible = sessions.filter(session => requested.has(session.id) && pendingBranchMessages(session, main).length);
+  if (!eligible.length) return { mergedSessionIds: [], skippedSessionIds: [...requested], copiedMessageCount: 0 };
+  const touched = [main, ...eligible];
+  const snapshot = new Map(touched.map(session => [session.id, loadStoryMessages(session.id)]));
+  const copied = eligible.flatMap(session => pendingBranchMessages(session, main).map(message => ({ ...message,
+    id: generateId("story_merge"), sessionId: main.id, mergeOrigin: { sessionId: session.id, messageId: message.id } })));
   const mergedAt = new Date().toISOString();
-  for (const source of eligible) {
-    updateStorySession(source.id, { mergedIntoMainAt: mergedAt, mergedIntoMainSessionId: main.id });
-  }
-  if (eligible.length) updateStorySession(main.id, { updatedAt: mergedAt });
-  return {
-    mergedSessionIds: eligible.map((session) => session.id),
-    skippedSessionIds,
-    copiedMessageCount: copied.length,
-  };
+  const nextMain = { ...main, updatedAt: mergedAt, completedRounds: [...snapshot.get(main.id)!, ...copied].filter(message => message.role === "assistant").length };
+  const nextSources = eligible.map(session => ({ ...session, mergedIntoMainAt: mergedAt, mergedIntoMainSessionId: main.id,
+    legacyMergedBefore:session.legacyMergedBefore || (snapshot.get(main.id)!.some(message=>message.mergeOrigin?.sessionId===session.id)?undefined:session.mergedIntoMainAt) }));
+  const fingerprint = (messages: StoryMessage[]) => JSON.stringify(messages.slice().sort((a,b) => a.id.localeCompare(b.id)));
+  await storyDb.transaction("rw", storyDb.sessions, storyDb.messages, async () => {
+    for (const session of touched) {
+      const stored = await storyDb.sessions.get(session.id);
+      const messages = await storyDb.messages.where("sessionId").equals(session.id).toArray();
+      if (JSON.stringify(stored) !== JSON.stringify(session) || fingerprint(messages) !== fingerprint(snapshot.get(session.id)!)
+        || fingerprint(loadStoryMessages(session.id)) !== fingerprint(snapshot.get(session.id)!)) throw new Error("剧情有新内容，请重新确认合并。");
+    }
+    await storyDb.messages.bulkPut(copied);
+    await storyDb.sessions.put(nextMain);
+    if (removeSources) {
+      await storyDb.sessions.bulkDelete(eligible.map(session => session.id));
+      await storyDb.messages.bulkDelete(eligible.flatMap(session => snapshot.get(session.id)!.map(message => message.id)));
+    } else await storyDb.sessions.bulkPut(nextSources);
+    if (touched.some(session => fingerprint(loadStoryMessages(session.id)) !== fingerprint(snapshot.get(session.id)!))) throw new Error("剧情有新内容，请重新确认合并。");
+  });
+  const removed = new Set(removeSources ? eligible.map(session => session.id) : []);
+  _messagesCache = [..._messagesCache.filter(message => !removed.has(message.sessionId)), ...copied];
+  _sessionsCache = _sessionsCache.filter(session => !removed.has(session.id)).map(session => session.id === main.id ? nextMain : nextSources.find(source => source.id === session.id) ?? session);
+  return { mergedSessionIds: eligible.map(session => session.id), skippedSessionIds: [...requested].filter(id => !eligible.some(session => session.id === id)), copiedMessageCount: copied.length };
 }
 
 function sanitizeStoryGroup(raw: unknown): StoryGroup | null {
@@ -1002,11 +1134,19 @@ export function updateStorySession(sessionId: string, updates: Partial<StorySess
   return next;
 }
 
+export function nextStoryRound(sessionId: string) {
+  const session = _sessionsCache.find(item => item.id === sessionId);
+  return session ? (session.completedRounds ?? 0) + 1 : undefined;
+}
+
 export function pushStoryMessage(
-  input: Omit<StoryMessage, "id" | "createdAt">
+  input: Omit<StoryMessage, "id" | "createdAt">,
+  countRound = false,
 ): StoryMessage {
+  const rounds = countRound ? nextStoryRound(input.sessionId) : undefined;
   const message: StoryMessage = {
     ...input,
+    round: rounds ?? input.round,
     id: generateId("story_msg"),
     createdAt: new Date().toISOString(),
   };
@@ -1020,9 +1160,54 @@ export function pushStoryMessage(
     lastMessagePreview: preview,
     lastMessageAt: message.createdAt,
     updatedAt: message.createdAt,
+    ...(rounds === undefined ? {} : { completedRounds: rounds }),
   });
 
   return message;
+}
+
+export function saveStoryReplyVersion(messageId: string, content: StoryReplyContent): StoryMessage | undefined {
+  const current = _messagesCache.find(message => message.id === messageId && message.role === "assistant");
+  if (!current) return;
+  const { id, ...initial } = storyReplyVersion(current);
+  const versionId = generateId("story_reply");
+  const next = { ...current, ...content, illustration: content.illustration, activeReplyVersionId: versionId,
+    replyVersions: [...(current.replyVersions ?? [{ id, ...initial }]), { id: versionId, ...content }] };
+  const messages = loadStoryMessages(current.sessionId);
+  const tail = new Set(messages.slice(messages.findIndex(message => message.id === current.id) + 1).map(message => message.id));
+  _messagesCache = _messagesCache.filter(message => !tail.has(message.id)).map(message => message.id === current.id ? next : message);
+  void storyDb.transaction("rw", storyDb.messages, async () => {
+    await storyDb.messages.bulkDelete([...tail]);
+    await storyDb.messages.put(next);
+  }).catch(() => undefined);
+  updateStorySession(next.sessionId, { lastMessageId: next.id, lastMessagePreview: next.rawContent.replace(/\s+/g, " ").trim().slice(0, 64), lastMessageAt: next.createdAt });
+  return next;
+}
+
+export function selectStoryReplyVersion(messageId: string, versionId: string) {
+  const index = _messagesCache.findIndex(message => message.id === messageId);
+  const current = _messagesCache[index];
+  const version = current?.replyVersions?.find(item => item.id === versionId);
+  if (!current || !version) return;
+  const { id, ...content } = version;
+  const next = { ...current, ...content, activeReplyVersionId: id };
+  _messagesCache[index] = next;
+  storyDb.messages.put(next).catch(() => undefined);
+  return next;
+}
+
+export function saveStoryIllustration(messageId: string, versionId: string, rawContent: string, illustration?: StoryIllustration) {
+  const index = _messagesCache.findIndex(message => message.id === messageId);
+  const current = _messagesCache[index];
+  if (!current) return false;
+  const active = storyReplyVersion(current);
+  const target = active.id === versionId ? active : current.replyVersions?.find(item => item.id === versionId);
+  if (!target || target.rawContent !== rawContent) return false;
+  const next = { ...current, illustration: active.id === versionId ? illustration : current.illustration,
+    replyVersions: current.replyVersions?.map(item => item.id === versionId ? { ...item, illustration } : item) };
+  _messagesCache[index] = next;
+  storyDb.messages.put(next).catch(() => undefined);
+  return true;
 }
 
 /** 把指定分页设为剧情 APP 下次打开的目标页，可由聊天邀请等跨 APP 流程调用。 */
@@ -1050,10 +1235,14 @@ export function deleteStoryMessage(messageId: string): void {
 export function deleteStoryMessagesFrom(sessionId: string, messageId: string): void {
     const msg = _messagesCache.find(m => m.id === messageId);
     if (!msg) return;
-    const idsToDelete = _messagesCache
-        .filter(m => m.sessionId === sessionId && m.createdAt >= msg.createdAt)
-        .map(m => m.id);
-    _messagesCache = _messagesCache.filter(m => !idsToDelete.includes(m.id));
+    const idsToDelete: string[] = [];
+    _messagesCache = _messagesCache.filter(m => {
+        if (m.sessionId === sessionId && m.createdAt >= msg.createdAt) {
+            idsToDelete.push(m.id);
+            return false;
+        }
+        return true;
+    });
     storyDb.messages.bulkDelete(idsToDelete).catch(() => undefined);
 }
 
@@ -1061,14 +1250,18 @@ export function deleteStoryMessagesFrom(sessionId: string, messageId: string): v
 export function editStoryMessage(messageId: string, newRawContent: string): void {
     const idx = _messagesCache.findIndex(m => m.id === messageId);
     if (idx === -1) return;
-    _messagesCache[idx] = {
-        ..._messagesCache[idx],
+    const previous = _messagesCache[idx];
+    const changed = {
+        ...previous,
         rawContent: newRawContent,
         renderedContent: undefined,
         regexSignature: undefined,
         parserVersion: undefined,
     };
-    storyDb.messages.put(_messagesCache[idx]).catch(() => undefined);
+    const version = storyReplyVersion(changed);
+    changed.replyVersions = changed.replyVersions?.map(item => item.id === version.id ? version : item);
+    _messagesCache[idx] = changed;
+    storyDb.messages.put(changed).catch(() => undefined);
 }
 
 export function replaceStoryMessages(sessionId: string, messages: StoryMessage[]): void {
@@ -1105,7 +1298,6 @@ export function loadStoryProjectionEntries(
   const sessions = _sessionsCache.filter((item) => {
     const participants = item.participantIds?.length ? item.participantIds : [item.characterId];
     if (!participants.includes(characterId)) return false;
-    if (item.mergedIntoMainAt && (item.branchId || "main") !== "main") return false;
     if (options?.includeUnmemorized) return true;
     if ((item.branchId || "main") === "main") return true;
     if (item.independentStory) return Boolean(item.includedInMemoryAt);
@@ -1114,13 +1306,21 @@ export function loadStoryProjectionEntries(
   if (!sessions.length) return [];
   const sessionLabels = new Map(sessions.map(session => [session.id, session.title || session.branchName || ((session.branchId || "main") === "main" ? "主线" : "分线")]));
   const sessionById = new Map(sessions.map(session => [session.id, session]));
-  const messages = sessions.flatMap((session) => loadStoryMessages(session.id))
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const sessionOrder = new Map(sessions.map((session, index) => [session.id, index]));
+  const messages = _messagesCache.filter(message => sessionOrder.has(message.sessionId))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || sessionOrder.get(a.sessionId)! - sessionOrder.get(b.sessionId)!);
+  const copiedOrigins = new Set(_messagesCache.filter(message => message.mergeOrigin).map(message => JSON.stringify([message.mergeOrigin!.sessionId, message.mergeOrigin!.messageId])));
+  const copiedSessions = new Set(_messagesCache.flatMap(message => message.mergeOrigin ? [message.mergeOrigin.sessionId] : []));
+  const legacyWatermarks = new Map(sessions.filter(session => (session.branchId || "main") !== "main").map(session => [session.id,
+    session.legacyMergedBefore || (!copiedSessions.has(session.id) ? session.mergedIntoMainAt : undefined)]));
   const projections: StoryProjectionEntry[] = [];
 
   for (let i = 0; i < messages.length; i++) {
     const current = messages[i];
     if (current.role !== "assistant") continue;
+    if (copiedOrigins.has(JSON.stringify([current.sessionId, current.id]))) continue;
+    const legacyBefore = legacyWatermarks.get(current.sessionId);
+    if (legacyBefore && current.createdAt <= legacyBefore) continue;
     if (options?.afterTimestamp && current.createdAt <= options.afterTimestamp) continue;
 
     if (!current.storySummary && !options?.includeUnmemorized) continue;
@@ -1138,4 +1338,39 @@ export function loadStoryProjectionEntries(
   }
 
   return projections;
+}
+
+/** Commit a facing continuation and all its messages together before navigating. */
+export async function continueFacingInStory(meeting: import("./facing-storage").FacingMeeting,
+  identity: import("@/components/settings/user-identity").UserIdentity | null,
+): Promise<StorySession> {
+  const participants = [...new Set(meeting.participantIds ?? meeting.mapContext?.participantIds ?? [meeting.characterId])];
+  if(participants.length!==1)throw new Error("多人面对面不支持衔接剧情。");
+  await hydrateStoryStorage();
+  const snapshotKey = JSON.stringify([meeting.id, meeting.turns.at(-1)?.id ?? "", meeting.updatedAt, meeting.scene]);
+  const groupId=meeting.characterId,ownerType="single" as const;
+  const main=createOrGetStorySession(meeting.characterId,{ownerType,ownerId:groupId,participantIds:participants});
+  let saved!: StorySession; let copied: StoryMessage[]=[];
+  await storyDb.transaction("rw",storyDb.sessions,storyDb.messages,async()=>{
+    const existing=(await storyDb.sessions.toArray()).find(item=>item.facingSourceKey===snapshotKey);
+    if(existing){saved=existing;copied=await storyDb.messages.where("sessionId").equals(existing.id).toArray();return;}
+    const now=new Date().toISOString(),id=generateId("story_sess");
+    saved={...main,id,branchId:`facing_${generateId("branch")}`,branchName:`面对面续写 · ${meeting.scene?.sceneName||meeting.title||"当前对话"}`,
+      branchOrder:Math.max(0,..._sessionsCache.filter(s=>s.ownerId===groupId).map(s=>s.branchOrder??0))+1,createdAt:now,updatedAt:now,
+      inheritRecentMemory:false,inheritRecentMemoryLocked:false,independentStory:meeting.type==="independent",autoStartPrompt:undefined,
+      facingSourceKey:snapshotKey,facingIdentity:identity,sourceFacingMeetingId:meeting.id};
+    const description=`【从面对面继续】当前场景：${meeting.scene?.sceneName??"默认场景"}。继续这段已经发生的对话，不重新开场。用户：${identity?.name??"用户"}。`;
+    copied=[{id:`${id}:scene`,sessionId:id,role:"system",rawContent:description,createdAt:new Date(Math.max(Date.now(),Date.parse(meeting.turns.at(-1)?.at??meeting.createdAt)||0)+1).toISOString()},...meeting.turns.map(turn=>({
+      id:`${id}:facing:${turn.id}`,sessionId:id,role:turn.role,rawContent:`【${turn.sceneName}】${turn.role==="assistant"?turn.speakerName||"角色":identity?.name||"用户"}：${turn.segments?.length?facingVisibleSegments(turn).map(part=>part.text).join("\n"):[turn.text,turn.action].filter(Boolean).join("\n")}`,
+      imageRef:turn.imageRef,createdAt:turn.at,
+    }))];
+    const last=copied.at(-1);saved={...saved,lastMessageId:last?.id,lastMessagePreview:last?.rawContent.slice(0,200),lastMessageAt:last?.createdAt,completedRounds:meeting.completedRounds??0};
+    await storyDb.sessions.put(saved);await storyDb.messages.bulkPut(copied);
+  });
+  _sessionsCache=[saved,..._sessionsCache.filter(s=>s.id!==saved.id)];
+  _messagesCache=[..._messagesCache.filter(m=>m.sessionId!==saved.id),...copied];
+  const key=`${ownerType}:${groupId}`;let pages:Record<string,string>={};try{pages=JSON.parse(kvGet("story-active-page-map-v1")??"{}");}catch{}
+  kvSet("story-active-page-map-v1",JSON.stringify({...pages,[key]:saved.id}));
+  kvSet("story-last-active-character-id",meeting.characterId);kvSet("story-last-active-target-v1",JSON.stringify({ownerType,ownerId:groupId}));
+  return saved;
 }

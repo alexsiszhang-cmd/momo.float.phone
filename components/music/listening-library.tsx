@@ -8,12 +8,13 @@ import { loadChatSessions, pushChatMessage } from "@/lib/chat-storage";
 import { loadCharacters } from "@/lib/character-storage";
 import { activateListeningSong } from "@/lib/listening-playback";
 import { resolveListeningSongCover } from "@/lib/listening-song-cover";
-import { getListeningRoom, inviteListeningRoom, startDirectListeningRoom, inviteGroupListeningRoom } from "@/lib/listen-together";
+import { loadChatScope, sessionMatchesChatScope } from "@/lib/chat-scope-storage";
+import { getListeningRoom, sendListeningInvitation } from "@/lib/listen-together";
 import { ListeningSongPicker } from "./listening-song-picker";
 import type { MusicTrack } from "@/lib/music-storage";
 import { createListeningPlaylist, editListeningPlaylist, deleteListeningPlaylist, listeningRanking, loadListeningLibrary, LISTENING_LIBRARY_EVENT, type SharedListeningSong } from "@/lib/listening-library";
 import { resolveUserIdentity } from "@/lib/settings-storage";
-import { ListeningAvatar, useListeningPresence } from "./listening-presence";
+import { ListeningAvatar, ListeningPlayerPresence, useListeningPresence } from "./listening-presence";
 import styles from "./listening-library.module.css";
 import ListeningAlbumShelf from "./listening-album-shelf";
 
@@ -77,7 +78,7 @@ export default function ListeningLibrary({ sessionId, heroActions, heroSessionId
     const [songPickerSessionId, setSongPickerSessionId] = useState<string | null>(null);
     useEffect(() => { const update = () => refresh(n => n + 1); const events = [LISTENING_LIBRARY_EVENT, "settings-bindings-updated", "chat-sessions-updated"]; events.forEach(e => window.addEventListener(e, update)); return () => events.forEach(e => window.removeEventListener(e, update)); }, []);
     const chars = loadCharacters();
-    const sessions = loadChatSessions().filter(s => !(s as any).isSpectator);
+    const sessions = loadChatSessions().filter(s => !s.isSpectator && sessionMatchesChatScope(s, loadChatScope()));
     const session = sessions.find(s => s.id === scope);
     const getCharAvatar = (contactId?: string) => {
         const c = chars.find(item => item.id === contactId);
@@ -134,36 +135,9 @@ export default function ListeningLibrary({ sessionId, heroActions, heroSessionId
             }
             const target = sessions.find(s => s.id === id);
             if (!target) return;
-            const invitation = target.isGroup
-                ? inviteGroupListeningRoom(id)
-                : startDirectListeningRoom(id, target.contactId, {
-                    title: track.title,
-                    artist: track.artist,
-                    coverUrl: track.coverUrl
-                });
-            pushChatMessage({
-                sessionId: id,
-                role: "user",
-                content: `邀请你一起听《${track.title}》。`,
-                mediaType: "listening_invite",
-                mediaData: {
-                    listeningInvite: {
-                        roomId: invitation.id,
-                        initiator: "user",
-                        response: "accepted",
-                        title: track.title,
-                        artist: track.artist,
-                        coverUrl: track.coverUrl
-                    }
-                }
-            });
-            pushChatMessage({
-                sessionId: id,
-                role: "system",
-                content: `你和${sessionName(id)}开始了一起听。`
-            });
+            sendListeningInvitation(id, {title: track.title, artist: track.artist, coverUrl: track.coverUrl});
             setInvitePicker(false);
-            setNotice("已开启一起听，播放中");
+            setNotice("邀请已发送，等待角色回应");
         } catch (e) { setNotice(e instanceof Error ? e.message : "邀请失败"); }
     };
     const act = (fn: () => void) => { try { fn(); setNotice(""); } catch (e) { setNotice(e instanceof Error ? e.message : "操作失败"); } };
@@ -192,7 +166,8 @@ export default function ListeningLibrary({ sessionId, heroActions, heroSessionId
             <div className={styles.photoReveal} data-expanded={hasListeningState}><div className={styles.photoStage}>
                 {hasListeningState && <div className={styles.pair} data-joined={joined}><span className={styles.heroAvatar}><span className={styles.heroPhoto}><ListeningAvatar src={presence.userAvatar} name={presence.userName} /></span></span><span className={styles.heroAvatar}><span className={styles.heroPhoto}><ListeningAvatar src={partnerAvatar} name={presence.name} /></span></span></div>}
             </div></div>
-            {heroActions ? <div className={styles.heroActions}>{heroActions}</div> : <><button className={styles.inviteButton} disabled={!!presence.room} onClick={() => setInvitePicker(!invitePicker)} aria-expanded={invitePicker}>{presence.room ? (joined ? (heroRoom?.startedAt ? `一起听了${Math.max(0, Math.floor((Date.now() - heroRoom.startedAt) / 60000))}分钟` : "一起听进行中") : "等待加入") : "邀请一起听"}</button>{invitePicker && <div className={styles.invitePicker} role="group" aria-label="邀请一起听的聊天" onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); setInvitePicker(false); } }}><div className={styles.inviteHeading}>邀请谁来听<button aria-label="收起邀请列表" onClick={() => setInvitePicker(false)}>×</button></div>{sessions.map(s => <button className={styles.inviteRow} key={s.id} onClick={() => invite(s.id)}><span className={styles.avatar}><ListeningAvatar src={sessionAvatar(s)} name={sessionName(s.id)} /></span><span className={styles.inviteLabel}><strong>{sessionName(s.id)}</strong><small>{s.isGroup ? "群聊 · 一起分享此刻" : "一起听同一首歌"}</small></span><Plus size={16} /></button>)}{!sessions.length && <p>先建立一个聊天室</p>}</div>}</>}
+            {heroRoom && <ListeningPlayerPresence />}
+            {heroActions ? <div className={styles.heroActions}>{heroActions}</div> : <><button className={styles.inviteButton} disabled={!!presence.room && presence.room.status !== "declined"} onClick={() => heroSessionId ? invite(heroSessionId) : setInvitePicker(!invitePicker)} aria-expanded={invitePicker}>{presence.room && presence.room.status !== "declined" ? (joined ? (heroRoom?.startedAt ? `一起听了${Math.max(0, Math.floor((Date.now() - heroRoom.startedAt) / 60000))}分钟` : "一起听进行中") : "等待加入") : "邀请一起听"}</button>{invitePicker && <div className={styles.invitePicker} role="group" aria-label="邀请一起听的聊天" onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); setInvitePicker(false); } }}><div className={styles.inviteHeading}>邀请谁来听<button aria-label="收起邀请列表" onClick={() => setInvitePicker(false)}>×</button></div>{sessions.map(s => <button className={styles.inviteRow} key={s.id} onClick={() => invite(s.id)}><span className={styles.avatar}><ListeningAvatar src={sessionAvatar(s)} name={sessionName(s.id)} /></span><span className={styles.inviteLabel}><strong>{sessionName(s.id)}</strong><small>{s.isGroup ? "群聊 · 一起分享此刻" : "一起听同一首歌"}</small></span><Plus size={16} /></button>)}{!sessions.length && <p>先建立一个聊天室</p>}</div>}</>}
         </div>}
         {!sessionId && <div className={styles.sectionHead}><h3>陪伴时光</h3></div>}
         {tab === "rank" ? <>

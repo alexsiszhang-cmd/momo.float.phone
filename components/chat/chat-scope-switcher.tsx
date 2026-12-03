@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useState, type ReactNode } from "react";
-import { Check, ChevronRight, Globe2, MessageCircleMore, Pencil, Plus, RotateCcw, SlidersHorizontal, UserRound } from "lucide-react";
+import { createPortal } from "react-dom";
+import { Check, ChevronRight, Globe2, MessageCircleMore, Plus, RotateCcw, SlidersHorizontal, UserRound } from "lucide-react";
 import { BottomSheet } from "@/components/ui/modal";
 import { loadUserIdentities } from "@/lib/settings-storage";
 import { loadCharacterWorldGroups } from "@/lib/character-world-storage";
@@ -17,33 +18,19 @@ import {
 import {
     CHAT_ALT_ACCOUNTS_UPDATED_EVENT,
     createChatAltAccount,
-    deleteChatAltAccount,
     loadChatAltAccounts,
     updateChatAltAccount,
-    type ChatAltAccount,
+    deleteChatAltAccount,
 } from "@/lib/chat-alt-account-storage";
 
 export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: ChatScopeState) => void }) {
     const [open, setOpen] = useState(false);
+    const [portalTarget, setPortalTarget] = useState<HTMLElement | null>(null);
     const [expanded, setExpanded] = useState<"account" | "identity" | "world" | null>(null);
     const [scope, setScope] = useState<ChatScopeState>(() => loadChatScope());
     const [creatingAccount, setCreatingAccount] = useState(false);
     const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
-    const [accountDraft, setAccountDraft] = useState({ userIdentityId: "", nickname: "", gender: "", age: "", signature: "", avatarUrl: "", persona: "" });
-
-    const startEditAccount = (account: ChatAltAccount) => {
-        setEditingAccountId(account.id);
-        setAccountDraft({
-            userIdentityId: account.userIdentityId,
-            nickname: account.nickname,
-            gender: account.gender || "",
-            age: account.age || "",
-            signature: account.signature || "",
-            avatarUrl: account.avatarUrl || "",
-            persona: account.persona || "",
-        });
-        setCreatingAccount(true);
-    };
+    const [accountDraft, setAccountDraft] = useState({ userIdentityId: "", nickname: "", gender: "", age: "", signature: "", avatarUrl: "" });
 
     useEffect(() => {
         const sync = () => setScope(loadChatScope());
@@ -84,8 +71,14 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
                 type="button"
                 className="page-back-btn relative"
                 aria-label="切换身份和世界观"
+                aria-expanded={open}
                 title={getChatScopeLabel(scope)}
-                onClick={() => {
+                onClick={(event) => {
+                    // Keep the sheet out of the header's backdrop/stacking context.
+                    // Nested phones must keep their filter inside their own screen.
+                    setPortalTarget(event.currentTarget.closest<HTMLElement>(
+                        '.story-floating-chat-app, .story-mini-phone-modal-layer, [data-ui="phone-screen"]',
+                    ) ?? event.currentTarget.closest<HTMLElement>(".chat-app") ?? document.body);
                     setExpanded(null);
                     setCreatingAccount(false);
                     setOpen(true);
@@ -95,10 +88,11 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
                 {isFiltered && <span className="absolute right-[5px] top-[5px] h-2 w-2 rounded-full bg-[#ff4d6d] ring-2 ring-[var(--c-page-header-bg,#fff)]" />}
             </button>
 
-            {open && (
+            {open && portalTarget && createPortal(
+                <div className={`chat-scope-modal-layer${portalTarget === document.body ? " chat-scope-viewport-layer" : ""}`} role="dialog" aria-modal="true" aria-label="筛选主页内容">
                 <BottomSheet title="筛选主页内容" onClose={() => setOpen(false)}>
-                    <div className="flex max-h-[68vh] flex-col overflow-y-auto pb-4 overscroll-contain">
-                        <div className="menu-group">
+                    <div className="flex max-h-[58vh] flex-col overflow-y-auto pb-3">
+                        <div className="menu-group overflow-hidden">
                             <ScopeMenuRow
                                 icon={<MessageCircleMore size={18} />}
                                 label="选择小号聊天"
@@ -112,7 +106,7 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
                                 }}
                             />
                             {expanded === "account" && (
-                                <div className="border-t border-[var(--c-border)] bg-[var(--c-page-body-bg)] px-2 py-1 max-h-[42vh] overflow-y-auto overscroll-contain">
+                                <div className="border-t border-[var(--c-border)] bg-[var(--c-page-body-bg)] px-2 py-1">
                                     {!creatingAccount ? (
                                         <>
                                             <ScopeOption
@@ -139,10 +133,13 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
                                                         update({ chatAccountId: account.id, userIdentityId: account.userIdentityId, worldId: null });
                                                         setExpanded(null);
                                                     }}
-                                                    onEdit={() => startEditAccount(account)}
                                                 />
                                                 <div className="flex justify-end gap-3 px-3 pb-2 ts-12">
-                                                    <button type="button" onClick={() => startEditAccount(account)}>编辑</button>
+                                                    <button type="button" onClick={() => {
+                                                        setEditingAccountId(account.id);
+                                                        setAccountDraft({ ...account, avatarUrl: account.avatarUrl || "" });
+                                                        setCreatingAccount(true);
+                                                    }}>编辑</button>
                                                     <button type="button" onClick={() => {
                                                         if (!window.confirm(`删除“${account.nickname}”？历史聊天和记忆将保留。`)) return;
                                                         deleteChatAltAccount(account.id);
@@ -157,7 +154,7 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
                                                 type="button"
                                                 className="menu-item w-full text-left"
                                                 onClick={() => {
-                                                    setAccountDraft({ userIdentityId: identities[0]?.id || "", nickname: "", gender: "", age: "", signature: "", avatarUrl: "", persona: "" });
+                                                    setAccountDraft({ userIdentityId: identities[0]?.id || "", nickname: "", gender: "", age: "", signature: "", avatarUrl: "" });
                                                     setEditingAccountId(null);
                                                     setCreatingAccount(true);
                                                 }}
@@ -168,9 +165,6 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
                                         </>
                                     ) : (
                                         <div className="flex flex-col gap-3 px-2 py-3">
-                                            <div className="ts-13 font-medium text-[var(--c-text)]">
-                                                {editingAccountId ? "编辑独立小号" : "创建独立小号"}
-                                            </div>
                                             <label className="flex flex-col gap-1 ts-12 text-[var(--c-text)]">
                                                 <span>收纳到用户身份</span>
                                                 <select className="ui-input" value={accountDraft.userIdentityId} onChange={event => setAccountDraft(current => ({ ...current, userIdentityId: event.target.value }))}>
@@ -183,38 +177,23 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
                                                 <label className="flex flex-col gap-1 ts-12 text-[var(--c-text)]"><span>性别</span><input className="ui-input" value={accountDraft.gender} onChange={event => setAccountDraft(current => ({ ...current, gender: event.target.value }))} placeholder="选填" /></label>
                                                 <label className="flex flex-col gap-1 ts-12 text-[var(--c-text)]"><span>年龄</span><input className="ui-input" value={accountDraft.age} onChange={event => setAccountDraft(current => ({ ...current, age: event.target.value }))} placeholder="选填" /></label>
                                             </div>
-                                            <label className="flex flex-col gap-1 ts-12 text-[var(--c-text)]">
-                                                <span>个性签名</span>
-                                                <textarea className="ui-textarea min-h-[56px]" value={accountDraft.signature} onChange={event => setAccountDraft(current => ({ ...current, signature: event.target.value }))} placeholder="选填，用于名片与社交主页展示" />
-                                            </label>
-                                            <label className="flex flex-col gap-1 ts-12 text-[var(--c-text)]">
-                                                <span>人物背景与人设</span>
-                                                <textarea
-                                                    className="ui-textarea min-h-[96px]"
-                                                    value={accountDraft.persona}
-                                                    onChange={event => setAccountDraft(current => ({ ...current, persona: event.target.value }))}
-                                                    placeholder="选填。填写该独立人物的性格、外貌特征、生活背景或与角色的专属相识背景等。模型将完全以此作为真实人物认知，绝无小号或掉马猜疑。"
-                                                />
-                                            </label>
+                                            <label className="flex flex-col gap-1 ts-12 text-[var(--c-text)]"><span>个性签名</span><textarea className="ui-textarea min-h-[72px]" value={accountDraft.signature} onChange={event => setAccountDraft(current => ({ ...current, signature: event.target.value }))} placeholder="选填" /></label>
                                             <div className="grid grid-cols-2 gap-2">
-                                                <button type="button" className="ui-btn ui-btn-ghost" onClick={() => { setCreatingAccount(false); setEditingAccountId(null); }}>取消</button>
+                                                <button type="button" className="ui-btn ui-btn-ghost" onClick={() => setCreatingAccount(false)}>取消</button>
                                                 <button
                                                     type="button"
                                                     className="ui-btn ui-btn-primary"
                                                     disabled={!accountDraft.userIdentityId || !accountDraft.nickname.trim()}
                                                     onClick={() => {
-                                                        if (editingAccountId) {
-                                                            updateChatAltAccount(editingAccountId, accountDraft);
-                                                            update({ chatAccountId: editingAccountId, userIdentityId: accountDraft.userIdentityId, worldId: null });
-                                                        } else {
-                                                            const created = createChatAltAccount(accountDraft);
-                                                            update({ chatAccountId: created.id, userIdentityId: created.userIdentityId, worldId: null });
-                                                        }
+                                                        const account = editingAccountId
+                                                            ? accounts.find(item => item.id === editingAccountId)!
+                                                            : createChatAltAccount(accountDraft);
+                                                        updateChatAltAccount(account.id, accountDraft);
+                                                        update({ chatAccountId: account.id, userIdentityId: account.userIdentityId, worldId: null });
                                                         setCreatingAccount(false);
-                                                        setEditingAccountId(null);
                                                         setExpanded(null);
                                                     }}
-                                                >{editingAccountId ? "保存修改" : "保存并切换"}</button>
+                                                >保存并切换</button>
                                             </div>
                                         </div>
                                     )}
@@ -234,7 +213,7 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
                                 }}
                             />
                             {expanded === "identity" && (
-                                <div className="border-t border-[var(--c-border)] bg-[var(--c-page-body-bg)] px-2 py-1 max-h-[42vh] overflow-y-auto overscroll-contain">
+                                <div className="border-t border-[var(--c-border)] bg-[var(--c-page-body-bg)] px-2 py-1">
                                 <ScopeOption
                                     label="全部身份"
                                     description="显示所有身份绑定的内容"
@@ -270,7 +249,7 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
                                 onClick={() => setExpanded(current => current === "world" ? null : "world")}
                             />
                             {expanded === "world" && (
-                                <div className="border-t border-[var(--c-border)] bg-[var(--c-page-body-bg)] px-2 py-1 max-h-[42vh] overflow-y-auto overscroll-contain">
+                                <div className="border-t border-[var(--c-border)] bg-[var(--c-page-body-bg)] px-2 py-1">
                                 <ScopeOption
                                     label="全部世界观"
                                     description="显示所有世界中的内容"
@@ -307,6 +286,8 @@ export function ChatScopeSwitcher({ onScopeChange }: { onScopeChange?: (scope: C
                         </div>
                     </div>
                 </BottomSheet>
+                </div>,
+                portalTarget,
             )}
         </>
     );
@@ -348,45 +329,27 @@ function ScopeOption({
     image,
     selected,
     onClick,
-    onEdit,
 }: {
     label: string;
     description: string;
     image?: string;
     selected: boolean;
     onClick: () => void;
-    onEdit?: () => void;
 }) {
     return (
-        <div className="menu-item w-full flex items-center pr-1">
-            <button type="button" className="flex items-center gap-3 flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer text-inherit" onClick={onClick}>
-                {image ? (
-                    <img src={image} alt="" className="h-9 w-9 shrink-0 rounded-full object-cover" />
-                ) : (
-                    <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--c-input)] text-[var(--c-icon)]">
-                        {label.includes("世界") ? <Globe2 size={17} /> : <UserRound size={17} />}
-                    </span>
-                )}
-                <span className="min-w-0 flex-1">
-                    <span className="menu-label block truncate">{label}</span>
-                    <span className="menu-desc block truncate">{description}</span>
+        <button type="button" className="menu-item w-full text-left" onClick={onClick}>
+            {image ? (
+                <img src={image} alt="" className="h-9 w-9 shrink-0 rounded-full object-cover" />
+            ) : (
+                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--c-input)] text-[var(--c-icon)]">
+                    {label.includes("世界") ? <Globe2 size={17} /> : <UserRound size={17} />}
                 </span>
-                {selected && <Check size={18} className="shrink-0 text-[var(--c-success)] ml-1" />}
-            </button>
-            {onEdit && (
-                <button
-                    type="button"
-                    className="p-2 ml-1 text-[var(--c-icon)] hover:text-[var(--c-text)] shrink-0 bg-transparent border-0 cursor-pointer rounded-full"
-                    title="编辑人设设定"
-                    aria-label="编辑人设设定"
-                    onClick={(e) => {
-                        e.stopPropagation();
-                        onEdit();
-                    }}
-                >
-                    <Pencil size={15} />
-                </button>
             )}
-        </div>
+            <span className="min-w-0 flex-1">
+                <span className="menu-label block truncate">{label}</span>
+                <span className="menu-desc block truncate">{description}</span>
+            </span>
+            {selected && <Check size={18} className="shrink-0 text-[var(--c-success)]" />}
+        </button>
     );
 }

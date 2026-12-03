@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { ProxyAgent, type Dispatcher } from "undici";
 import JSZip from "jszip";
+import { extractGeneratedImage } from "@/lib/image-generation-response";
+import { downloadGeneratedImage } from "@/lib/server-image-download";
 import {
   NOVELAI_DEFAULT_MODEL,
   getNovelAiResolution,
@@ -36,10 +38,6 @@ type ImageGenerationRequest = {
   smeaDyn?: boolean;
 };
 
-type ExtractedImage =
-  | { kind: "b64"; b64: string; mimeType?: string; revisedPrompt?: string }
-  | { kind: "url"; url: string; revisedPrompt?: string };
-
 function getProxyDispatcher(): Dispatcher | undefined {
   const proxyUrl = process.env.https_proxy || process.env.HTTPS_PROXY
     || process.env.http_proxy || process.env.HTTP_PROXY;
@@ -71,73 +69,11 @@ function dataUrlToBlob(dataUrl: string): { blob: Blob; mimeType: string } | null
   return { blob: new Blob([buffer], { type: mimeType }), mimeType };
 }
 
-function cleanBase64(value: string): { b64: string; mimeType?: string } {
-  const match = /^data:([^;]+);base64,([\s\S]+)$/.exec(value.trim());
-  if (match) return { mimeType: match[1], b64: match[2] };
-  return { b64: value.trim() };
-}
-
-function extractFromObject(data: unknown): ExtractedImage | null {
-  if (!data || typeof data !== "object") return null;
-  const record = data as Record<string, unknown>;
-  const revisedPrompt = typeof record.revised_prompt === "string" ? record.revised_prompt : undefined;
-
-  for (const key of ["b64_json", "base64", "b64", "image", "result"]) {
-    const value = record[key];
-    if (typeof value === "string" && value.trim()) {
-      if (/^https?:\/\//i.test(value.trim())) return { kind: "url", url: value.trim(), revisedPrompt };
-      const cleaned = cleanBase64(value);
-      return { kind: "b64", ...cleaned, revisedPrompt };
-    }
-  }
-
-  for (const key of ["url", "image_url"]) {
-    const value = record[key];
-    if (typeof value === "string" && /^https?:\/\//i.test(value.trim())) {
-      return { kind: "url", url: value.trim(), revisedPrompt };
-    }
-    if (value && typeof value === "object") {
-      const nested = (value as Record<string, unknown>).url;
-      if (typeof nested === "string" && /^https?:\/\//i.test(nested.trim())) {
-        return { kind: "url", url: nested.trim(), revisedPrompt };
-      }
-    }
-  }
-
-  for (const key of ["data", "images", "output", "content"]) {
-    const value = record[key];
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        if (typeof item === "string" && item.trim()) {
-          if (/^https?:\/\//i.test(item.trim())) return { kind: "url", url: item.trim(), revisedPrompt };
-          const cleaned = cleanBase64(item);
-          return { kind: "b64", ...cleaned, revisedPrompt };
-        }
-        const nested = extractFromObject(item);
-        if (nested) return { ...nested, revisedPrompt: nested.revisedPrompt || revisedPrompt };
-      }
-    }
-  }
-
-  return null;
-}
-
 async function externalFetch(url: string, init: RequestInit): Promise<Response> {
   const dispatcher = getProxyDispatcher();
   return dispatcher
     ? fetch(url, { ...init, dispatcher } as RequestInit & { dispatcher: Dispatcher })
     : fetch(url, init);
-}
-
-async function fetchImageUrl(url: string): Promise<{ b64: string; mimeType: string }> {
-  const res = await externalFetch(url, { method: "GET", signal: AbortSignal.timeout(45_000) });
-  if (!res.ok) {
-    const err = await res.text().catch(() => "");
-    throw new Error(`图片 URL 下载失败 ${res.status}: ${err.slice(0, 160)}`);
-  }
-  const mimeType = res.headers.get("content-type") || "image/png";
-  const buffer = Buffer.from(await res.arrayBuffer());
-  return { b64: buffer.toString("base64"), mimeType };
 }
 
 async function runNovelAiGeneration(input: ImageGenerationRequest): Promise<{ status: number; body: Record<string, unknown> }> {
@@ -297,7 +233,7 @@ async function runNovelAiGeneration(input: ImageGenerationRequest): Promise<{ st
   }
 }
 
-async function runImageGeneration(input: ImageGenerationRequest): Promise<{ status: number; body: Record<string, unknown> }> {
+async function runImageGeneration(input: ImageGenerationRequest, returnImageUrl: boolean): Promise<{ status: number; body: Record<string, unknown> }> {
   if (input.provider === "novelai") {
     return runNovelAiGeneration(input);
   }
@@ -359,21 +295,24 @@ async function runImageGeneration(input: ImageGenerationRequest): Promise<{ stat
     }
 
     const json = await res.json();
-    const extracted = extractFromObject(json);
+    const extracted = extractGeneratedImage(json);
     if (!extracted) {
       return { status: 502, body: { error: `生图 API 返回中没有找到图片字段：${JSON.stringify(Object.keys(json || {})).slice(0, 200)}` } };
     }
 
     if (extracted.kind === "url") {
-      // Preserve a completed generation even when downloading the CDN result fails.
+      const completed = {
+        generationCompleted: true,
+        imageUrl: extracted.url,
+        revisedPrompt: extracted.revisedPrompt,
+      };
+      // Hand the result back as soon as generation completes. CDN download has a separate deadline.
+      if (returnImageUrl) return { status: 200, body: completed };
       try {
-        const downloaded = await fetchImageUrl(extracted.url);
-        return { status: 200, body: { ...downloaded, revisedPrompt: extracted.revisedPrompt } };
+        const { bytes, mimeType } = await downloadGeneratedImage(extracted.url, AbortSignal.timeout(45_000));
+        return { status: 200, body: { b64: Buffer.from(bytes).toString("base64"), mimeType, revisedPrompt: extracted.revisedPrompt } };
       } catch {
-        return { status: 502, body: {
-          error: "图片已生成，但服务端下载失败", generationCompleted: true,
-          imageUrl: extracted.url, revisedPrompt: extracted.revisedPrompt,
-        } };
+        return { status: 502, body: { ...completed, error: "图片已生成，但服务端下载失败" } };
       }
     }
 
@@ -402,6 +341,8 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "请求体不是有效 JSON" }, { status: 400 });
   }
 
+  const returnImageUrl = req.headers.get("x-image-result-url") === "1";
+
   // 心跳流式模式:立刻开始返回响应并周期性发送心跳字节,把真正的结果附在流末尾。
   // 这样托管平台(Netlify 等)按"流式响应"计时,不会因为上游生图慢(30~120s)
   // 而在缓冲模式的 10~26s 上限处直接 504。旧客户端不带该头时行为不变。
@@ -415,7 +356,7 @@ export async function POST(req: NextRequest) {
             try { controller.enqueue(encoder.encode(" ")); } catch { /* 流已关闭 */ }
           }
         }, 3000);
-        runImageGeneration(input)
+        runImageGeneration(input, returnImageUrl)
           .then(({ status, body }) => {
             controller.enqueue(encoder.encode("\n" + IMAGE_STREAM_RESULT_MARKER + JSON.stringify({ httpStatus: status, ...body })));
           })
@@ -442,6 +383,6 @@ export async function POST(req: NextRequest) {
     });
   }
 
-  const { status, body } = await runImageGeneration(input);
+  const { status, body } = await runImageGeneration(input, returnImageUrl);
   return NextResponse.json(body, { status });
 }

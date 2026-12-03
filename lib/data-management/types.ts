@@ -151,6 +151,7 @@ export type BackupManifest = {
   totalRecords: number;
   /** True when images/multimedia were stripped to keep the backup small. */
   mediaExcluded?: boolean;
+  imagePackage?: boolean;
   /** Dynamic chat/moments images are limited to this many recent days. */
   dynamicImageDays?: 3 | 7;
 };
@@ -165,6 +166,7 @@ export type ImportOptions = {
 };
 
 export type ImportResult = {
+  images?: { restored:number; skipped:number; pending:number; errors:string[] };
   added: number;
   skipped: number;
   overwritten: number;

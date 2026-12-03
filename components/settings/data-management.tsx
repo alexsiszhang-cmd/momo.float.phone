@@ -24,6 +24,8 @@ import {
   UsersRound,
   type LucideIcon,
 } from "lucide-react";
+import { ImageBackupPanel } from "./image-backup-panel";
+import { DEFAULT_IMAGE_SELECTION, type ImageBackupSelection } from "@/lib/image-backup";
 import { DATA_MODULES, getLightModuleIds } from "@/lib/data-management/modules";
 import { BINDING_ACCENTS, CONTENT_APP_ACCENTS } from "@/lib/ui-accent-colors";
 import { Select, Toggle } from "@/components/ui/form";
@@ -77,10 +79,9 @@ type PendingCloudRestore = {
   item: CloudBackupListItem;
 };
 
-type DynamicImageRange = "all" | "7d" | "3d";
 
 type ConfirmRequest =
-  | { type: "export"; moduleIds: DataModuleId[]; labels: string; dynamicImageDays?: 3 | 7 }
+  | { type: "export"; moduleIds: DataModuleId[]; labels: string; images?: ImageBackupSelection }
   | { type: "import"; moduleIds: DataModuleId[]; labels: string; overwrite: boolean }
   | { type: "clear"; moduleIds: DataModuleId[]; labels: string }
   | { type: "media-maintenance" }
@@ -285,7 +286,8 @@ function buildRestartMessage(summary: string): string {
 export function DataManagement({ onNotice }: DataManagementProps) {
   const [snapshot, setSnapshot] = useState<DataSnapshot | null>(null);
   const [selectedExportModules, setSelectedExportModules] = useState<DataModuleId[]>(ALL_MODULE_IDS);
-  const [dynamicImageRange, setDynamicImageRange] = useState<DynamicImageRange>("all");
+  const [imageSelection, setImageSelection] = useState<ImageBackupSelection>(DEFAULT_IMAGE_SELECTION);
+  const [attachImages, setAttachImages] = useState(false);
   const [selectedImportModules, setSelectedImportModules] = useState<DataModuleId[]>([]);
   const [selectedClearModules, setSelectedClearModules] = useState<DataModuleId[]>([]);
   const [pendingImport, setPendingImport] = useState<PendingImport | null>(null);
@@ -454,24 +456,19 @@ export function DataManagement({ onNotice }: DataManagementProps) {
       return;
     }
     const labels = moduleIds.map(moduleLabel).join("、");
-    const dynamicImageDays = cloudConfig.excludeMedia
-      ? undefined
-      : dynamicImageRange === "3d" ? 3 : dynamicImageRange === "7d" ? 7 : undefined;
-    setConfirmRequest({ type: "export", moduleIds, labels, dynamicImageDays });
+    if (attachImages && !imageSelection.modules.length) { onNotice?.("请至少选择一个图片专项模块。"); return; }
+    setConfirmRequest({ type: "export", moduleIds, labels, images:attachImages ? imageSelection : undefined });
   };
 
-  const executeExport = (moduleIds: DataModuleId[], dynamicImageDays?: 3 | 7) => runAction("导出中", async () => {
+  const executeExport = (moduleIds: DataModuleId[], images?: ImageBackupSelection) => runAction("导出中", async () => {
     // 本地文件带上云服务连接信息：恢复后云备份直接是通的，不用再走一遍部署
     const { blob, manifest, warnings } = await createBackupBlob(moduleIds, {
       excludeMedia: cloudConfig.excludeMedia,
-      dynamicImageDays,
+      separateContentImages: true,
+      imagePackage: images,
       includeCloudCredentials: true,
     });
-    const note = manifest.mediaExcluded
-      ? "（不含图片/多媒体）"
-      : manifest.dynamicImageDays
-        ? `（动态图片仅最近${manifest.dynamicImageDays}天，头像与主题资源完整）`
-        : "";
+    const note = manifest.imagePackage ? "（含所选图片专项，常驻资源完整）" : "（内容图片另存，常驻资源完整）";
     // 导出侧不静默：数据库打不开 / 关键模块 0 记录必须当面告知，
     // 否则用户会带着一个"看起来成功、实际缺整库"的备份走（用户实报踩坑）
     const warnNote = warnings.length > 0 ? `⚠️ ${warnings.join("；")}` : "";
@@ -530,7 +527,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
       throw new Error(`导入失败：${result.errors[0]}`);
     }
     setPendingImport(null);
-    const summary = `导入完成：新增 ${result.added}，跳过 ${result.skipped}，覆盖 ${result.overwritten}`;
+    const summary = `导入完成：新增 ${result.added}，跳过 ${result.skipped}，覆盖 ${result.overwritten}${result.images ? `；已补回 ${result.images.restored} 张图片，${result.images.pending} 张待匹配` : ""}`;
     const errorNote = result.errors.length > 0
       ? `，错误 ${result.errors.length} 个${result.errors[0] ? `\n首个错误：${result.errors[0]}` : ""}`
       : "";
@@ -608,7 +605,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     const request = confirmRequest;
     setConfirmRequest(null);
     if (request.type === "export") {
-      void executeExport(request.moduleIds, request.dynamicImageDays);
+      void executeExport(request.moduleIds, request.images);
       return;
     }
     if (request.type === "import") {
@@ -675,32 +672,6 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             <span className="menu-right">
               <Toggle checked={mediaConfig.enabled} onChange={updateMediaMaintenance} disabled={Boolean(busy)} />
             </span>
-          </div>
-          <div className="menu-item data-readonly-item data-image-range-item">
-            <div className="menu-label-group">
-              <span className="menu-label">动态图片备份范围</span>
-              <span className="menu-desc">限制聊天与朋友圈图片的时间范围；用户/角色头像、主题图片、图标和壁纸始终完整保留。</span>
-            </div>
-            <div className="data-image-range-options" role="group" aria-label="动态图片备份范围">
-              {([
-                { value: "all", label: "全部" },
-                { value: "7d", label: "最近7天" },
-                { value: "3d", label: "最近3天" },
-              ] as const).map((option) => (
-                <button
-                  key={option.value}
-                  type="button"
-                  className={`ui-btn data-image-range-button ${dynamicImageRange === option.value && !cloudConfig.excludeMedia ? "ui-btn-primary" : "ui-btn-outline"}`}
-                  onClick={() => {
-                    setDynamicImageRange(option.value);
-                    if (cloudConfig.excludeMedia) updateCloud({ excludeMedia: false });
-                  }}
-                  disabled={Boolean(busy)}
-                >
-                  {option.label}
-                </button>
-              ))}
-            </div>
           </div>
           <div className="menu-item data-readonly-item">
             <div className="menu-label-group">
@@ -790,13 +761,14 @@ export function DataManagement({ onNotice }: DataManagementProps) {
         <div className="menu-group">
           <div className="menu-item data-readonly-item">
             <div className="menu-label-group">
-              <span className="menu-label">本地导出·不含图片/多媒体</span>
-              <span className="menu-desc">仅【本地导出备份文件】生效：去掉壁纸、聊天图、朋友圈图等大文件（保留角色头像），文件更小、导出不卡。云端备份已支持分片上传，会完整备份图片，不受此开关影响。</span>
+              <span className="menu-label">本地常规备份·精简多媒体</span>
+              <span className="menu-desc">沿用原有常规多媒体导出设置；头像、主题、图标、壁纸等常驻资源保留。四个图片模块由下方图片专项设置控制，云端备份不受这里影响。</span>
             </div>
             <span className="menu-right">
               <Toggle checked={cloudConfig.excludeMedia} onChange={(checked) => updateCloud({ excludeMedia: checked })} />
             </span>
           </div>
+          <ImageBackupPanel selection={imageSelection} onChange={setImageSelection} attached={attachImages} onAttach={setAttachImages} disabled={Boolean(busy)} onBusy={active=>setBusy(active?"图片处理中":null)}/>
           <div className="menu-item data-readonly-item">
             <div className="menu-label-group">
               <span className="menu-label">导出模块</span>
@@ -1053,7 +1025,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             <div className="modal-body" data-ui="modal-body" style={{ textAlign: "left", width: "100%" }}>
               <p className="menu-desc" style={{ marginBottom: 12 }}>
                 {pendingExport.manifest.modules.length} 个模块 · {formatBytes(pendingExport.manifest.totalBytes)}
-                {pendingExport.manifest.mediaExcluded ? " · 不含图片/多媒体" : ""}
+                {pendingExport.manifest.imagePackage ? " · 含图片专项" : pendingExport.manifest.mediaExcluded ? " · 常规数据不含多媒体" : ""}
                 {pendingExport.manifest.dynamicImageDays ? ` · 动态图片最近${pendingExport.manifest.dynamicImageDays}天` : ""}
               </p>
               <p className="menu-desc">
@@ -1085,7 +1057,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             <div className="modal-body" data-ui="modal-body" style={{ textAlign: "left", width: "100%" }}>
               <p className="menu-desc" style={{ marginBottom: 12 }}>
                 {formatTime(pendingImport.manifest.createdAt)} · {formatBytes(pendingImport.manifest.totalBytes)}
-                {pendingImport.manifest.mediaExcluded ? " · 不含图片" : ""}
+                {pendingImport.manifest.imagePackage ? " · 含图片专项，自动补图" : pendingImport.manifest.mediaExcluded ? " · 常规数据不含多媒体" : ""}
                 {pendingImport.manifest.dynamicImageDays ? ` · 动态图片最近${pendingImport.manifest.dynamicImageDays}天` : ""}
               </p>
               <div className="data-inline-actions" style={{ marginBottom: 10 }}>
@@ -1170,7 +1142,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
           }
           message={
             confirmRequest.type === "export"
-              ? `将导出以下模块：${confirmRequest.labels}。${cloudConfig.excludeMedia ? "本次不包含图片/多媒体。" : confirmRequest.dynamicImageDays ? `聊天与朋友圈动态图片仅包含最近${confirmRequest.dynamicImageDays}天，头像与主题资源完整保留。` : "本次包含全部图片/多媒体。"}是否继续？`
+              ? `将导出以下模块：${confirmRequest.labels}。头像和主题等常驻资源完整保留；语音、视频按原有常规设置。${confirmRequest.images ? "同时扫描并加入所选图片专项，文件会增大。" : "内容图片由图片专项单独导出。"}是否继续？`
               : confirmRequest.type === "import"
                 ? confirmRequest.overwrite
                   ? `覆盖导入会用备份中的数据覆盖已选模块：${confirmRequest.labels}。建议先导出当前数据。是否继续？`
