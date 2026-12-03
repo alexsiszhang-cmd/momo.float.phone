@@ -802,7 +802,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     ];
 
     const Entry = isIMessage ? "div" : Fragment;
-    const Panels = Fragment;
+    const Panels = isIMessage ? "section" : Fragment;
     return (
         <div
             ref={composerRef}
@@ -854,6 +854,19 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                     }}
                     onClose={() => setSuggestClosed(true)}
                 />
+            )}
+            {isIMessage && (
+                <button
+                    type="button"
+                    onClick={onTogglePlusMenu}
+                    disabled={inputLocked}
+                    className="ui-bare-btn text-[var(--c-text)] chat-plus-toggle"
+                    style={inputLocked ? { opacity: 0.35 } : undefined}
+                    aria-label="功能"
+                    title="功能"
+                >
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="16" /><line x1="8" y1="12" x2="16" y2="12" /></svg>
+                </button>
             )}
             <Entry {...(isIMessage ? {className:"chat-composer-entry"} : {})}>
             {isIMessage && (
@@ -947,11 +960,11 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                         <button onClick={onToggleStickerPanel} disabled={inputLocked} className="ui-bare-btn text-[var(--c-text)] chat-sticker-toggle" style={inputLocked ? { opacity: 0.35 } : undefined}>
                             <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M15.5 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8.5L15.5 3Z" /><polyline points="14 3 14 8 21 8" /><path d="M8 13h0" /><path d="M16 13h0" /><path d="M10 17c.5.3 1.2.5 2 .5s1.5-.2 2-.5" /></svg>
                         </button>
+                        <button onClick={onTogglePlusMenu} disabled={inputLocked} className="ui-bare-btn text-[var(--c-text)] chat-plus-toggle" style={inputLocked ? { opacity: 0.35 } : undefined}>
+                            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="16" /><line x1="8" y1="12" x2="16" y2="12" /></svg>
+                        </button>
                     </>
                 )}
-                <button onClick={onTogglePlusMenu} disabled={inputLocked} className={`ui-bare-btn text-[var(--c-text)] ${isIMessage ? "chat-plus-toggle" : ""}`} style={inputLocked ? { opacity: 0.35 } : undefined}>
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="16" /><line x1="8" y1="12" x2="16" y2="12" /></svg>
-                </button>
                 <button
                     onClick={handleSubmit}
                     onMouseDown={e => {
