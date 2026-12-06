@@ -1,9 +1,7 @@
 import { saveChatImageToIndexedDB } from "./chat-asset-storage";
-import { getImageGenerationMode } from "./settings-types";
 import { syncChatGeneratedImagePromptText, updateChatMessage, type ChatMessage } from "./chat-storage";
 import { generatedImageFilename, generateImageFromConfiguredApi } from "./image-generation-service";
-import { loadImageGenerationSettings } from "./settings-storage";
-import { resolveMemoriesPhotoForUse } from "./memories-photo-resolver";
+import { generateMomentPhoto, isMomentEmptyScene } from "./moment-photo-generation";
 import { updateMomentPost } from "./moments-storage";
 import type { MomentPost } from "./moments-types";
 
@@ -80,53 +78,6 @@ export async function generateAndApplyChatGeneratedImage(
     }
 
     try {
-        const imageSettings = loadImageGenerationSettings();
-        const mode = getImageGenerationMode(imageSettings);
-
-        let memoriesMatch = null;
-        if (mode !== "api") {
-            // 混合模式或纯相册模式：优先从相册检索
-            memoriesMatch = await resolveMemoriesPhotoForUse({
-                characterId,
-                description,
-            }).catch((err) => {
-                console.warn("[Memories] 检索照片失败，回退生图:", err);
-                return null;
-            });
-        }
-
-        if (memoriesMatch) {
-            const fileName = generatedImageFilename(description, "image/png");
-            const previousData = message.mediaData ?? {};
-            const nextData: ChatMessage["mediaData"] = {
-                ...previousData,
-                label: description,
-                fileType: "image",
-                fileName,
-                useReferenceImage: effectiveUseReference,
-                useUserReferenceImage: effectiveUseUserReference,
-                imageGenerationMediaRef: memoriesMatch.photo.mediaRef || undefined,
-                imageGenerationPrompt: memoriesMatch.photo.prompt || description,
-                imageGenerationUsedReference: false,
-                imageGenerationStatus: "generated",
-                imageGenerationError: undefined,
-            };
-            const updated = updateChatMessage(message.id, {
-                content: fileName,
-                mediaType: "image",
-                mediaUrl: memoriesMatch.imageUrl,
-                mediaData: nextData,
-            });
-            if (updated) {
-                dispatchChatMessagesUpdated(updated.sessionId, updated);
-                return updated;
-            }
-        }
-
-        if (mode === "album") {
-            throw new Error("纯用相册模式：未在相册中找到匹配照片，已拦截生图 API");
-        }
-
         const generated = await generateImageFromConfiguredApi({
             description,
             characterId,
@@ -196,20 +147,19 @@ export async function retryMomentGeneratedPhoto(
     nextDescription?: string,
     useReferenceImage?: boolean,
     useUserReferenceImage?: boolean,
+    noPeople?: boolean,
 ): Promise<MomentPost> {
     const description = (nextDescription ?? post.photoDescription)?.trim();
     if (!description) throw new Error("缺少图片描述，无法重新生成");
 
-    const effectiveUseReference = useReferenceImage !== undefined
-        ? useReferenceImage
-        : (post.photoUseReferenceImage === true);
-    const effectiveUseUserReference = useUserReferenceImage !== undefined
-        ? useUserReferenceImage
-        : (post.photoUseUserReferenceImage === true);
+    const emptyScene = (noPeople ?? post.photoNoPeople ?? false) || isMomentEmptyScene(description);
+    const effectiveUseReference = !emptyScene && (useReferenceImage ?? post.photoUseReferenceImage === true);
+    const effectiveUseUserReference = !emptyScene && (useUserReferenceImage ?? post.photoUseUserReferenceImage === true);
 
     // 同聊天：重试先置 pending 并广播，卡片立刻显示"图片生成中…"；成功/失败都会再写状态。
     updateMomentPost(post.id, {
         photoDescription: description,
+        photoNoPeople: emptyScene,
         photoUseReferenceImage: effectiveUseReference,
         photoUseUserReferenceImage: effectiveUseUserReference,
         photoGenerationStatus: "pending",
@@ -218,46 +168,10 @@ export async function retryMomentGeneratedPhoto(
     dispatchMomentsUpdated();
 
     try {
-        const characterId = post.authorType === "character" ? post.authorId : undefined;
-        const imageSettings = loadImageGenerationSettings();
-        const mode = getImageGenerationMode(imageSettings);
-
-        let memoriesMatch = null;
-        if (mode !== "api") {
-            memoriesMatch = await resolveMemoriesPhotoForUse({
-                characterId,
-                description,
-            }).catch((err) => {
-                console.warn("[Memories] 朋友圈重试检索照片失败，回退生图:", err);
-                return null;
-            });
-        }
-
-        if (memoriesMatch?.imageUrl) {
-            const updated = updateMomentPost(post.id, {
-                photoUrl: memoriesMatch.imageUrl,
-                photoDescription: description,
-                photoUseReferenceImage: effectiveUseReference,
-                photoUseUserReferenceImage: effectiveUseUserReference,
-                photoGenerationStatus: "generated",
-                photoGenerationPrompt: memoriesMatch.photo.prompt || description,
-                photoGenerationError: undefined,
-            });
-            if (!updated) throw new Error("原朋友圈不存在，无法替换图片");
-            dispatchMomentsUpdated();
-            return updated;
-        }
-
-        if (mode === "album") {
-            throw new Error("纯用相册模式：未在相册中找到匹配照片，已拦截生图 API");
-        }
-
-        const generated = await generateImageFromConfiguredApi({
-            description,
-            characterId,
-            appId: "moments",
-            useReferenceImage: effectiveUseReference,
-            includeUserReferenceImage: effectiveUseUserReference ? undefined : false,
+        const generated = await generateMomentPhoto(description, {
+            characterId: post.authorType === "character" ? post.authorId : undefined,
+            identityId: post.userIdentityId,
+            characterReference: effectiveUseReference, userReference: effectiveUseUserReference, noPeople: emptyScene,
         });
         if (!generated) throw new Error("生图配置未启用或不完整");
 
@@ -269,6 +183,7 @@ export async function retryMomentGeneratedPhoto(
             photoUseUserReferenceImage: effectiveUseUserReference,
             photoGenerationStatus: "generated",
             photoGenerationPrompt: generated.prompt,
+            photoGenerationUsedReference: generated.usedReferenceImage,
             photoGenerationError: undefined,
         });
         if (!updated) throw new Error("原朋友圈不存在，无法替换图片");
