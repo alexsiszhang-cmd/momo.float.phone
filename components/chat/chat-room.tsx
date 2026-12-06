@@ -723,6 +723,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
     // 表情包搜索联想：ESC/失焦置 true 隐藏，输入变化重新开启
     const [suggestClosed, setSuggestClosed] = useState(false);
+    const [inputFocused, setInputFocused] = useState(false);
     // 围观群/被禁言：输入与富媒体入口全部锁定，只留线下切换和生成按钮
     const [muteNowTick, setMuteNowTick] = useState(() => Date.now());
     useEffect(() => {
@@ -767,6 +768,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
         if (!onSendText(trimmed)) return;
         setInputText("");
         resetTextareaHeight();
+        setInputFocused(false);
         onClosePanels();
     };
 
@@ -800,7 +802,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
         })),
     ];
 
-    const showSend = Boolean(inputText.trim()) || isGenerating;
+    const showSend = inputFocused || Boolean(inputText.trim()) || isGenerating;
     const Entry = isIMessage ? "div" : Fragment;
     const Panels = isIMessage ? "section" : Fragment;
     return (
@@ -864,6 +866,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                     e.target.style.height = Math.min(e.target.scrollHeight, isIMessage ? 72 : 120) + "px";
                 }}
                 onFocus={(e) => {
+                    setInputFocused(true);
                     if (panelOpen) {
                         e.target.blur();
                         onClosePanels();
@@ -872,7 +875,10 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                     }
                     setSuggestClosed(false);
                 }}
-                onBlur={() => setSuggestClosed(true)}
+                onBlur={() => {
+                    setInputFocused(false);
+                    setSuggestClosed(true);
+                }}
                 onKeyDown={e => {
                     if (e.key === "Escape") {
                         setSuggestClosed(true);
