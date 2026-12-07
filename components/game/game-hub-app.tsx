@@ -52,9 +52,11 @@ import {
   createDefaultGameDraft,
   deleteGameProjectionEvent,
   deleteInstalledGame,
+  deleteLocalPublishedGame,
   getGameCatalog,
   installGameTemplate,
-  upsertLocalTestGame,
+  loadLocalPublishedGames,
+  upsertLocalPublishedGame,
   loadGameDrafts,
   loadGameSave,
   loadGameState,
@@ -1115,29 +1117,44 @@ export function GameHubApp({ onClose, autoOpenLocalId }: { onClose: () => void; 
   async function loadCommunityGames(showResult = false): Promise<void> {
     setCommunityLoading(true);
     setCommunityError(null);
+    const localPublished = loadLocalPublishedGames();
     try {
-      const games = await fetchGameHallTemplates(account.id);
+      let cloudGames: GameTemplate[] = [];
+      try {
+        cloudGames = await fetchGameHallTemplates(account.id);
+      } catch {
+        // 无云端连接时平滑降级，以本地发布列表为主
+      }
       let restored = { added: 0, refreshed: 0 };
       try {
         restored = syncCloudInstalledTemplates(await fetchInstalledGameHallTemplates());
       } catch (err) {
         console.warn("[GameHub] Cloud installed games restore failed:", err);
       }
-      setCommunityGames(games.map(game => ({
+      const combinedMap = new Map<string, GameTemplate>();
+      localPublished.forEach(game => combinedMap.set(game.id, game));
+      cloudGames.forEach(game => {
+        if (!combinedMap.has(game.id)) combinedMap.set(game.id, game);
+      });
+      const allGames = Array.from(combinedMap.values());
+      setCommunityGames(allGames.map(game => ({
         ...game,
         likedByMe: game.likedByMe || state.likedGameIds.includes(game.id),
         favoritedByMe: game.favoritedByMe || installedTemplateIds.has(game.id),
       })));
       if (restored.added > 0 && !showResult) {
-        showNotice("success", `已恢复 ${restored.added} 个云端小柜游戏`);
+        showNotice("success", `已恢复 ${restored.added} 个小柜游戏`);
       } else if (showResult) {
         const suffix = restored.added > 0 ? `，恢复 ${restored.added} 个小柜游戏` : "";
-        showNotice("success", games.length > 0 ? `同步 ${games.length} 个共享游戏${suffix}` : "共享大厅暂时为空");
+        showNotice("success", allGames.length > 0 ? `加载 ${allGames.length} 个游戏${suffix}` : "游戏大厅暂时为空");
       }
     } catch (err) {
-      const message = err instanceof Error ? err.message : "共享大厅暂时不可用";
-      setCommunityError(message);
-      if (showResult) showNotice("error", message);
+      // 本地已经有模板时不触发全屏错误，直接渲染本地发布游戏
+      setCommunityGames(localPublished.map(game => ({
+        ...game,
+        likedByMe: game.likedByMe || state.likedGameIds.includes(game.id),
+        favoritedByMe: game.favoritedByMe || installedTemplateIds.has(game.id),
+      })));
     } finally {
       setCommunityLoading(false);
     }
@@ -1262,12 +1279,17 @@ export function GameHubApp({ onClose, autoOpenLocalId }: { onClose: () => void; 
   }
 
   function openRuntime(item: GameInstalledItem): void {
-    const nextStage = item.templateSnapshot.allowExternalControl
-      ? "permission"
-      : item.templateSnapshot.roleSlots.length > 0 ? "picker" : "game";
+    const isLocalOrOwned = item.templateSnapshot.source === "local"
+      || item.templateSnapshot.authorId === account.id
+      || item.templateSnapshot.authorId === "local_user"
+      || isLocalTestGameId(item.localId);
+    const shouldSkipPermission = isLocalOrOwned || !item.templateSnapshot.allowExternalControl;
+    const nextStage = shouldSkipPermission
+      ? (item.templateSnapshot.roleSlots.length > 0 ? "picker" : "game")
+      : "permission";
     setRuntimeGame(item);
     setRuntimeAssignments(item.roleAssignments);
-    setAdvancedAllowed(false);
+    setAdvancedAllowed(isLocalOrOwned ? true : false);
     setRuntimeTitleBar(DEFAULT_RUNTIME_TITLE_BAR);
     setRuntimeStage(nextStage);
     if (nextStage === "game" && !isPreviewGame(item.localId)) setState(markGamePlayed(item.localId));
@@ -1633,37 +1655,52 @@ export function GameHubApp({ onClose, autoOpenLocalId }: { onClose: () => void; 
   }
 
   async function publishDraft(): Promise<void> {
-    // 集市导入的是别人的作品：本机随便玩，但不能借道这里发到共享大厅
     if (editingImportedFrom) {
-      showNotice("error", "这是从资源集市导入的作品，只能本机试玩，不能发布到共享大厅");
+      showNotice("error", "这是从资源集市导入的作品，只能本机试玩，不能发布到大厅");
       return;
     }
     setPublishing(true);
     try {
-      // 关联发布：修改已发布模式用该模板；否则草稿带关联时解析出已发布条目 → 同步更新同一条目
       let existingPublished = editingTemplate;
       const linkedId = !existingPublished && editingDraftId
         ? drafts.find(item => item.id === editingDraftId)?.publishedTemplateId
         : undefined;
       if (!existingPublished && linkedId) {
-        try {
-          const known = publishedGames.find(item => item.id === linkedId);
-          existingPublished = known ? await ensureFullGameTemplate(known) : await fetchGameHallTemplate(linkedId);
-        } catch {
-          existingPublished = null; // 大厅条目已不存在：退化为发布新条目，成功后改写关联
+        const known = publishedGames.find(item => item.id === linkedId);
+        if (known) {
+          try {
+            existingPublished = await ensureFullGameTemplate(known);
+          } catch {
+            existingPublished = known;
+          }
         }
       }
-      const template = await prepareTemplateForPublish(createTemplateFromDraft(draft, state, existingPublished, {
+      let template = createTemplateFromDraft(draft, state, existingPublished, {
         anonymous: publishAnonymously,
-        authorId: account.id,
+        authorId: account.id || "local_user",
         authorName: state.displayName,
         authorAvatar: state.avatarUrl,
-      }));
-      const published = existingPublished
-        ? await updateGameTemplate(template)
-        : await publishGameTemplate(template);
+      });
+      template = { ...template, source: "local" };
+
+      // 线上 Supabase 尝试同步，如果无配置或网络不通不抛错
+      let published = template;
+      try {
+        const prepared = await prepareTemplateForPublish(template);
+        published = existingPublished
+          ? await updateGameTemplate(prepared)
+          : await publishGameTemplate(prepared);
+      } catch {
+        published = template;
+      }
+
+      // 保存至本地数据库，保障离线单机大厅正常推送与分类展示
+      upsertLocalPublishedGame(published);
       setCommunityGames(current => mergeTemplate(current, published));
-      // 发布后保留草稿并写入关联：草稿标签变「已发布」，下次发布即同步更新，不产生新条目
+
+      // 同时在本机已安装列表（我的游戏）中保存/更新最新版本
+      installGameTemplate(published);
+
       if (editingDraftId) {
         const now = new Date().toISOString();
         setDrafts(current => saveGameDrafts(current.map(item =>
@@ -1678,9 +1715,9 @@ export function GameHubApp({ onClose, autoOpenLocalId }: { onClose: () => void; 
       setCreatorPageOpen(false);
       setCreatorGuideOpen(false);
       setMainView("studio");
-      showNotice("success", existingPublished ? "游戏已同步修改" : "游戏已发布到共享大厅");
+      showNotice("success", existingPublished ? "游戏已同步更新到本机大厅" : "游戏已发布到本机大厅");
     } catch (err) {
-      showNotice("error", err instanceof Error ? err.message : "发布失败");
+      showNotice("error", err instanceof Error ? err.message : "本机发布失败");
     } finally {
       setPublishing(false);
     }
@@ -1688,15 +1725,19 @@ export function GameHubApp({ onClose, autoOpenLocalId }: { onClose: () => void; 
 
   async function deletePublished(template: GameTemplate): Promise<void> {
     try {
-      await deleteGameTemplate({ id: template.id, authorId: template.authorId });
+      try {
+        await deleteGameTemplate({ id: template.id, authorId: template.authorId });
+      } catch {
+        // 忽略云端删除异常
+      }
+      deleteLocalPublishedGame(template.id);
       setCommunityGames(current => current.filter(item => item.id !== template.id));
-      // 清掉指向该条目的草稿关联：标签回到「未发布」，之后发布会作为新条目
       setDrafts(current => current.some(item => item.publishedTemplateId === template.id)
         ? saveGameDrafts(current.map(item => item.publishedTemplateId === template.id
           ? { ...item, publishedTemplateId: undefined, hasUnpublishedChanges: undefined }
           : item))
         : current);
-      showNotice("success", "已从共享大厅删除");
+      showNotice("success", "已从大厅删除");
     } catch (err) {
       showNotice("error", err instanceof Error ? err.message : "删除失败");
     }

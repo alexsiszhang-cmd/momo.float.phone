@@ -18,11 +18,13 @@ import { kvGet, kvRemove, kvSet, registerKvMigration } from "./kv-db";
 
 const GAME_STATE_KEY = "ai_phone_game_state_v1";
 const GAME_DRAFTS_KEY = "ai_phone_game_hall_drafts_v1";
+const GAME_LOCAL_PUBLISHED_KEY = "ai_phone_game_local_published_v1";
 const MAX_GAME_PROJECTION_EVENTS = 500;
 export const GAME_UPDATED_EVENT = "ai-phone-game-updated";
 
 registerKvMigration(GAME_STATE_KEY);
 registerKvMigration(GAME_DRAFTS_KEY);
+registerKvMigration(GAME_LOCAL_PUBLISHED_KEY);
 
 function createId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -578,7 +580,46 @@ export function saveGameDrafts(drafts: GameHallDraft[]): GameHallDraft[] {
   return next;
 }
 
+export function loadLocalPublishedGames(): GameTemplate[] {
+  const raw = typeof window !== "undefined" ? kvGet(GAME_LOCAL_PUBLISHED_KEY) : null;
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map(normalizeGameTemplate).filter(Boolean) as GameTemplate[];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalPublishedGames(games: GameTemplate[]): GameTemplate[] {
+  const normalized = games.map(normalizeGameTemplate).filter(Boolean) as GameTemplate[];
+  kvSet(GAME_LOCAL_PUBLISHED_KEY, JSON.stringify(normalized));
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(GAME_UPDATED_EVENT));
+  return normalized;
+}
+
+export function upsertLocalPublishedGame(template: GameTemplate): GameTemplate[] {
+  const list = loadLocalPublishedGames();
+  const existingIndex = list.findIndex(item => item.id === template.id);
+  let next: GameTemplate[];
+  if (existingIndex >= 0) {
+    next = [...list];
+    next[existingIndex] = template;
+  } else {
+    next = [template, ...list];
+  }
+  return saveLocalPublishedGames(next);
+}
+
+export function deleteLocalPublishedGame(id: string): GameTemplate[] {
+  const list = loadLocalPublishedGames();
+  const next = list.filter(item => item.id !== id);
+  return saveLocalPublishedGames(next);
+}
+
 export function deleteAllGameData(): void {
   kvRemove(GAME_STATE_KEY);
   kvRemove(GAME_DRAFTS_KEY);
+  kvRemove(GAME_LOCAL_PUBLISHED_KEY);
 }
