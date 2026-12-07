@@ -57,6 +57,7 @@ import {
   installGameTemplate,
   loadLocalPublishedGames,
   upsertLocalPublishedGame,
+  upsertLocalTestGame,
   loadGameDrafts,
   loadGameSave,
   loadGameState,
