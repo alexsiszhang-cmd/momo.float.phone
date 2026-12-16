@@ -106,15 +106,15 @@
   border-top-color: rgba(36, 36, 40, 0.94) !important;
 }
 
-/* ── 核心修复 2：经典模式所有控件统一锁定高保真白色半透明毛玻璃（不随背景壁纸变色） ── */
-.chat-room-wrapper[data-imessage-private]:not([data-chat-dark]) .imessage-header-button {
+/* ── 核心修复 2：经典模式所有控件统一锁定高保真白色半透明毛玻璃（严格仅限经典模式，隔离液态模式） ── */
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles]):not([data-chat-dark]) .imessage-header-button {
   background: rgba(255, 255, 255, 0.85) !important;
   border-color: rgba(255, 255, 255, 0.95) !important;
   box-shadow: 0 4px 16px rgba(50, 55, 65, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.9) !important;
   color: #111111 !important;
 }
 
-.chat-room-wrapper[data-imessage-private]:not([data-chat-dark]) .imessage-contact-name {
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles]):not([data-chat-dark]) .imessage-contact-name {
   background: rgba(255, 255, 255, 0.88) !important;
   border-color: rgba(255, 255, 255, 0.95) !important;
   box-shadow: 0 4px 14px rgba(50, 55, 65, 0.1) !important;
@@ -122,87 +122,87 @@
   font-weight: 600 !important;
 }
 
-.chat-room-wrapper[data-imessage-private]:not([data-chat-dark]) .imessage-contact-chevron {
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles]):not([data-chat-dark]) .imessage-contact-chevron {
   color: #8e8e93 !important;
 }
 
-.chat-room-wrapper[data-imessage-private]:not([data-chat-dark]) .imessage-header-call-option {
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles]):not([data-chat-dark]) .imessage-header-call-option {
   background: rgba(255, 255, 255, 0.88) !important;
   color: #111111 !important;
 }
 
-.chat-room-wrapper[data-imessage-private]:not([data-chat-dark]) .chat-plus-toggle {
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles]):not([data-chat-dark]) .chat-plus-toggle {
   background: rgba(255, 255, 255, 0.85) !important;
   border-color: rgba(255, 255, 255, 0.95) !important;
   box-shadow: 0 4px 16px rgba(50, 55, 65, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.9) !important;
   color: #111111 !important;
 }
 
-.chat-room-wrapper[data-imessage-private]:not([data-chat-dark]) .chat-input-bar[data-imessage-private]::before {
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles]):not([data-chat-dark]) .chat-input-bar[data-imessage-private]::before {
   background: rgba(255, 255, 255, 0.85) !important;
   border-color: rgba(255, 255, 255, 0.95) !important;
   box-shadow: 0 4px 16px rgba(50, 55, 65, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.9) !important;
 }
 
-.chat-room-wrapper[data-imessage-private]:not([data-chat-dark]) .chat-voice-message-btn {
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles]):not([data-chat-dark]) .chat-voice-message-btn {
   color: #55555a !important;
 }
 
-.chat-room-wrapper[data-imessage-private]:not([data-chat-dark]) .chat-input-textarea {
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles]):not([data-chat-dark]) .chat-input-textarea {
   color: #111111 !important;
 }
 
-.chat-room-wrapper[data-imessage-private]:not([data-chat-dark]) .imessage-composer-subject-label {
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles]):not([data-chat-dark]) .imessage-composer-subject-label {
   color: #55555a !important;
 }
 
-.chat-room-wrapper[data-imessage-private]:not([data-chat-dark]) .chat-input-textarea::placeholder {
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles]):not([data-chat-dark]) .chat-input-textarea::placeholder {
   color: #78787d !important;
 }
 
-.chat-room-wrapper[data-imessage-private]:not([data-chat-dark]) .imessage-composer-subject::after {
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles]):not([data-chat-dark]) .imessage-composer-subject::after {
   background: rgba(20, 22, 27, 0.15) !important;
 }
 
-/* ── 核心修复 3：仅当真正开启夜间模式（data-chat-dark）时才切换深色控件 ── */
-.chat-room-wrapper[data-imessage-private][data-chat-dark] .imessage-header-button {
+/* ── 核心修复 3：经典模式在夜间模式（data-chat-dark）下的深色控件（隔离液态模式） ── */
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles])[data-chat-dark] .imessage-header-button {
   background: rgba(44, 44, 48, 0.8) !important;
   border-color: rgba(255, 255, 255, 0.18) !important;
   color: #ffffff !important;
 }
 
-.chat-room-wrapper[data-imessage-private][data-chat-dark] .imessage-contact-name {
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles])[data-chat-dark] .imessage-contact-name {
   background: rgba(44, 44, 48, 0.8) !important;
   border-color: rgba(255, 255, 255, 0.18) !important;
   color: #ffffff !important;
 }
 
-.chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-plus-toggle {
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles])[data-chat-dark] .chat-plus-toggle {
   background: rgba(44, 44, 48, 0.8) !important;
   border-color: rgba(255, 255, 255, 0.18) !important;
   color: #ffffff !important;
 }
 
-.chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-input-bar[data-imessage-private]::before {
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles])[data-chat-dark] .chat-input-bar[data-imessage-private]::before {
   background: rgba(44, 44, 48, 0.8) !important;
   border-color: rgba(255, 255, 255, 0.18) !important;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.12) !important;
 }
 
-.chat-room-wrapper[data-imessage-private][data-chat-dark] .imessage-composer-subject::after {
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles])[data-chat-dark] .imessage-composer-subject::after {
   background: rgba(255, 255, 255, 0.15) !important;
 }
 
-.chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-voice-message-btn {
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles])[data-chat-dark] .chat-voice-message-btn {
   color: rgba(255, 255, 255, 0.75) !important;
 }
 
-.chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-input-textarea {
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles])[data-chat-dark] .chat-input-textarea {
   color: #f5f5f7 !important;
 }
 
-.chat-room-wrapper[data-imessage-private][data-chat-dark] .imessage-composer-subject-label,
-.chat-room-wrapper[data-imessage-private][data-chat-dark] .chat-input-textarea::placeholder {
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles])[data-chat-dark] .imessage-composer-subject-label,
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles])[data-chat-dark] .chat-input-textarea::placeholder {
   color: rgba(255, 255, 255, 0.65) !important;
 }
 
