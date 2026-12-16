@@ -138,6 +138,12 @@
   color: #111111 !important;
 }
 
+.chat-room-wrapper[data-imessage-private]:not([data-dark-wallpaper]):not([data-chat-dark]) .chat-input-bar[data-imessage-private]::before {
+  background: rgba(255, 255, 255, 0.85) !important;
+  border-color: rgba(255, 255, 255, 0.95) !important;
+  box-shadow: 0 4px 16px rgba(50, 55, 65, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.9) !important;
+}
+
 .chat-room-wrapper[data-imessage-private]:not([data-dark-wallpaper]):not([data-chat-dark]) .chat-voice-message-btn {
   color: #55555a !important;
 }
@@ -159,6 +165,20 @@
   background: rgba(44, 44, 48, 0.8) !important;
   border-color: rgba(255, 255, 255, 0.18) !important;
   color: #ffffff !important;
+}
+
+.chat-room-wrapper[data-imessage-private]:is([data-dark-wallpaper], [data-chat-dark]) .chat-input-bar[data-imessage-private]::before {
+  background: rgba(44, 44, 48, 0.8) !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.12) !important;
+}
+
+.chat-room-wrapper[data-imessage-private]:is([data-dark-wallpaper], [data-chat-dark]) .imessage-composer-subject::after {
+  background: rgba(255, 255, 255, 0.15) !important;
+}
+
+.chat-room-wrapper[data-imessage-private]:is([data-dark-wallpaper], [data-chat-dark]) .chat-voice-message-btn {
+  color: rgba(255, 255, 255, 0.75) !important;
 }
 
 .chat-room-wrapper[data-imessage-private]:is([data-dark-wallpaper], [data-chat-dark]) .chat-input-textarea {
