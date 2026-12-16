@@ -6049,8 +6049,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                         onClick={() => {
                                             cancelFollowUp(session.id);
                                             setShowHeaderCallMenu(false);
-                                            setCallInitiator("user");
-                                            setShowVoiceCall(true);
+                                            startCall({
+                                                sessionId: session.id,
+                                                characterId: session.contactId,
+                                                kind: "voice",
+                                                initiator: "user",
+                                            });
                                         }}
                                     >
                                         <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -6066,8 +6070,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                                         onClick={() => {
                                             cancelFollowUp(session.id);
                                             setShowHeaderCallMenu(false);
-                                            setCallInitiator("user");
-                                            setShowVideoCall(true);
+                                            startCall({
+                                                sessionId: session.id,
+                                                characterId: session.contactId,
+                                                kind: "video",
+                                                initiator: "user",
+                                            });
                                         }}
                                     >
                                         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="12" height="12" rx="3" /><path d="m15 10 5-3v10l-5-3Z" /></svg>
@@ -7018,7 +7026,6 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         sessionId: session.id,
                         characterId: session.contactId,
                         kind: "video",
-                        direction: "outgoing",
                         initiator: "user",
                     });
                 }}
@@ -7029,7 +7036,6 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         sessionId: session.id,
                         characterId: session.contactId,
                         kind: "voice",
-                        direction: "outgoing",
                         initiator: "user",
                     });
                 }}

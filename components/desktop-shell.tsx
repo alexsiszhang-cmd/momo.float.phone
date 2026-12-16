@@ -11,6 +11,8 @@ import { PhoneThemeApp } from "@/components/phone-theme-app";
 import { PhoneCharacterApp } from "@/components/phone-character-app";
 import { PhoneSettingsApp } from "@/components/phone-settings-app";
 import { PhoneChatApp } from "@/components/chat/phone-chat-app";
+import { CallLayer } from "@/components/chat/call-layer";
+import { startCall } from "@/lib/call-session-store";
 import { FavoritesApp } from "@/components/favorites/favorites-app";
 import { PhonePlaceholderApp } from "@/components/phone-placeholder-app";
 import MusicApp from "@/components/music/music-app";
@@ -4495,13 +4497,14 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                         setIncomingCall(null);
                         setActiveApp("chat" as IconId);
                         setChatInitSessionId(call.sessionId);
-                        // Wait for chat-room to mount, then trigger the call screen
-                        // __fromBar prevents desktop-shell handler from re-showing the bar
-                        setTimeout(() => {
-                          window.dispatchEvent(new CustomEvent("ai-call-trigger", {
-                            detail: { sessionId: call.sessionId, type: call.type, __fromBar: true },
-                          }));
-                        }, 600);
+                        const sess = findChatSessionById(call.sessionId);
+                        startCall({
+                          sessionId: call.sessionId,
+                          characterId: sess?.contactId || "",
+                          kind: call.type,
+                          initiator: "character",
+                          initiatorName: call.charName,
+                        });
                       }}
                     >
                       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
@@ -5145,6 +5148,9 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                   </div>
                 );
               })()}
+
+              {/* 全局通话层：语音/视频/群聊通话全屏及悬浮小窗 */}
+              <CallLayer />
 
               {/* Drag ghost — absolutely positioned INSIDE .phone-shell so the
                   clone keeps theme variables + glass effect selectors
