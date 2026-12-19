@@ -1,4 +1,5 @@
 "use client";
+import { ExtensionPermissions } from "../floating-extensions";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -1574,7 +1575,7 @@ export function AppMarketApp({ onClose, onOpenCustomApp, onInstallToDesktop, onN
                 })}
               </div>
               <div className="app-market-permissions">
-                <span>已授权能力</span>
+                <span>声明的能力</span>
                 {selectedInstalledApp.permissions.length === 0 ? (
                   <p>未声明特殊权限。</p>
                 ) : (
@@ -1585,6 +1586,7 @@ export function AppMarketApp({ onClose, onOpenCustomApp, onInstallToDesktop, onN
                   </ul>
                 )}
               </div>
+              <ExtensionPermissions owner={{kind:"app",id:selectedInstalledApp.id,name:selectedInstalledApp.name,permissions:selectedInstalledApp.permissions}}/>
               {installedActionError ? <div className="app-market-error" role="alert">{installedActionError}</div> : null}
               <div className="app-market-sheet-actions three">
                 <button

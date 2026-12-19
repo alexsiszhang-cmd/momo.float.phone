@@ -1,4 +1,5 @@
 "use client";
+import { ExtensionPermissions } from "../floating-extensions";
 
 // 聊天插件管理页：安装（粘贴/选文件）/ 启停 / 设置 / 卸载 / 错误日志 / 安全模式。
 // 入口：聊天设置 →「扩展插件」。UI 使用 app 统一的 page-menu / menu-group / menu-item 设计语言。
@@ -237,6 +238,7 @@ export function ChatPluginManager({ onBack }: { onBack: () => void }) {
                                             </div>
                                         </div>
 
+                                        <ExtensionPermissions owner={{kind:"plugin",id:p.manifest.id,name:p.manifest.name,permissions:p.manifest.permissions??[]}}/>
                                         {/* 静态设置表单 */}
                                         {settingsOpen && hasSettings && (
                                             <div style={{ padding: "12px 16px", display: "flex", flexDirection: "column", gap: 14, borderTop: "1px solid color-mix(in srgb, var(--c-card-border) 20%, transparent)" }}>

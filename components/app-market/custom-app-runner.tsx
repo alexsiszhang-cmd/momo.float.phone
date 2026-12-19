@@ -1,4 +1,6 @@
 "use client";
+import { ExtensionPermissions } from "../floating-extensions";
+import { activityFor, hideWidget, observeActivity, showWidget } from "@/lib/floating-extensions";
 
 import { useCallback, useMemo, useRef, useState, useEffect, useLayoutEffect } from "react";
 import { CheckCircle2, Circle, FileJson, Layers, LoaderCircle, MoreHorizontal, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
@@ -509,6 +511,9 @@ html, body { min-height: 100%; }
       open: function(payload){ return request('story.open', payload || {}); }
     },
     ui: {
+      showFloating: function(spec){ return request('ui.showFloating', spec); },
+      hideFloating: function(){ return request('ui.hideFloating', {}); },
+      getActivity: function(){ return request('ui.getActivity', {}); },
       toast: function(message){ return request('ui.toast', { message: message }); },
       showNotification: function(payload){ return request('ui.showNotification', payload || {}); },
       showSmsThread: function(payload){ return request('ui.showSmsThread', payload || {}); },
@@ -1105,6 +1110,11 @@ export function CustomAppRunner({
     throw new Error(`应用未声明权限：${permissions.join(" 或 ")}`);
   }, [app]);
 
+  useEffect(()=>{
+    if(isBackgroundRunner || !hasPermission(app,"activity.read")) return;
+    return observeActivity({kind:"app",id:app.id,name:app.name,permissions:app.permissions},value=>postHostEvent("activity.changed",value));
+  },[isBackgroundRunner,app,postHostEvent]);
+
   const handleBridgeRequest = useCallback(async (action: string, payload: unknown): Promise<BridgeResult> => {
     const record = payload && typeof payload === "object" ? payload as Record<string, unknown> : {};
     const launchRecord = launchContext && typeof launchContext === "object" ? launchContext : {};
@@ -1121,6 +1131,18 @@ export function CustomAppRunner({
       await hydrateChatStorage();
     }
 
+    if (action === "ui.showFloating" || action === "ui.hideFloating") {
+      requirePermission("ui.floating");
+      if (backgroundEvent || backgroundTool) throw Error("请从前台 APP 管理悬浮显示");
+      const owner = {kind:"app" as const,id:app.id,name:app.name,permissions:app.permissions};
+      if(action === "ui.showFloating") showWidget(owner,record);
+      else hideWidget(owner);
+      return true;
+    }
+    if (action === "ui.getActivity") {
+      requirePermission("activity.read");
+      return activityFor({kind:"app",id:app.id,name:app.name,permissions:app.permissions});
+    }
     if (action === "app.getManifest") return app.manifest;
     if (action === "app.getCapabilities") {
       return {
@@ -1168,6 +1190,7 @@ export function CustomAppRunner({
       if (!declaredEvents.has(eventName) && !declaredEvents.has("*")) {
         throw new Error(`manifest.extensions.events 未声明事件：${eventName}`);
       }
+      if (eventName === "activity.changed") requirePermission("activity.read");
       if (eventName === "chat.message.created") requireAnyPermission(["chat.read", "chat.read.background"]);
       subscribedEventsRef.current.add(eventName);
       if (eventName === "app.launched") {
@@ -2194,6 +2217,7 @@ export function CustomAppRunner({
                   <span>{app.author || "本地作者"} · v{app.version}</span>
                 </div>
               </div>
+              <ExtensionPermissions owner={{kind:"app",id:app.id,name:app.name,permissions:app.permissions}}/>
               <div className="app-market-declaration-strip">
                 {[
                   { file: "presets.json", label: "预设", Icon: Layers },

@@ -141,7 +141,19 @@ export function appendChatOfflineTurn(input: {
     reasoningText?: string;
     thinkingText?: string;
     thinkingTag?: string;
-}): ChatOfflineTurn {
+}, retry?: { from: number; original: ChatOfflineTurn[] }): ChatOfflineTurn {
+    const turns = loadChatOfflineTurns(input.sessionId);
+    if (retry) {
+        // Only replace the requested suffix after a successful reply, in one write.
+        const changed = turns.length !== retry.original.length || turns.some((turn, index) => {
+            const before = retry.original[index];
+            return (Object.keys(turn) as (keyof ChatOfflineTurn)[]).some(key => turn[key] !== before[key]);
+        });
+        if (changed || !turns[retry.from]) {
+            throw new Error("线下记录已变动，已保留现有记录，请重新选择重试位置。");
+        }
+        turns.length = retry.from;
+    }
     const turn: ChatOfflineTurn = {
         id: createTurnId(),
         sessionId: input.sessionId,
@@ -155,7 +167,7 @@ export function appendChatOfflineTurn(input: {
         thinkingTag: input.thinkingTag,
         createdAt: new Date().toISOString(),
     };
-    saveChatOfflineTurns(input.sessionId, [...loadChatOfflineTurns(input.sessionId), turn]);
+    saveChatOfflineTurns(input.sessionId, [...turns, turn]);
     return turn;
 }
 

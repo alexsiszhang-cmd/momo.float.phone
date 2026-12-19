@@ -4,6 +4,8 @@
 // 显示英文原串，用户无法理解自己在授权什么。
 
 export const PERMISSION_LABELS: Record<string, string> = {
+  "ui.floating": "悬浮显示（需另行开启）",
+  "activity.read": "感知当前应用和生成状态（需另行开启）",
   "app.data.read": "读取本 APP 私有数据",
   "app.data.write": "写入本 APP 私有数据",
   "app.assets.read": "读取本 APP 资源文件",

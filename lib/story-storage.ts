@@ -1172,7 +1172,7 @@ export function pushStoryMessage(
   return message;
 }
 
-export function saveStoryReplyVersion(messageId: string, content: StoryReplyContent): StoryMessage | undefined {
+export function saveStoryReplyVersion(messageId: string, content: StoryReplyContent, keepFollowing = false): StoryMessage | undefined {
   const current = _messagesCache.find(message => message.id === messageId && message.role === "assistant");
   if (!current) return;
   const { id, ...initial } = storyReplyVersion(current);
@@ -1180,14 +1180,28 @@ export function saveStoryReplyVersion(messageId: string, content: StoryReplyCont
   const next = { ...current, ...content, illustration: content.illustration, activeReplyVersionId: versionId,
     replyVersions: [...(current.replyVersions ?? [{ id, ...initial }]), { id: versionId, ...content }] };
   const messages = loadStoryMessages(current.sessionId);
-  const tail = new Set(messages.slice(messages.findIndex(message => message.id === current.id) + 1).map(message => message.id));
+  const tail = new Set(keepFollowing ? [] : messages.slice(messages.findIndex(message => message.id === current.id) + 1).map(message => message.id));
   _messagesCache = _messagesCache.filter(message => !tail.has(message.id)).map(message => message.id === current.id ? next : message);
   void storyDb.transaction("rw", storyDb.messages, async () => {
     await storyDb.messages.bulkDelete([...tail]);
     await storyDb.messages.put(next);
   }).catch(() => undefined);
-  updateStorySession(next.sessionId, { lastMessageId: next.id, lastMessagePreview: next.rawContent.replace(/\s+/g, " ").trim().slice(0, 64), lastMessageAt: next.createdAt });
+  if (!keepFollowing || messages.at(-1)?.id === next.id) updateStorySession(next.sessionId, { lastMessageId: next.id, lastMessagePreview: next.rawContent.replace(/\s+/g, " ").trim().slice(0, 64), lastMessageAt: next.createdAt });
   return next;
+}
+
+// A stopped generation is a local text-only reply. Never enqueue images,
+// summaries or follow-up calls, and never remove a later conversation.
+export function saveInterruptedStoryReply(sessionId:string, text:string, retryTarget?:string) {
+  const partial=text.trim();
+  if (!partial) return;
+  const content:StoryReplyContent={rawContent:partial,renderedContent:partial,storySummary:undefined,
+    illustration:undefined,regexSignature:undefined,parserVersion:undefined};
+  if (retryTarget) {
+    if(!loadStoryMessages(sessionId).some(m=>m.id===retryTarget && m.role==="assistant"))return;
+    return saveStoryReplyVersion(retryTarget,content,true);
+  }
+  return pushStoryMessage({sessionId,role:"assistant",...content},true);
 }
 
 export function selectStoryReplyVersion(messageId: string, versionId: string) {
@@ -1361,17 +1375,23 @@ export async function continueFacingInStory(meeting: import("./facing-storage").
   identity: import("@/components/settings/user-identity").UserIdentity | null,
 ): Promise<StorySession> {
   const participants = [...new Set(meeting.participantIds ?? meeting.mapContext?.participantIds ?? [meeting.characterId])];
-  if(participants.length!==1)throw new Error("多人面对面不支持衔接剧情。");
+  if (!participants.length) throw new Error("缺少见面角色。");
   await hydrateStoryStorage();
   const snapshotKey = JSON.stringify([meeting.id, meeting.turns.at(-1)?.id ?? "", meeting.updatedAt, meeting.scene]);
-  const groupId=meeting.characterId,ownerType="single" as const;
-  const main=createOrGetStorySession(meeting.characterId,{ownerType,ownerId:groupId,participantIds:participants});
+  // Preserve the group's original primary character (API and preset binding).
+  const group = participants.length > 1 ? loadStoryGroups().find(g=>
+    g.characterIds.length===participants.length && participants.every(id=>g.characterIds.includes(id))
+  ) ?? createStoryGroup(participants,meeting.title) : undefined;
+  const members=group?.characterIds ?? participants;
+  const primary=members[0];
+  const groupId=group?.id ?? primary, ownerType=group ? "group" : "single";
+  const main=createOrGetStorySession(primary,{ownerType,ownerId:groupId,participantIds:members});
   let saved!: StorySession; let copied: StoryMessage[]=[];
   await storyDb.transaction("rw",storyDb.sessions,storyDb.messages,async()=>{
-    const existing=(await storyDb.sessions.toArray()).find(item=>item.facingSourceKey===snapshotKey);
+    const existing=(await storyDb.sessions.toArray()).find(item=>item.facingSourceKey===snapshotKey && getStorySessionOwnerKey(item)===ownerType+":"+groupId);
     if(existing){saved=existing;copied=await storyDb.messages.where("sessionId").equals(existing.id).toArray();return;}
     const now=new Date().toISOString(),id=generateId("story_sess");
-    saved={...main,id,branchId:`facing_${generateId("branch")}`,branchName:`面对面续写 · ${meeting.scene?.sceneName||meeting.title||"当前对话"}`,
+    saved={...main,id,characterId:primary,participantIds:members,hiddenFromBranchList:false,branchId:`facing_${generateId("branch")}`,branchName:`面对面续写 · ${meeting.scene?.sceneName||meeting.title||"当前对话"}`,
       branchOrder:Math.max(0,..._sessionsCache.filter(s=>s.ownerId===groupId).map(s=>s.branchOrder??0))+1,createdAt:now,updatedAt:now,
       inheritRecentMemory:false,inheritRecentMemoryLocked:false,independentStory:meeting.type==="independent",autoStartPrompt:undefined,
       facingSourceKey:snapshotKey,facingIdentity:identity,sourceFacingMeetingId:meeting.id};
@@ -1387,6 +1407,6 @@ export async function continueFacingInStory(meeting: import("./facing-storage").
   _messagesCache=[..._messagesCache.filter(m=>m.sessionId!==saved.id),...copied];
   const key=`${ownerType}:${groupId}`;let pages:Record<string,string>={};try{pages=JSON.parse(kvGet("story-active-page-map-v1")??"{}");}catch{}
   kvSet("story-active-page-map-v1",JSON.stringify({...pages,[key]:saved.id}));
-  kvSet("story-last-active-character-id",meeting.characterId);kvSet("story-last-active-target-v1",JSON.stringify({ownerType,ownerId:groupId}));
+  kvSet("story-last-active-character-id",primary);kvSet("story-last-active-target-v1",JSON.stringify({ownerType,ownerId:groupId}));
   return saved;
 }

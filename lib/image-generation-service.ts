@@ -1,3 +1,4 @@
+import { startActivity } from "./runtime-activity";
 import { imageCallServerResult, loadImageCalls, markImageCall, startImageCall } from "./image-call-log";
 import type { ImageGenerationSettings, NovelAiPreset } from "./settings-types";
 import { loadBindingConfig, loadImageGenerationSettings, loadUserIdentities, resolveBinding, DEFAULT_NOVELAI_PRESET } from "./settings-storage";
@@ -795,11 +796,14 @@ export async function generateImageFromConfiguredApi(params: ImageGenerationInpu
     source: params.appId || "生图",
     mode: settings.provider === "novelai" ? (settings.novelai?.requestMode || settings.requestMode) : (config?.requestMode || settings.requestMode),
   });
+  const finish = startActivity("image", params.signal);
   try {
     const result = await runConfiguredImage({ ...params, settings }, logId);
     markImageCall(logId, { stage: result ? (params.persistResult === false ? "received" : "saved") : "failed" });
+    finish(result ? "completed" : "failed");
     return result ? { ...result, requestId: logId } : null;
   } catch (cause) {
+    finish("failed");
     const stage = loadImageCalls().find(item => item.id === logId)?.stage;
     if (stage !== "download_failed") {
       const message = cause instanceof Error ? cause.message : "";

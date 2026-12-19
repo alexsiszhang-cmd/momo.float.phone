@@ -1049,6 +1049,40 @@ export function filterTimelineByAllowedSources(
     });
 }
 
+// The active private conversation is excluded from the timeline to avoid double
+// injection. Rejoin it only for keyword matching and long-term retrieval.
+function privateChatActivationContext(
+    timeline: NativeTimelineEntry[],
+    history: ChatMessage[],
+    historyKeys: Set<string>,
+    sessionId?: string,
+): string {
+    const limit = 10;
+    const chat: { timestamp: string; content: string }[] = [];
+    for (let i = history.length - 1; i >= 0 && chat.length < limit; i--) {
+        const message = history[i];
+        if (sessionId && message.sessionId !== sessionId) continue;
+        if (message.role !== "user" && message.role !== "assistant") continue;
+        if (message.isRetracted || isPromptHiddenChatMessage(message)) continue;
+        const content = stripStateAndInnerForPrompt(message.content);
+        if (content) chat.push({ timestamp: message.createdAt, content });
+    }
+    const events: NativeTimelineEntry[] = [];
+    for (let i = timeline.length - 1; i >= 0 && events.length < limit; i--) {
+        const entry = timeline[i];
+        if (entry.sourceApp === "chat" && entry.sourceDetail === "direct"
+            && historyKeys.has(`${entry.sessionId}\u0000${entry.id}`)) continue;
+        events.push(entry);
+    }
+    // A story may be dated in the future. Keep the latest chat line in the
+    // search window even when all ten events have later timestamps.
+    const latest = chat[0];
+    const recent = [...events.reverse(), ...chat.reverse()]
+        .sort((a, b) => a.timestamp.localeCompare(b.timestamp)).slice(-limit);
+    if (latest && !recent.includes(latest)) recent[0] = latest;
+    return recent.map(item => item.content).join("\n");
+}
+
 /**
  * Unified interface for all modules to get short-term memory context.
  *
@@ -1102,8 +1136,6 @@ export function prepareShortTermContext(
     const memConfig = loadMemoryConfig();
     timeline = filterTimelineByAllowedSources(mergeShortMemoryEntries(characterId, timeline, false, options?.afterTimestamp), memConfig.shortTermAllowedSources);
 
-    // Activation context: full timeline for keyword matching (not truncated)
-    const wbActivationContext = timeline.slice(-10).map(e => e.content).join("\n");
     const budget = memConfig.shortTermTokenBudget;
     const currentTag = getFeatureTag(appId);
     const history = applyShortMemoryToChatHistory(characterId, options?.history ?? [], appId);
@@ -1111,6 +1143,9 @@ export function prepareShortTermContext(
     const characterName = loadCharacters().find(c => c.id === characterId)?.name ?? "角色";
     const wrapsCurrentHistory = appId === "chat" || appId === "group_chat" || appId === "story" || appId === "vn" || appId === "adventure";
     const skipDirectChatEntries = appId === "chat" && !options?.includeDirectChatEntries;
+    const wbActivationContext = skipDirectChatEntries && memConfig.shortTermAllowedSources?.chat !== false
+        ? privateChatActivationContext(timeline, history, currentHistoryKeys, options?.excludeChatSessionId)
+        : timeline.slice(-10).map(e => e.content).join("\n");
 
     // ── Collect non-history entries per block ──
     const raw: { tag: string; order: number; entries: NativeTimelineEntry[] }[] = [];

@@ -282,6 +282,10 @@ export type ChatPluginContext = {
     };
 
     ui: {
+        registerFloating(spec: import("./floating-extensions").WidgetSpec): Disposable;
+        hideFloating(): void;
+        getActivity(): ReturnType<typeof import("./runtime-activity").readActivity>;
+        onActivity(fn:(value:ReturnType<typeof import("./runtime-activity").readActivity>)=>void): Disposable;
         /**
          * 顶部轻提示。默认约 2.4s 自动消失。
          * 做"进行中/加载"指示时传 { durationMs: 0 } 让它常驻，用返回的 close() 手动关闭。

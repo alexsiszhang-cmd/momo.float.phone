@@ -1,4 +1,7 @@
 "use client";
+import { startActivity } from "@/lib/runtime-activity";
+import { createPreview, StreamPreview } from "../stream-preview-boundary";
+
 
 import { forwardRef, Fragment, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_AVATAR_RECOMMENDATION_RESOLVED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, loadChatContacts, loadChatSessions, saveChatSessions, pushChatMessage, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, isReadingDiscussMessage, isSystemInstructionMessage, getSystemInstructionDisplayContent, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, compareChatMessages, isSessionStreamingEnabled, resolveChatBackgroundImage, resolveChatCharacterAvatar, resolveChatUserAvatar } from "@/lib/chat-storage";
@@ -47,7 +50,7 @@ import { deleteWeixinCloudMessagesFromCloud, emitWeixinSyncToast, syncAllWeixinB
 import { loadBindingConfig, loadPresets, loadRegexes, resolveBinding, USER_IDENTITIES_UPDATED_EVENT } from "@/lib/settings-storage";
 import { resolveChatAccountUserIdentity } from "@/lib/chat-scope-storage";
 import { generateGroupChatCompletion, generateGroupOfflineChatCompletion, parseGroupChatResponse, buildEditableGroupRoundText } from "@/lib/group-chat-engine";
-import { appendChatOfflineTurn, clearChatOfflineTurns, deleteChatOfflineTurn, deleteChatOfflineTurnsFrom, extractThinkingTag, loadChatOfflineTurns, parseOfflineResponse, preserveChatOfflineSummaries, saveChatOfflineTurns, updateChatOfflineTurn, type ChatOfflineTurn } from "@/lib/chat-offline-storage";
+import { appendChatOfflineTurn, clearChatOfflineTurns, deleteChatOfflineTurn, deleteChatOfflineTurnsFrom, extractThinkingTag, loadChatOfflineTurns, parseOfflineResponse, preserveChatOfflineSummaries, updateChatOfflineTurn, type ChatOfflineTurn } from "@/lib/chat-offline-storage";
 import { applyDisplayRegex, applyEditRegex } from "@/lib/llm-prompt-assembler";
 import { scheduleFollowUp, cancelFollowUp, cancelBackgroundGeneration, isBackgroundReplyGenerating } from "@/lib/follow-up-service";
 import { useKeyboardDismissAutoSend } from "@/components/chat/use-keyboard-dismiss-auto-send";
@@ -337,6 +340,7 @@ type PendingNativeToolCall = {
 };
 
 type ActiveGenerationRun = {
+    finishActivity?: ReturnType<typeof startActivity>;
     runId: string;
     controller: AbortController;
     pendingNativeToolCalls: PendingNativeToolCall[];
@@ -398,6 +402,7 @@ function createGenerationRun(sessionId: string): ActiveGenerationRun {
         controller: new AbortController(),
         pendingNativeToolCalls: [],
     };
+    run.finishActivity=startActivity("chat",run.controller.signal);
     activeGenerationRuns.set(sessionId, run);
     return run;
 }
@@ -410,6 +415,7 @@ function isGenerationRunActive(sessionId: string, runId: string): boolean {
 function finishGenerationRun(sessionId: string, runId: string): boolean {
     const run = activeGenerationRuns.get(sessionId);
     if (!run || run.runId !== runId) return false;
+    run.finishActivity?.();
     activeGenerationRuns.delete(sessionId);
     return true;
 }
@@ -540,8 +546,7 @@ type ChatTextInputHandle = {
 };
 type OfflineTextInputHandle = {
     clear: () => void;
-    setText: (text: string) => void;
-    restoreIfEmpty: (text: string) => void;
+    restore: (text: string) => void;
 };
 
 function isTransientMessage(msg: Pick<ChatMessage, "id"> | string): boolean {
@@ -1113,10 +1118,11 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
             setInputText("");
             resetTextareaHeight();
         },
-        setText: setTextAndResize,
-        restoreIfEmpty: (text: string) => {
-            if (inputTextRef.current.trim()) return;
-            setTextAndResize(text);
+        restore: (text: string) => {
+            if (!text.trim()) return;
+            const nextDraft = inputTextRef.current;
+            if (nextDraft === text) return;
+            setTextAndResize(nextDraft ? text + "\n" + nextDraft : text);
         },
     }), [setTextAndResize]);
 
@@ -1125,12 +1131,13 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
             onSendText(inputTextRef.current);
             return;
         }
-        const trimmed = inputTextRef.current.trim();
-        if (!trimmed && !isSpectator) return;
-        if (!onSendText(trimmed)) return;
+        const original = inputTextRef.current;
+        if (!original.trim() && !isSpectator) return;
+        // Clear before dispatch so even synchronous prompt errors can restore the draft.
         inputTextRef.current = "";
         setInputText("");
         resetTextareaHeight();
+        if (!onSendText(original)) setTextAndResize(original);
     };
 
     return (
@@ -1232,11 +1239,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     const [pendingOfflineUserText, setPendingOfflineUserText] = useState("");
     const [isOfflineGenerating, setIsOfflineGenerating] = useState(false);
     // 流式生成预览：线上（单聊/群聊）与线下各一份，生成中实时刷新，结束后清空
-    const [streamPreview, setStreamPreview] = useState<null | {
+    const previewStore = useMemo(()=>createPreview<null | {
         /** 单聊：按空行定型的分段气泡列表，最后一段在打字 */
         texts?: string[];
         parts?: { characterId: string; characterName: string; texts: string[] }[];
-    }>(null);
+    }>(null), [session.id]);
+    const setStreamPreview=previewStore.publish;
     const [offlineStreamPreview, setOfflineStreamPreview] = useState<null | { content: string; summary: string }>(null);
     const streamAccumRef = useRef("");
     const offlineStreamAccumRef = useRef("");
@@ -1774,10 +1782,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     // Group chat: map of characterId → Character for quick lookup
     const groupCharMap = useMemo(() => {
         if (!session.isGroup) return new Map<string, Character>();
-        const chars = loadCharacters();
+        const chars = new Map(loadCharacters().map(c=>[c.id,c]));
         const map = new Map<string, Character>();
         for (const id of session.participantIds || []) {
-            const c = chars.find(ch => ch.id === id);
+            const c = chars.get(id);
             if (c) map.set(id, c);
         }
         return map;
@@ -1785,6 +1793,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
     // Flat array of group characters for components that need it
     const groupCharacters = useMemo(() => [...groupCharMap.values()], [groupCharMap]);
+    const groupIdsByName = useMemo(()=>new Map(groupCharacters.map(item => [item.name, item.id])), [groupCharacters]);
     const groupCharacterNames = useMemo(() => groupCharacters.map(item => item.name).filter(Boolean).join("、"), [groupCharacters]);
 
     const activeRegexes = useMemo<RegexConfig[]>(() => {
@@ -2288,9 +2297,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         });
     }, []);
     useLayoutEffect(() => {
-        if (!streamPreview && !offlineStreamPreview) return;
+        if (!offlineStreamPreview) return;
         followStreamScroll();
-    }, [streamPreview, offlineStreamPreview, offlineMode, followStreamScroll]);
+    }, [offlineStreamPreview, offlineMode, followStreamScroll]);
 
     // 卸载时清理挂起的流式预览 rAF 帧，防止切会话后回调残留触发 setState
     useEffect(() => {
@@ -2927,7 +2936,14 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         setChatToast(text);
     };
 
+    const resetOnlinePreview = () => {
+        if (streamParseFrameRef.current) window.cancelAnimationFrame(streamParseFrameRef.current);
+        streamParseFrameRef.current = 0;
+        streamAccumRef.current = "";
+        setStreamPreview(null);
+    };
     const clearStuckGeneration = () => {
+        resetOnlinePreview();
         const cancelledRun = cancelGenerationRun(session.id);
         cancelBackgroundGeneration(session.id);
         cancelBailoutKey(`reply:${session.id}`);
@@ -2954,15 +2970,22 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         showChatToast("已停止本轮生成");
     };
 
-    const clearOfflineGeneration = () => {
-        const cancelled = cancelOfflineGenerationRun(session.id);
-        if (!cancelled && !isOfflineGenerating) return;
-        const pendingText = offlineGenerationInputRef.current || pendingOfflineUserText;
-        offlineTextInputRef.current?.restoreIfEmpty(pendingText);
+    const resetOfflineGeneration = () => {
+        if (offlineStreamFrameRef.current) window.cancelAnimationFrame(offlineStreamFrameRef.current);
+        offlineStreamFrameRef.current = 0;
+        offlineStreamAccumRef.current = "";
+        setOfflineStreamPreview(null);
         setPendingOfflineUserText("");
         offlineGenerationInputRef.current = "";
         setIsOfflineGenerating(false);
-        showChatToast("已停止线下生成");
+    };
+
+    const clearOfflineGeneration = () => {
+        const pendingText = offlineGenerationInputRef.current || pendingOfflineUserText;
+        if (!cancelOfflineGenerationRun(session.id) && !isOfflineGenerating) return;
+        offlineTextInputRef.current?.restore(pendingText);
+        resetOfflineGeneration();
+        showChatToast(pendingText.trim() ? "已停止，原文已退回输入框" : "已停止线下生成");
     };
 
     const stripEditableToolTags = (text: string) => text
@@ -3542,10 +3565,11 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     };
 
     // QQ 式头衔徽标：群主/管理员，按当前群身份实时计算（被踢/卸任后旧消息不再显示）
+    const roleByMember = useMemo(() => new Map((session.isGroup ? session.participantIds ?? [] : [])
+        .map(id => [id, getGroupRole(session,id)])),[session]);
     const renderGroupRoleBadge = (senderCharacterId?: string) => {
         if (!session.isGroup || !senderCharacterId) return null;
-        if (!(session.participantIds || []).includes(senderCharacterId)) return null;
-        const role = getGroupRole(session, senderCharacterId);
+        const role = roleByMember.get(senderCharacterId);
         if (role === "owner") return <span className="chat-role-badge chat-role-badge-owner">群主</span>;
         if (role === "admin") return <span className="chat-role-badge chat-role-badge-admin">管理员</span>;
         return null;
@@ -3616,7 +3640,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                             streamParseFrameRef.current = window.requestAnimationFrame(() => {
                                 streamParseFrameRef.current = 0;
                                 if (!isCurrentGeneration()) return;
-                                const nameToId = new Map(groupCharacters.map(item => [item.name, item.id]));
+                                const nameToId = groupIdsByName;
                                 const rawParts = parseGroupChatResponse(streamAccumRef.current, nameToId);
                                 const parts = rawParts
                                     .filter(item => item.responseText.trim())
@@ -3684,6 +3708,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 shouldRunDeclineReply = Boolean(result.hasDecline);
             }
         } catch (error: any) {
+            generationRun.finishActivity?.(isAbortLikeError(error) ? "stopped" : "failed");
             if (!isCurrentGeneration() || isAbortLikeError(error)) return;
             console.error(`[ChatRoom] ${errorPrefix} error:`, error);
             const stackLines = typeof error?.stack === "string" ? error.stack.split("\n").slice(0, 10).map((l: string) => l.trim()).join("\n") : "";
@@ -3696,6 +3721,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             setMessages(prev => [...prev, errorMsg]);
         } finally {
             if (finishGenerationRun(session.id, generationRunId)) {
+                resetOnlinePreview();
                 isGeneratingRef.current = false;
                 setIsGenerating(false);
                 clearGenerationLock(session.id);
@@ -3974,7 +4000,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         streamParseFrameRef.current = window.requestAnimationFrame(() => {
                             streamParseFrameRef.current = 0;
                             if (!isCurrentGeneration()) return;
-                            const nameToId = new Map(groupCharacters.map(item => [item.name, item.id]));
+                            const nameToId = groupIdsByName;
                             const rawParts = parseGroupChatResponse(streamAccumRef.current, nameToId);
                             const parts = rawParts
                                 .filter(item => item.responseText.trim())
@@ -4085,7 +4111,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     },
                     onNativeToolAssistantTurn: async ({ content, rawContent, reasoning, openRouterReasoningDetails, toolCalls }) => {
                         if (!isCurrentGeneration()) return;
-                        const nameToId = new Map(groupCharacters.map(item => [item.name, item.id]));
+                        const nameToId = groupIdsByName;
                         const visibleResults = parseGroupChatResponse(content, nameToId)
                             .filter(item => item.responseText.trim());
                         if (visibleResults.length > 0) {
@@ -4239,6 +4265,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 }
             }
         } catch (error: any) {
+            generationRun.finishActivity?.(isAbortLikeError(error) ? "stopped" : "failed");
             if (!isCurrentGeneration() || isAbortLikeError(error)) return;
             console.error("[ChatRoom] triggerAIResponse error:", error);
             const stackLines = typeof error?.stack === "string" ? error.stack.split("\n").slice(0, 10).map((l: string) => l.trim()).join("\n") : "";
@@ -4251,6 +4278,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             setMessages(prev => [...prev, errorMsg]);
         } finally {
             if (finishGenerationRun(session.id, generationRunId)) {
+                resetOnlinePreview();
                 isGeneratingRef.current = false;
                 setIsGenerating(false);
                 clearGenerationLock(session.id);
@@ -4685,7 +4713,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         setTheaterMode(false);
     };
 
-    const handleOfflineSend = (inputText: string): boolean => {
+    const handleOfflineSend = (inputText: string, retryFrom?: number): boolean => {
         if (isOfflineGenerating) {
             showChatToast("线下回复生成中");
             return false;
@@ -4698,8 +4726,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         setShowEmojiPanel(false);
         setShowStickerPanel(false);
         setRichModal(null);
-        setPendingOfflineUserText(currentText);
-        offlineGenerationInputRef.current = currentText;
+        // Keep the complete history until a retry actually succeeds.
+        const retry = retryFrom === undefined ? undefined : { from: retryFrom, original: offlineTurns };
+        const baseTurns = retry ? offlineTurns.slice(0, retry.from) : offlineTurns;
+        if (retry) setActiveOfflineTarget(null);
+        setPendingOfflineUserText(retry ? "" : currentText);
+        offlineGenerationInputRef.current = inputText;
         setIsOfflineGenerating(true);
         offlineStreamAccumRef.current = "";
         setOfflineStreamPreview(null);
@@ -4709,7 +4741,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
         void (async () => {
             try {
-                const history = buildOfflinePromptHistory(offlineTurns, currentText);
+                const history = buildOfflinePromptHistory(baseTurns, currentText);
                 const onOfflineDelta = (delta: string) => {
                     if (!isCurrentOfflineRun()) return;
                     offlineStreamAccumRef.current += delta;
@@ -4749,19 +4781,16 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     reasoningText: result.reasoning,
                     thinkingText: result.thinking,
                     thinkingTag: result.thinkingTag,
-                });
-                setOfflineTurns(prev => [...prev, saved]);
+                }, retry);
+                setOfflineTurns(prev => [...(retry ? baseTurns : prev), saved]);
             } catch (error: any) {
-                if (!isCurrentOfflineRun() || isAbortLikeError(error)) return;
-                offlineTextInputRef.current?.setText(currentText);
-                showChatToast(`线下生成失败: ${error?.message || String(error)}`, 3000);
+                // Manual stop already returned the draft. A transport abort still needs it.
+                if (!isCurrentOfflineRun()) return;
+                offlineTextInputRef.current?.restore(inputText);
+                const reason = isAbortLikeError(error) ? "请求已中断" : error?.message || String(error);
+                showChatToast(`线下${retry ? "重试" : "生成"}失败: ${reason}`, 3000);
             } finally {
-                if (!finishOfflineGenerationRun(session.id, offlineRunId)) return;
-                setPendingOfflineUserText("");
-                offlineGenerationInputRef.current = "";
-                setIsOfflineGenerating(false);
-                offlineStreamAccumRef.current = "";
-                setOfflineStreamPreview(null);
+                if (finishOfflineGenerationRun(session.id, offlineRunId)) resetOfflineGeneration();
             }
         })();
         return true;
@@ -4826,93 +4855,15 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         setActiveOfflineTarget(null);
     };
 
-    const handleOfflineRetryFrom = async (turnId: string) => {
-        if (isOfflineGenerating) {
-            showChatToast("线下回复生成中");
-            return;
-        }
+    const handleOfflineRetryFrom = (turnId: string) => {
         const idx = offlineTurns.findIndex(turn => turn.id === turnId);
         if (idx < 0) return;
-        const targetTurn = offlineTurns[idx];
-        const baseTurns = offlineTurns.slice(0, idx);
-        const retryInput = targetTurn.userContent.trim();
-        if (!retryInput) {
+        const original = offlineTurns[idx].userContent;
+        if (!original.trim()) {
             showChatToast("这一轮没有可重试的用户输入");
             return;
         }
-
-        cancelFollowUp(session.id);
-        setActiveOfflineTarget(null);
-        setShowPlusMenu(false);
-        setShowEmojiPanel(false);
-        setShowStickerPanel(false);
-        setRichModal(null);
-        saveChatOfflineTurns(session.id, baseTurns);
-        setOfflineTurns(baseTurns);
-        setPendingOfflineUserText(retryInput);
-        offlineGenerationInputRef.current = retryInput;
-        setIsOfflineGenerating(true);
-        offlineStreamAccumRef.current = "";
-        setOfflineStreamPreview(null);
-        const offlineRun = createOfflineGenerationRun(session.id);
-        const offlineRunId = offlineRun.runId;
-        const isCurrentOfflineRun = () => isOfflineGenerationRunActive(session.id, offlineRunId);
-
-        try {
-            const history = buildOfflinePromptHistory(baseTurns, retryInput);
-            const onOfflineDelta = (delta: string) => {
-                if (!isCurrentOfflineRun()) return;
-                offlineStreamAccumRef.current += delta;
-                // 线下预览解析合并到 rAF 下一帧：每帧最多一次全文解析+setState（与首次发送路径对齐）
-                if (offlineStreamFrameRef.current) return;
-                offlineStreamFrameRef.current = window.requestAnimationFrame(() => {
-                    offlineStreamFrameRef.current = 0;
-                    if (!isCurrentOfflineRun()) return;
-                    // 与引擎顺序一致：先按预设 strip_texts 清洗原文，再解析（避免剔除文本影响 XML 结构时预览与最终结果不一致）
-                    const previewRaw = stripLiteralTexts(offlineStreamAccumRef.current, streamPreviewTagConfig.stripTexts);
-                    const parsed = parseOfflineResponse(previewRaw, streamPreviewTagConfig.summaryTag);
-                    // 流式碎片阶段 XML 标签可能未闭合：content 提取不到时，剥掉开标签残片直接显示原文；
-                    // 思维链/自定义摘要标签按当前预设整块隐藏，避免生成过程中闪现（与引擎最终清洗同源）
-                    const previewContent = (parsed.content
-                        ? stripXmlTagBlocks(parsed.content, [streamPreviewTagConfig.summaryTag, ...streamPreviewTagConfig.offlineThinking])
-                        : stripXmlTagBlocks(previewRaw, [streamPreviewTagConfig.summaryTag, ...streamPreviewTagConfig.offlineThinking])
-                            .replace(/<\/?(?:content|summary|thinking|thought|think)>/gi, "")
-                            .replace(/<[^>]+>/g, "")
-                    ).trim();
-                    setOfflineStreamPreview({ content: previewContent, summary: parsed.summary });
-                });
-            };
-            const result = session.isGroup
-                ? await generateGroupOfflineChatCompletion(session, history, { signal: offlineRun.controller.signal, onStreamDelta: onOfflineDelta })
-                : await generateOfflineChatCompletion(session, history, { signal: offlineRun.controller.signal, onStreamDelta: onOfflineDelta });
-            if (!isCurrentOfflineRun()) return;
-            const assistantContent = result.content.trim() || result.rawText.trim();
-            if (!assistantContent) throw new Error("AI 没有返回线下正文");
-            if (!result.summary.trim()) showChatToast(`未提取到 <${result.summaryTag}> 摘要`);
-            const saved = appendChatOfflineTurn({
-                sessionId: session.id,
-                userContent: retryInput,
-                assistantContent,
-                summary: result.summary.trim(),
-                summaryTag: result.summaryTag,
-                rawText: result.rawText,
-                reasoningText: result.reasoning,
-                thinkingText: result.thinking,
-                thinkingTag: result.thinkingTag,
-            });
-            setOfflineTurns([...baseTurns, saved]);
-        } catch (error: any) {
-            if (!isCurrentOfflineRun() || isAbortLikeError(error)) return;
-            offlineTextInputRef.current?.setText(retryInput);
-            showChatToast(`线下重试失败: ${error?.message || String(error)}`, 3000);
-        } finally {
-            if (!finishOfflineGenerationRun(session.id, offlineRunId)) return;
-            setPendingOfflineUserText("");
-            offlineGenerationInputRef.current = "";
-            setIsOfflineGenerating(false);
-            offlineStreamAccumRef.current = "";
-            setOfflineStreamPreview(null);
-        }
+        handleOfflineSend(original, idx);
     };
 
     const handleRetry = async (msgId: string, retryInstruction?: string) => {
@@ -5791,6 +5742,26 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         return id;
     }, []);
 
+    // Project display regexes once per visible row, not again on every
+    // adjacent-bubble lookup or unrelated input/menu render.
+    const flow = useMemo(() => {
+        const rows = projectedMessages.map((msg,idx) => {
+            const inCall = voiceCallGroups.memberSet.has(idx);
+            const text = inCall ? "" : getMessageDisplayContent(msg);
+            return {text,hidden:inCall || isHiddenChatFlowMessage(msg,text),
+                prev:null as RenderChatMessage|null,next:null as RenderChatMessage|null};
+        });
+        let prev:RenderChatMessage|null=null, next:RenderChatMessage|null=null;
+        for(let i=0;i<rows.length;i++){
+            const j=rows.length-1-i;
+            rows[i].prev=prev;
+            rows[j].next=next;
+            if(!rows[i].hidden)prev=projectedMessages[i];
+            if(!rows[j].hidden)next=projectedMessages[j];
+        }
+        return rows;
+    },[projectedMessages,voiceCallGroups.memberSet,getMessageDisplayContent]);
+
     const visibleSelectableMessageIds = useMemo(() => {
         const ids: string[] = [];
         const seen = new Set<string>();
@@ -5798,13 +5769,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             if (voiceCallGroups.memberSet.has(idx)) return;
             const storedId = getSelectableStoredMessageId(msg);
             if (!storedId || seen.has(storedId)) return;
-            const displayContent = getMessageDisplayContent(msg);
-            if (isHiddenChatFlowMessage(msg, displayContent)) return;
+            if (flow[idx].hidden) return;
             seen.add(storedId);
             ids.push(storedId);
         });
         return ids;
-    }, [getMessageDisplayContent, getSelectableStoredMessageId, projectedMessages, voiceCallGroups.memberSet]);
+    }, [flow, getSelectableStoredMessageId, projectedMessages, voiceCallGroups.memberSet]);
 
     const multiDeleteTargetIds = useMemo(() => {
         if (selectedMessageIds.size === 0) return [];
@@ -6448,23 +6418,13 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     const renderMsg = msg;
                     const isSystemInstruction = isSystemInstructionMessage(renderMsg);
                     const isCompactSystemInstruction = isSystemInstruction && renderMsg.mediaData?.compactSystemInstruction === true;
-                    const bubbleDisplayContent = getMessageDisplayContent(renderMsg);
-                    let prevVisibleMsg: RenderChatMessage | null = null;
-                    for (let prevIdx = idx - 1; prevIdx >= 0; prevIdx -= 1) {
-                        if (voiceCallGroups.memberSet.has(prevIdx)) continue;
-                        const candidate = projectedMessages[prevIdx];
-                        const candidateDisplayContent = getMessageDisplayContent(candidate);
-                        if (isHiddenChatFlowMessage(candidate, candidateDisplayContent)) continue;
-                        prevVisibleMsg = candidate;
-                        break;
-                    }
+                    const {text:bubbleDisplayContent,prev:prevVisibleMsg,next:nextVisibleMsg,hidden:hiddenEmpty}=flow[idx];
                     const showTime = shouldShowTimestamp(msg.createdAt, prevVisibleMsg?.createdAt ?? null);
                     const isConsecutive = prevVisibleMsg && !showTime && uiRole(prevVisibleMsg) === uiRole(msg) && uiRole(msg) !== "system"
                         && (!session.isGroup || prevVisibleMsg.senderCharacterId === msg.senderCharacterId);
                     // Hide bubbles with no visible content (empty text, stripped music tags, etc.)
                     const visibleContent = getChatFlowVisibleContent(renderMsg, bubbleDisplayContent);
                     const isVisualMedia = isChatVisualMedia(renderMsg);
-                    const hiddenEmpty = isHiddenChatFlowMessage(renderMsg, bubbleDisplayContent);
                     const hasFoldedPanel = !!(renderMsg.statusPanel || renderMsg.innerMonologue);
                     // 内心卡片只展示本轮实际输出的状态值；旧数据没有 freshStateValues 时回退到合并快照
                     const cardStateValues = msg.freshStateValues ?? msg.stateValues;
@@ -6478,15 +6438,6 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     const isMultiSelected = !!selectableStoredId && selectedMessageIds.has(selectableStoredId);
                     const blacklistEvent = msg.mediaData?.blacklistEvent;
                     const isBlacklistEventExpanded = Boolean(blacklistEvent && expandedBlacklistEventIds.has(msg.id));
-                    let nextVisibleMsg: RenderChatMessage | null = null;
-                    for (let nextIdx = idx + 1; nextIdx < projectedMessages.length; nextIdx += 1) {
-                        if (voiceCallGroups.memberSet.has(nextIdx)) continue;
-                        const candidate = projectedMessages[nextIdx];
-                        const candidateDisplayContent = getMessageDisplayContent(candidate);
-                        if (isHiddenChatFlowMessage(candidate, candidateDisplayContent)) continue;
-                        nextVisibleMsg = candidate;
-                        break;
-                    }
                     const nextIsSameSpeaker = nextVisibleMsg && uiRole(nextVisibleMsg) === uiRole(msg) && uiRole(msg) !== "system"
                         && (!session.isGroup || nextVisibleMsg.senderCharacterId === msg.senderCharacterId);
                     const isTail = !nextVisibleMsg || !nextIsSameSpeaker || shouldShowTimestamp(nextVisibleMsg.createdAt, msg.createdAt);
@@ -6871,7 +6822,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     );
                 })}
                 {/* 流式生成预览：生成中实时显示原文增量，结束后由正式消息替换 */}
-                {!offlineMode && streamPreview && (
+                {!offlineMode && <StreamPreview store={previewStore} follow={followStreamScroll}>{streamPreview => streamPreview && (
                     <div className="chat-stream-preview" data-ui="stream-preview">
                         {session.isGroup && streamPreview.parts && streamPreview.parts.length > 0 ? (
                             /* 按空行定型：写完的段落立即成为独立气泡（与最终拆条同规则），只有最后一段带光标打字 */
@@ -6921,7 +6872,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                             })
                         ) : null}
                     </div>
-                )}
+                )}</StreamPreview>}
                 {/* Scroll anchor: browser keeps this in view when content above changes height */}
                 <div style={{ overflowAnchor: 'auto', height: 1 }} />
             </div>

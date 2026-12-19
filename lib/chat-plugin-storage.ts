@@ -1,3 +1,4 @@
+import { forgetExtension } from "./floating-extensions";
 // lib/chat-plugin-storage.ts
 // 聊天插件系统 · 存储层：安装表 / 共享变量池 / 持久提示词片段 / 插件私有数据桶 / 错误日志。
 // 运行时（加载执行、hook 总线、ctx 构建）见 chat-plugin-runtime.ts。
@@ -123,6 +124,7 @@ export function persistChatPlugin(manifest: ChatPluginManifest, code: string): {
 }
 
 export function uninstallChatPlugin(id: string): void {
+    forgetExtension("plugin",id);
     saveChatPlugins(loadChatPlugins().filter(p => p.manifest.id !== id));
     // 插件私有数据、提示词片段随卸载清除；共享变量池是世界状态，保留
     kvRemove(DATA_PREFIX + id);

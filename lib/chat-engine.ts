@@ -534,7 +534,15 @@ export function appendEmptyGenerateGuardMessage(
     // 末尾是工具流程消息（tool_result / tool_notice / memory_write_request）→ 本次请求是
     // 同一次生成在工具循环中的延续，续写提示反而会干扰模型基于工具结果作答（提示词里
     // 明确禁止引用工具结果），同样不追加。
-    const lastHistoryMessage = history[history.length - 1];
+    // 私聊能力说明和指令重试只用于本次请求。判断空生成时跳过末尾的这些
+    // 临时说明，保留实际发给模型的内容，以及静默、拉黑等真实事件的判断。
+    let lastIndex = history.length - 1;
+    while (lastIndex >= 0) {
+        const item = history[lastIndex];
+        if (item.role !== "system" || !/^_(?:forced_story_capability|instruction_retry)_\d+$/.test(item.id)) break;
+        lastIndex--;
+    }
+    const lastHistoryMessage = history[lastIndex];
     if (lastHistoryMessage && (isRealUserHistoryMessage(lastHistoryMessage) || isToolFlowHistoryMessage(lastHistoryMessage))) {
         return;
     }

@@ -1,4 +1,7 @@
 "use client";
+import { startActivity } from "@/lib/runtime-activity";
+import { createPreview, StreamPreview } from "../stream-preview-boundary";
+
 
 import { ShownImage } from "@/components/ui/shown-image";
 import { storeShownImage, formatStoryImageInput } from "@/lib/shown-image";
@@ -88,6 +91,7 @@ import {
   loadStorySchemeRepository,
   nextStoryRound,
   pushStoryMessage,
+  saveInterruptedStoryReply,
   resolveActiveQuickInputScheme,
   saveStorySchemeRepository,
   saveStoryGlobalSettings,
@@ -145,6 +149,9 @@ type StoryAppProps = {
 };
 
 type StoryGenerationRun = {
+  finishActivity: ReturnType<typeof startActivity>;
+  retryTarget?: string;
+  submitted?: { messageId: string; text: string };
   runId: string;
   controller: AbortController;
 };
@@ -210,9 +217,10 @@ function cacheStoryVoice(key: string, blob: Blob) {
 
 function createStoryGenerationRun(sessionId: string): StoryGenerationRun {
   activeStoryGenerationRuns.get(sessionId)?.controller.abort();
-  const run = {
+  const controller = new AbortController();
+  const run:StoryGenerationRun = {
     runId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-    controller: new AbortController(),
+    controller, finishActivity: startActivity("story",controller.signal),
   };
   activeStoryGenerationRuns.set(sessionId, run);
   return run;
@@ -226,6 +234,7 @@ function isStoryGenerationRunActive(sessionId: string, runId: string): boolean {
 function finishStoryGenerationRun(sessionId: string, runId: string): boolean {
   const run = activeStoryGenerationRuns.get(sessionId);
   if (!run || run.runId !== runId) return false;
+  run.finishActivity();
   activeStoryGenerationRuns.delete(sessionId);
   return true;
 }
@@ -368,7 +377,7 @@ const StoryComposer = memo(function StoryComposer({
   voiceEnabled: boolean;
   voicePlaying: boolean;
   voiceProgress: { current: number; total: number };
-  onSend: (text: string, photo?: File) => void;
+  onSend: (text: string, photo: File | undefined, onRecorded: () => void) => void;
   onContinue: () => void;
   autoReadingEnabled: boolean;
   autoReading: boolean;
@@ -376,7 +385,7 @@ const StoryComposer = memo(function StoryComposer({
   canAutoRead: boolean;
   onToggleAutoReading: () => void;
   onCurrentReadControl: () => void;
-  onStop: () => void;
+  onStop: () => string | undefined;
   onPlayNext: () => void;
   quickInputEnabled: boolean;
   quickInputOptions: string[];
@@ -459,18 +468,27 @@ const StoryComposer = memo(function StoryComposer({
 
   const submit = () => {
     if (isGenerating) {
-      onStop();
+      const missing = onStop();
+      if (missing) {
+        setDraft(current => current === missing ? current : current ? missing + "\n" + current : missing);
+        flush();
+        requestAnimationFrame(() => {
+          if (textareaRef.current) resizeStoryComposerTextarea(textareaRef.current);
+        });
+      }
       return;
     }
-    const text = draft.trim();
-    if (!text && !photo) return;
-    setDraft("");
-    setPhoto(undefined);
-    requestAnimationFrame(() => {
-      const textarea = textareaRef.current;
-      if (textarea) resizeStoryComposerTextarea(textarea);
+    if (!draft.trim() && !photo) return;
+    // Keep the draft while the image is being stored. An early stop or rejected
+    // send must leave the composer intact, including edits made in the meantime.
+    flush();
+    onSend(draft, photo, () => {
+      setDraft(current => current === draft ? "" : current);
+      setPhoto(current => current === photo ? undefined : current);
+      requestAnimationFrame(() => {
+        if (textareaRef.current) resizeStoryComposerTextarea(textareaRef.current);
+      });
     });
-    onSend(text, photo);
   };
 
   return (
@@ -645,7 +663,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
   const [contextExcludedTagsDraft, setContextExcludedTagsDraft] = useState("");
   // 生成状态按会话记录：避免在 A 会话生成时切到 B 会话也显示"正在生成"
   const [generatingSessionIds, setGeneratingSessionIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [streamingTextBySession, setStreamingTextBySession] = useState<Record<string, string>>({});
+  const streamStore = useMemo(()=>createPreview<Record<string,string>>({}), []);
   const streamAccumulatorRef = useRef(new Map<string, string>());
   const streamPaintFrameRef = useRef(new Map<string, number>());
   // 抽屉滑动手势用 ref 而不是 state：手指按住时 touchmove 每帧都在触发，
@@ -785,7 +803,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [floatingChatVersion, independentFloatingShell, floatingPhoneOpen],
   );
-  const activeStreamingText = streamingTextBySession[activeSessionId] || "";
+
   const activeStoryParticipantKey = (currentSession?.participantIds?.length
     ? currentSession.participantIds
     : activeGroup?.characterIds?.length
@@ -818,23 +836,20 @@ export function StoryApp({ onClose }: StoryAppProps) {
     const frame = window.requestAnimationFrame(() => {
       streamPaintFrameRef.current.delete(sessionId);
       const nextText = stripStoryIllustrationBlock(streamAccumulatorRef.current.get(sessionId) || "");
-      setStreamingTextBySession((prev) => ({ ...prev, [sessionId]: nextText }));
+      streamStore.publish({...streamStore.read(), [sessionId]: nextText});
     });
     streamPaintFrameRef.current.set(sessionId, frame);
-  }, []);
+  }, [streamStore]);
 
   const clearStoryStream = useCallback((sessionId: string) => {
     const frame = streamPaintFrameRef.current.get(sessionId);
     if (frame) window.cancelAnimationFrame(frame);
     streamPaintFrameRef.current.delete(sessionId);
     streamAccumulatorRef.current.delete(sessionId);
-    setStreamingTextBySession((prev) => {
-      if (!(sessionId in prev)) return prev;
-      const next = { ...prev };
-      delete next[sessionId];
-      return next;
-    });
-  }, []);
+    const next = {...streamStore.read()};
+    delete next[sessionId];
+    streamStore.publish(next);
+  }, [streamStore]);
 
   useEffect(() => {
     if (independentFloatingShell || !activeGroup) {
@@ -1020,12 +1035,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
     const prevBehavior = node.style.scrollBehavior;
     node.style.scrollBehavior = "auto";
     node.scrollTop = node.scrollHeight;
-    requestAnimationFrame(() => {
-      node.scrollTop = node.scrollHeight;
-      requestAnimationFrame(() => {
-        node.style.scrollBehavior = prevBehavior;
-      });
-    });
+    node.style.scrollBehavior = prevBehavior;
   }, []);
 
   // Keep the reader at the latest story entry on entry/session switch/message append.
@@ -1035,19 +1045,12 @@ export function StoryApp({ onClose }: StoryAppProps) {
     const node = scrollRef.current;
     if (!node) return;
     const sessionChanged = prevScrollSessionRef.current !== activeSessionId;
-    const shouldStickToBottom = sessionChanged || messages.length > prevMsgCountRef.current || prevMsgCountRef.current === 0;
+    const shouldStickToBottom = sessionChanged || (autoBottomLockRef.current && messages.length > prevMsgCountRef.current);
     prevScrollSessionRef.current = activeSessionId;
     prevMsgCountRef.current = messages.length;
-    if (!shouldStickToBottom) return;
-
+    if (!shouldStickToBottom || loadMoreRestoreRef.current) return;
     autoBottomLockRef.current = true;
     scrollStoryToBottom();
-    const timers = [80, 300, 800, 1600].map((delay) => (
-      setTimeout(() => {
-        if (autoBottomLockRef.current) scrollStoryToBottom();
-      }, delay)
-    ));
-    return () => timers.forEach(clearTimeout);
   }, [messages.length, activeSessionId, scrollStoryToBottom]);
 
   useEffect(() => {
@@ -1060,7 +1063,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
       if (editingMessageIdRef.current) return; // 编辑中不自动贴底
       if (!autoBottomLockRef.current) return;
       cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(scrollStoryToBottom);
+      frame = requestAnimationFrame(()=>{ if (autoBottomLockRef.current && !editingMessageIdRef.current) scrollStoryToBottom(); });
     });
     observer.observe(inner);
     return () => {
@@ -1688,7 +1691,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
     voiceSequenceIndexRef.current = segments.length;
   }, [collectStoryVoiceSegments, playStoryVoice, playingVoiceSegmentId, showVoiceNotice, uiPrefs.voiceEnabled]);
 
-  async function handleSend(userTextInput: string, photo?: File) {
+  async function handleSend(userTextInput: string, photo?: File, onRecorded?: () => void) {
     const userText = userTextInput.trim();
     if (!activeSessionId || (!userText && !photo) || isGenerating || activeStoryGenerationRuns.has(activeSessionId)) return;
     const sessionId = activeSessionId;
@@ -1704,6 +1707,10 @@ export function StoryApp({ onClose }: StoryAppProps) {
       if (!isCurrentGeneration()) return;
       const content = imageRef ? formatStoryImageInput(userText) : userText;
       const userMessage = pushStoryMessage({ sessionId, role: "user", rawContent: content, renderedContent: content, imageRef });
+      if (onRecorded) {
+        generationRun.submitted = { messageId: userMessage.id, text: userTextInput };
+        onRecorded();
+      }
       if (activeSessionIdRef.current === sessionId) setMessages(prev => [...prev, userMessage]);
       setStorageVersion(value => value + 1);
       await waitForStoryGenerationPaint();
@@ -1762,6 +1769,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
         })();
       }
     } catch (error) {
+      generationRun.finishActivity(isAbortLikeError(error) ? "stopped" : "failed");
       if (!isCurrentGeneration() || isAbortLikeError(error)) return;
       const errText = error instanceof Error ? error.message : "剧情生成失败，请稍后再试。";
       const systemMessage = pushStoryMessage({
@@ -1848,6 +1856,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
         }
       }
     }).catch((error) => {
+      generationRun.finishActivity(isAbortLikeError(error) ? "stopped" : "failed");
       if (!isCurrentGeneration() || isAbortLikeError(error)) return;
       const text = error instanceof Error ? error.message : "剧情自动开场失败，请点击续写重试。";
       pushStoryMessage({ sessionId, role: "system", rawContent: text, renderedContent: text });
@@ -2076,10 +2085,20 @@ export function StoryApp({ onClose }: StoryAppProps) {
 
   function handleStopGeneration() {
     if (!activeSessionId) return;
-    const cancelled = cancelStoryGenerationRun(activeSessionId);
-    if (!cancelled && !isGenerating) return;
+    const run=activeStoryGenerationRuns.get(activeSessionId);
+    if (!run) return;
+    // Read the accumulator before cancellation, including tokens awaiting paint.
+    const partial=stripStoryIllustrationBlock(streamAccumulatorRef.current.get(activeSessionId) || "").trim();
+    cancelStoryGenerationRun(activeSessionId);
+    if (saveInterruptedStoryReply(activeSessionId,partial,run.retryTarget)) setStorageVersion(v=>v+1);
+    const history = loadStoryMessages(activeSessionId);
+    setMessages(history);
     clearStoryStream(activeSessionId);
     markGenerating(activeSessionId, false);
+    // Only restore a missing user turn. Never insert the character's partial
+    // reply, an automatic opening prompt or the "continue" instruction as user text.
+    const sent = run.submitted;
+    if (sent && !history.some(message => message.id === sent.messageId)) return sent.text;
   }
 
   function handleTouchStart(clientX: number) {
@@ -2251,15 +2270,11 @@ export function StoryApp({ onClose }: StoryAppProps) {
       ? messages.slice(0, msgIndex + 1)
       : messages.slice(0, msgIndex);
     const firstDiscardedMessage = messages[contextMessages.length];
-    setMessages(contextMessages);
+    // Preserve the reading position and the old reply until the new version is ready.
     setActiveMessageId(null);
-    setStorageVersion(v => v + 1);
-    // 重试会截掉一条长消息，内容变矮时浏览器把滚动位置钳回新底部，
-    // 看起来像"页面跳到上面"；这里主动贴底，让视线落在生成指示器上
-    autoBottomLockRef.current = true;
-    requestAnimationFrame(() => scrollStoryToBottom());
     markGenerating(sessionId, true);
     const generationRun = createStoryGenerationRun(sessionId);
+    if (firstDiscardedMessage?.role==="assistant") generationRun.retryTarget=firstDiscardedMessage.id;
     const generationRunId = generationRun.runId;
     const isCurrentGeneration = () => mountedRef.current && isStoryGenerationRunActive(sessionId, generationRunId);
     try {
@@ -2300,6 +2315,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
       setStorageVersion(v => v + 1);
       if (assistantMessage) storyIllustrations.schedule(assistantMessage, storyGlobalSettings.illustration?.extraPrompt);
     } catch (error) {
+      generationRun.finishActivity(isAbortLikeError(error) ? "stopped" : "failed");
       if (!isCurrentGeneration() || isAbortLikeError(error)) return;
       const errText = error instanceof Error ? error.message : "重试失败，请稍后再试。";
       const systemMessage = pushStoryMessage({ sessionId, role: "system", rawContent: errText, renderedContent: errText });
@@ -2687,7 +2703,9 @@ export function StoryApp({ onClose }: StoryAppProps) {
                 })}
               </>
             )}
-            {isGenerating && activeStreamingText ? (
+            {isGenerating && <StreamPreview store={streamStore}>{bySession => {
+              const activeStreamingText=bySession[activeSessionId];
+              return activeStreamingText ? (
               <article className="story-row story-streaming-row" data-role="assistant" {...storyMessageAppearanceAttributes(uiPrefs, "assistant")} aria-live="polite">
                 <div className="story-msg-head">
                   <div className="story-avatar-wrap"><Avatar cssSized src={storyAvatar || undefined} name={storyDisplayName} size="md" /></div>
@@ -2695,14 +2713,14 @@ export function StoryApp({ onClose }: StoryAppProps) {
                 </div>
                 <div className="story-bubble-wrap"><div className="story-bubble"><div className="story-streaming-text">{activeStreamingText}<span className="story-streaming-cursor" aria-hidden="true" /></div></div></div>
               </article>
-            ) : null}
-            {isGenerating && !activeStreamingText ? (
+            ) : (
               <StoryGeneratingIndicator
                 appearancePrefs={uiPrefs}
                 characterName={storyDisplayName}
                 avatar={storyAvatar || undefined}
               />
-            ) : null}
+            );
+            }}</StreamPreview>}
           </div>
         </div>
       </div>
@@ -2739,7 +2757,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
         voiceEnabled={Boolean(uiPrefs.voiceEnabled)}
         voicePlaying={Boolean(playingVoiceSegmentId)}
         voiceProgress={voiceSequenceProgress}
-        onSend={(text, photo) => { void handleSend(text, photo); }}
+        onSend={(text, photo, onRecorded) => { void handleSend(text, photo, onRecorded); }}
         onContinue={() => { void handleSend("继续"); }}
         autoReadingEnabled={Boolean(uiPrefs.autoReadingEnabled)}
         autoReading={autoReading}

@@ -55,6 +55,8 @@ export type CustomAppPermission =
   | "notifications.read"
   | "notifications.write"
   | "tasks.schedule"
+  | "ui.floating"
+  | "activity.read"
   | "ui.toast"
   | "ui.notification"
   | "ui.sms"

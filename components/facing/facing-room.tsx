@@ -449,7 +449,7 @@ export function FacingRoom({ character, meeting, settings, portrait, scene, posi
       <div className="facing-room-actions">
         {onRetryCg && (meeting.failedCg || (meeting.visual?.replacement && displayedVisual)) && !autoProgress?.message?.includes("正在") && <button type="button" className="facing-glass facing-icon" onClick={onRetryCg}>重新生成</button>}
         {fullConversation && <button type="button" className="facing-glass facing-icon" aria-label="返回场景对话" onClick={() => setFullConversation(false)}>场景</button>}
-        {facingParticipantIds(meeting).length===1&&<button type="button" className="facing-glass facing-icon" aria-label="进入剧情" disabled={busy||listening} onClick={()=>{live.pause();setStoryConfirm(true);}}>剧情</button>}
+        <button type="button" className="facing-glass facing-icon" aria-label="进入剧情" disabled={busy||listening} onClick={()=>{live.pause();setStoryConfirm(true);}}>剧情</button>
         <button type="button" className="facing-glass facing-icon" aria-label="世界地图" disabled={busy || listening} onClick={()=>{live.stop();onMap();}}><MapIcon size={18} /></button>
         <button type="button" className="facing-glass facing-icon" aria-label={hidden ? "显示对话" : "隐藏对话"}
           aria-pressed={hidden} onClick={() => { if(!hidden){live.pause();setFullConversation(false);}setHidden(value => !value); followLog.current = true; }}>
@@ -460,7 +460,7 @@ export function FacingRoom({ character, meeting, settings, portrait, scene, posi
       </div>
     </header>
     {castDialog&&<FacingCastDialog meeting={meeting} onClose={()=>setCastDialog(false)} onAdded={saved=>{onMeeting(saved);onParticipantsChange?.(saved);}}/>}
-    {storyConfirm&&facingParticipantIds(meeting).length===1&&<FacingStoryDialog onClose={()=>setStoryConfirm(false)} onConfirm={onStory} />}
+    {storyConfirm&&<FacingStoryDialog multiple={facingParticipantIds(meeting).length>1} onClose={()=>setStoryConfirm(false)} onConfirm={onStory} />}
     {scenePicker&&<div className="facing-scene-picker" role="dialog" aria-label="更换场景"><h3>更换场景</h3>{onLocation&&<label>前往地图地点<select aria-label="前往地图地点" value={meeting.mapContext?`${meeting.mapContext.atlasId}|${meeting.mapContext.placeId}`:""} onChange={e=>{const [atlasId,placeId]=e.target.value.split("|");void onLocation(atlasId&&placeId?{atlasId,placeId}:undefined).then(()=>setScenePicker(false)).catch(e=>setError(String(e)));}}><option value="">未关联地点</option>{locationOptions?.map(item=><option key={`${item.atlas.id}|${item.place.id}`} value={`${item.atlas.id}|${item.place.id}`}>{item.atlas.name} · {item.path}</option>)}</select></label>}<div className="facing-list">{scenes.map(group=><button type="button" key={group.choiceId??group.name} onClick={()=>void onScene(group.choiceId??group.name).then(()=>setScenePicker(false)).catch(e=>setError(String(e)))}>{group.label??group.name}</button>)}</div>{!scenes.length&&<p>也可以打开地图选择目的地，无需先生成背景。</p>}{selectedPortrait && <button type="button" disabled={busy || listening} onClick={() => { void onPortraitLayout(speaker.id, selectedPortrait.id, { x: 50, y: 100, scale: 100 }).then(() => setScenePicker(false)).catch(e => setError(String(e))); }}>重置立绘位置</button>}<button type="button" onClick={()=>setScenePicker(false)}>取消</button></div>}
     {!hidden && <div className="facing-room-bottom">
       {multi && !speakerVisual.portrait && !speakerVisual.reference && <div className="facing-speaker-badge facing-glass" aria-label={`当前发言：${speaker.name}`}>

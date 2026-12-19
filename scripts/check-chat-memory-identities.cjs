@@ -52,7 +52,11 @@ async function main() {
         { id: "b", sessionId: "alt-chat", role: "user", content: "小林的约定", createdAt: "2026-01-02" },
         { id: "c", sessionId: "alt-chat", role: "user", senderName: "旧昵称", content: "改名前的约定", createdAt: "2026-01-03" },
     ];
+    const memoryConfig = { shortTermTokenBudget: 10000, shortTermAllowedSources: { chat: true } };
     const assembler = load("lib/short-term-assembler.ts", {
+        "./memory-speaker": { speakerLookup: () => () => (_id, original) => original },
+        "./memory-calendar": { recallCalendar: () => "" },
+        "./memory-source-deletions": sourceDeletions,
         "./native-timeline-key": keys,
         "./short-term-memory-records": records,
         "./chat-storage": {
@@ -64,11 +68,11 @@ async function main() {
         "./character-storage": { loadCharacters: () => [{ id: "char", name: "角色" }] },
         "./settings-storage": { resolveUserIdentity: () => ({ name: "简初" }) },
         "./chat-scope-storage": { resolveChatAccountUserIdentity: id => id ? identity : { name: "简初" } },
-        "./prompt-sanitizer": { stripStateAndInnerForPrompt: text => text },
+        "./prompt-sanitizer": load("lib/prompt-sanitizer.ts", { "./state-value-parser": load("lib/state-value-parser.ts") }),
         "./prompt-time": { resolvePromptTimeAware: () => false, formatPromptEventLabel: label => `[${label}]` },
         "./kv-db": { kvGet: key => kv.get(key), registerDynamicPrefix() {} },
         "./facing-storage": { loadFacingSettings: () => ({ characters: {} }), loadFacingMeetings: () => [] },
-        "./memory-storage": { loadMemoryConfig: () => ({ shortTermTokenBudget: 10000 }) },
+        "./memory-storage": { loadMemoryConfig: () => memoryConfig },
         "./token-counter": { estimateTokens: text => text.length },
     }, { dispatchEvent() {} });
     const timeline = assembler.loadNativeTimeline("char");
@@ -88,11 +92,58 @@ async function main() {
     const asyncTimeline = await assembler.loadNativeTimelineAsync("char");
     assert.ok(yielded, "Large timelines must release the event loop");
     assert.equal(JSON.stringify(asyncTimeline), JSON.stringify(assembler.loadNativeTimeline("char")));
+    // Normal online private chat excludes its own session from the native timeline.
+    const { isWorldBookEntryActivated } = load("lib/llm-prompt-assembler.ts");
+    const { retrieveMemoriesForPrompt } = load("lib/memory-service.ts", {
+        "./memory-storage": { loadMemoryEntriesByType: async () => [{ content: "加班后喜欢听安慰" }] },
+        "./token-counter": { estimateTokens: text => text.length },
+    });
+    const latest = { ...messages[0], id: "latest", content: "今天加班了，想抱抱。", createdAt: "2026-01-04" };
+    const online = (history, events = []) => assembler.prepareShortTermContext("char", "chat", {
+        history, timeline: events, excludeChatSessionId: "main-chat",
+    });
+    const current = online([latest]);
+    assert.ok(isWorldBookEntryActivated({ key: "抱抱" }, current.wbActivationContext));
+    assert.equal((await retrieveMemoriesForPrompt("char", current.wbActivationContext, { longTermTokenBudget: 1000 })).length, 1);
+    assert.equal(current.truncatedHistory.length, 1);
+    assert.equal(current.unifiedRecentItems.filter(item => item.kind === "history").length, 1);
+    assert.ok(!current.unifiedRecentItems.some(item => item.kind === "event" && item.text.includes("抱抱")));
+    const mixed = online([messages[0], latest], timeline).wbActivationContext;
+    assert.equal(mixed.split("主号的约定").length - 1, 1, "A duplicate timeline entry must not count twice");
+    assert.match(mixed, /小林的约定/);
+    assert.match(mixed, /抱抱/);
+    const future = Array.from({ length: 10 }, (_, i) => ({
+        id: "future-" + i, sourceApp: "story", timestamp: "2030-01-" + (10 + i), content: "事件" + i,
+    }));
+    const withFuture = online([latest], future).wbActivationContext;
+    assert.equal(withFuture.split("\n").length, 10);
+    assert.match(withFuture, /抱抱/);
+    memoryConfig.shortTermAllowedSources.chat = false;
+    assert.equal(online([latest]).wbActivationContext, "");
+    memoryConfig.shortTermAllowedSources.chat = true;
+    const reply = { ...latest, id: "reply", role: "assistant", content: "等你回家[内心]隐藏文字[/内心]" };
+    assert.equal(online([reply]).wbActivationContext, "等你回家");
+    const prior = Array.from({ length: 10 }, (_, i) => ({
+        ...latest, id: "prior-" + i, createdAt: "2025-12-" + (10 + i), content: "prior-" + i,
+    }));
+    const recent = online([...prior, latest,
+        { ...latest, id: "hidden", content: "撤回内容", isRetracted: true },
+        { ...latest, id: "tool", content: "内部通知", mediaType: "tool_notice" },
+    ]).wbActivationContext;
+    assert.doesNotMatch(recent, /撤回内容|内部通知|prior-0/);
+    assert.match(recent, /prior-1/);
+    assert.match(recent, /抱抱/);
+    for (const appId of ["story", "chat"]) {
+        const separate = assembler.prepareShortTermContext("char", appId, { timeline: [], history: [latest], includeDirectChatEntries: appId === "chat" });
+        assert.equal(separate.wbActivationContext, "", "Story and offline activation remain unchanged");
+    }
+
     const prepared = assembler.prepareShortTermContext("char", "chat", { timeline, history: [], excludeChatSessionId: "main-chat" });
     assert.ok(prepared.recentBlocks.some(block => block.content.includes("小林的约定")));
     const mainEntry = timeline.find(entry => entry.id === "a");
     records.hideNativeTimelineEntries("char", [mainEntry]);
     const deletedContext = assembler.prepareShortTermContext("char", "chat", { timeline, history: messages.filter(message => message.sessionId === "main-chat") });
+    assert.doesNotMatch(deletedContext.wbActivationContext, /主号的约定/);
     assert.equal(deletedContext.truncatedHistory.length, 0, "Deleted current-chat memory must not leak through direct history");
     assert.ok(!deletedContext.recentBlocks.some(block => block.content.includes("主号的约定")), "Even an already assembled timeline must recheck deletions");
     assert.equal(messages.find(message => message.id === "a").content, "主号的约定", "Original chat is preserved");
