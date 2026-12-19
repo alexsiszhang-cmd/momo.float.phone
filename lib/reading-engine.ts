@@ -324,11 +324,19 @@ export async function generateAnnotationBatch(
         const content = match[2].trim();
         const target = targets[relativeIndex];
         if (content && target) {
+            const targetText = target.text || "";
+            const quoteLen = Math.min(targetText.length, 36);
             results.push({
                 id: `ra_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
                 bookId: book.id,
                 chapterIndex: target.chapterIndex,
                 paragraphIndex: target.paragraphIndex,
+                startOff: 0,
+                endOff: quoteLen > 0 ? quoteLen : undefined,
+                quote: quoteLen > 0 ? targetText.slice(0, quoteLen) : undefined,
+                color: "#e5b66e",
+                style: "highlight",
+                createdBy: "ai",
                 characterId,
                 characterName: character.name,
                 content,

@@ -673,7 +673,7 @@ export function ReadingViewer({ book, onBack }: Props) {
                     item.kind === "gap"
                         ? <div key={i} className="reading-line-gap" />
                         : item.kind === "annotation"
-                            ? null
+                            ? renderAnnotationItem(item.annotation)
                             : <p
                                 key={i}
                                 className={`reading-line${item.indent ? " reading-line-indent" : ""}${item.segEnd ? " reading-line-seg-end" : ""}`}
@@ -742,7 +742,7 @@ export function ReadingViewer({ book, onBack }: Props) {
                 item.kind === "gap"
                     ? <div key={i} className="reading-line-gap" />
                     : item.kind === "annotation"
-                        ? null
+                        ? renderAnnotationItem(item.annotation)
                         : <p
                             key={i}
                             className={`reading-line${item.indent ? " reading-line-indent" : ""}${item.segEnd ? " reading-line-seg-end" : ""}`}
@@ -951,7 +951,7 @@ export function ReadingViewer({ book, onBack }: Props) {
             const groups = await Promise.all(chapterIndexes.map((idx) => loadAnnotations(book.id, idx)));
             setAnnotations(groups.flat());
         })();
-    }, [book.id, isPdf, isScrollMode, windowChapters]);
+    }, [book.id, isPdf, isScrollMode, windowChapters, chapterIndex]);
 
     // Load reading-discuss chat messages
     const refreshChatMessages = useCallback(() => {
@@ -2274,7 +2274,7 @@ export function ReadingViewer({ book, onBack }: Props) {
                                                     {renderParaContentWithHighlights(segment, pIndex, chapter.index)}
                                                 </p>
                                             ))}
-                                            {/* 批注已融合进高亮划线，不再作为裸露卡片直接摆在正文段落之间 */}
+                                            {paragraphAnnotations.map((annotation) => renderAnnotationItem(annotation))}
                                         </div>
                                     );
                                 })}

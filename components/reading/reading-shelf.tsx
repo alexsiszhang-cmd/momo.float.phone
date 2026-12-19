@@ -129,6 +129,7 @@ export function ReadingShelf({ onOpenBook, onClose, appearance, backgroundUrl, o
     const [showSearchBar, setShowSearchBar] = useState(false);
     const [showDelegateModal, setShowDelegateModal] = useState(false);
     const [delegateCharId, setDelegateCharId] = useState<string>("");
+    const [delegateChapterIndex, setDelegateChapterIndex] = useState<number>(0);
     const [delegateBatchSize, setDelegateBatchSize] = useState<number>(50);
     const [delegateMaxCalls, setDelegateMaxCalls] = useState<number>(1);
     const [delegating, setDelegating] = useState(false);
@@ -450,6 +451,9 @@ export function ReadingShelf({ onOpenBook, onClose, appearance, backgroundUrl, o
         if (chars.length > 0) {
             setDelegateCharId(chars[0].id);
         }
+        const prog = progressMap[detailBook.id];
+        const defaultCh = prog?.hasProgress ? prog.chapterIndex : 0;
+        setDelegateChapterIndex(defaultCh);
         setDelegateError(null);
         setShowDelegateModal(true);
     };
@@ -465,13 +469,15 @@ export function ReadingShelf({ onOpenBook, onClose, appearance, backgroundUrl, o
                 return;
             }
 
-            let targetChapter = chapters.find((ch) => ch.paragraphs.length > 0) || chapters[0];
+            let targetChapter = chapters.find((ch) => ch.index === delegateChapterIndex) || chapters.find((ch) => ch.paragraphs.length > 0) || chapters[0];
             if (detailBook.format === "pdf" && targetChapter.paragraphs.length === 0) {
                 const { loadRawFileBlob } = await import("./reading-storage");
                 const blob = await loadRawFileBlob(detailBook.id);
                 if (blob) {
+                    const startP = targetChapter.pageStart || (targetChapter.index * PDF_PAGES_PER_CHAPTER + 1);
+                    const endP = targetChapter.pageEnd || (startP + PDF_PAGES_PER_CHAPTER - 1);
                     const { parsePdfPageRange } = await import("./reading-parser");
-                    const parsed = await parsePdfPageRange(blob, { startPage: 1, endPage: PDF_PAGES_PER_CHAPTER, fileName: detailBook.title });
+                    const parsed = await parsePdfPageRange(blob, { startPage: startP, endPage: endP, fileName: detailBook.title });
                     if (parsed.chunks[0]?.paragraphs?.length) {
                         targetChapter = { ...targetChapter, paragraphs: parsed.chunks[0].paragraphs };
                     }
@@ -1291,6 +1297,23 @@ export function ReadingShelf({ onOpenBook, onClose, appearance, backgroundUrl, o
                         )}
 
                         <div className="border-t border-[#e3d5c5]/40 pt-3 space-y-2">
+                            {detailChapters.length > 0 && (
+                                <div className="flex items-center justify-between text-xs">
+                                    <span className="text-[#8c827a]">委托研读章节：</span>
+                                    <select
+                                        value={delegateChapterIndex}
+                                        onChange={(e) => setDelegateChapterIndex(Number(e.target.value))}
+                                        className="bg-[#f7f4ef] border border-[#e3d5c5] rounded-lg px-2 py-1 text-xs text-[#2b2622] outline-none cursor-pointer max-w-[180px] truncate"
+                                    >
+                                        {detailChapters.map((ch, idx) => (
+                                            <option key={ch.id || idx} value={ch.index}>
+                                                {ch.title || `第 ${idx + 1} 章`}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </div>
+                            )}
+
                             <div className="flex items-center justify-between text-xs">
                                 <span className="text-[#8c827a]">单次分析段落数：</span>
                                 <select
