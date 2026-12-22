@@ -28,6 +28,7 @@ import { sendBrowserNotification } from "@/lib/browser-notification";
 import { dispatchChatMessageNotice } from "@/lib/chat-notification-events";
 import { shouldSendChatInputOnEnter } from "@/lib/chat-input-keyboard";
 import { useChatBottomReserve } from "./use-chat-bottom-reserve";
+import { useChatComposerViewport } from "./use-chat-composer-viewport";
 import { REVERSE_OPEN_EVENT, type ReverseChatControl } from "@/lib/reverse-phone-types";
 import { loadReverseSession } from "@/lib/reverse-phone-storage";
 import ReactMarkdown from "react-markdown";
