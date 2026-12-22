@@ -18,9 +18,10 @@ export function useChatBottomReserve<TWrapper extends HTMLElement, TScroll exten
     wrapperRef: RefObject<TWrapper | null>,
     scrollRef: RefObject<TScroll | null>,
     refreshKey: string,
+    visible = true,
 ) {
     useLayoutEffect(() => {
-        if (typeof window === "undefined") return;
+        if (!visible || typeof window === "undefined") return;
         const wrapper = wrapperRef.current;
         if (!wrapper) return;
 
@@ -84,5 +85,5 @@ export function useChatBottomReserve<TWrapper extends HTMLElement, TScroll exten
             window.visualViewport?.removeEventListener("resize", requestMeasure);
             window.visualViewport?.removeEventListener("scroll", requestMeasure);
         };
-    }, [wrapperRef, scrollRef, refreshKey]);
+    }, [wrapperRef, scrollRef, refreshKey, visible]);
 }

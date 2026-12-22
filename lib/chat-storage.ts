@@ -385,6 +385,9 @@ export function resolveMeetingInviteCardConfig(settings?: ChatAppSettings): Meet
 }
 
 export type ChatAppSettings = {
+    /** Both default to on for existing and newly created profiles. */
+    stickerSuggestionsEnabled?: boolean;
+    chatScreenEffectsEnabled?: boolean;
     globalAppBackground?: string; // base64 or URL
     /** 私聊内“我的头像”默认值；单独会话头像优先 */
     globalChatUserAvatar?: string;
@@ -818,20 +821,73 @@ let indexedMessages: ChatMessage[] | undefined;
 let indexedMessageCount = -1;
 const messagePositionsBySession = new Map<string, number[]>();
 
-function getSortedSessionMessages(sessionId: string): ChatMessage[] {
-    const messages = _loadAllMessages();
-    // 缓存位置而非消息对象：编辑/撤回替换原对象时仍会读到最新内容。
-    if (indexedMessages !== messages || indexedMessageCount !== messages.length) {
-        messagePositionsBySession.clear();
-        messages.forEach((message, index) => {
-            const positions = messagePositionsBySession.get(message.sessionId) || [];
-            positions.push(index);
-            messagePositionsBySession.set(message.sessionId, positions);
-        });
-        indexedMessages = messages;
-        indexedMessageCount = messages.length;
+// Keep one index for both history and list previews. Edits replace objects in
+// place, so cache positions, never a stale copy of the message.
+const previewPositions = new Map<string, number>();
+const needsSessionSort = new Set<string>();
+function indexMessage(message: ChatMessage, index: number) {
+    let positions = messagePositionsBySession.get(message.sessionId);
+    if (!positions) messagePositionsBySession.set(message.sessionId, positions = []);
+    // Only skip sorting for strictly increasing stable orders. Imported or legacy
+    // histories keep the original timestamp / id tie breakers.
+    const order = getStableMessageOrder(message);
+    if (order === null || (positions.length && (_messagesCache[positions[positions.length - 1]].order ?? Infinity) >= order)) {
+        needsSessionSort.add(message.sessionId);
     }
-    return (messagePositionsBySession.get(sessionId) || []).map(index => messages[index]).sort(compareChatMessages);
+    positions.push(index);
+    if (!isSessionPreviewCandidate(message)) return;
+    const previous = previewPositions.get(message.sessionId);
+    if (previous === undefined || compareChatMessages(_messagesCache[previous], message) < 0) {
+        previewPositions.set(message.sessionId, index);
+    }
+}
+
+function ensureMessageIndex() {
+    if (indexedMessages === _messagesCache && indexedMessageCount === _messagesCache.length) return;
+    messagePositionsBySession.clear();
+    previewPositions.clear();
+    needsSessionSort.clear();
+    _messagesCache.forEach(indexMessage);
+    indexedMessages = _messagesCache;
+    indexedMessageCount = _messagesCache.length;
+}
+
+function appendCachedMessage(message: ChatMessage) {
+    const index = _messagesCache.push(message) - 1;
+    if (indexedMessages === _messagesCache && indexedMessageCount === index) {
+        indexMessage(message, index);
+        indexedMessageCount++;
+    }
+}
+
+function replaceCachedMessage(index: number, message: ChatMessage) {
+    const previous = _messagesCache[index];
+    _messagesCache[index] = message;
+    if (indexedMessages !== _messagesCache || indexedMessageCount !== _messagesCache.length) return;
+    if (previous.sessionId !== message.sessionId || previous.order !== message.order || previous.createdAt !== message.createdAt) {
+        indexedMessages = undefined;
+        return;
+    }
+    // Only changes to preview eligibility can move the last visible message.
+    if (isSessionPreviewCandidate(previous) === isSessionPreviewCandidate(message)) return;
+    let last: number | undefined;
+    for (const pos of messagePositionsBySession.get(message.sessionId) ?? []) {
+        const item = _messagesCache[pos];
+        if (isSessionPreviewCandidate(item) && (last === undefined || compareChatMessages(_messagesCache[last], item) < 0)) last = pos;
+    }
+    if (last === undefined) previewPositions.delete(message.sessionId);
+    else previewPositions.set(message.sessionId, last);
+}
+
+function getSortedSessionMessages(sessionId: string, limit?: number): ChatMessage[] {
+    ensureMessageIndex();
+    const positions = messagePositionsBySession.get(sessionId) ?? [];
+    if (needsSessionSort.has(sessionId)) {
+        const sorted = positions.map(index => _messagesCache[index]).sort(compareChatMessages);
+        return limit && limit < sorted.length ? sorted.slice(-limit) : sorted;
+    }
+    const page = limit && limit < positions.length ? positions.slice(-limit) : positions;
+    return page.map(index => _messagesCache[index]);
 }
 
 function getNextMessageOrder(sessionId: string): number {
@@ -908,14 +964,9 @@ export function reindexSessionMessageOrdersByTime(sessionId: string): void {
 }
 
 export function getLastVisibleSessionMessage(sessionId: string): ChatMessage | null {
-    // 热路径只需要“最后一条”，不应先 filter + sort 分配整份会话消息。
-    // 单次线性扫描也能兼容旧数据缺失 order、同时间戳等排序规则。
-    let last: ChatMessage | null = null;
-    for (const msg of _messagesCache) {
-        if (msg.sessionId !== sessionId || !isSessionPreviewCandidate(msg)) continue;
-        if (!last || compareChatMessages(last, msg) < 0) last = msg;
-    }
-    return last;
+    ensureMessageIndex();
+    const position = previewPositions.get(sessionId);
+    return position === undefined ? null : _messagesCache[position];
 }
 
 // ── Storage Keys (settings & follow-up stay in localStorage) ──
@@ -1515,9 +1566,7 @@ export function reassignChatSessionMessages(fromSessionId: string, toSessionId: 
 
 // ── CRUD for Messages ─────────────────────────
 export function loadChatMessages(sessionId: string, limit?: number): ChatMessage[] {
-    const all = getSortedSessionMessages(sessionId);
-    if (limit && limit < all.length) return all.slice(-limit);
-    return all;
+    return getSortedSessionMessages(sessionId, limit);
 }
 
 function createMessageId(): string {
@@ -1570,7 +1619,7 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
         }
     }
 
-    _messagesCache.push(newMsg);
+    appendCachedMessage(newMsg);
     rememberMessageOrder(newMsg);
     dbPutMessage(newMsg);
     void resolvePendingAvatarRecommendation(newMsg);
@@ -1631,7 +1680,7 @@ export function upsertImportedChatMessage(msg: ChatMessage): { message: ChatMess
         order: typeof msg.order === "number" ? msg.order : getNextMessageOrder(msg.sessionId),
     };
 
-    _messagesCache.push(newMsg);
+    appendCachedMessage(newMsg);
     rememberMessageOrder(newMsg);
     dbPutMessage(newMsg);
 
@@ -2030,7 +2079,7 @@ export function deleteChatMessagesByIds(sessionId: string, messageIds: string[])
 export function editChatMessage(messageId: string, newContent: string) {
     const msgIdx = _messagesCache.findIndex(m => m.id === messageId);
     if (msgIdx !== -1) {
-        _messagesCache[msgIdx] = { ..._messagesCache[msgIdx], content: newContent };
+        replaceCachedMessage(msgIdx, { ..._messagesCache[msgIdx], content: newContent });
         dbPutMessage(_messagesCache[msgIdx]);
 
         const sessionId = _messagesCache[msgIdx].sessionId;
@@ -2048,7 +2097,7 @@ export function editChatMessage(messageId: string, newContent: string) {
 export function retractChatMessage(messageId: string) {
     const msgIdx = _messagesCache.findIndex(m => m.id === messageId);
     if (msgIdx !== -1) {
-        _messagesCache[msgIdx] = { ..._messagesCache[msgIdx], isRetracted: true };
+        replaceCachedMessage(msgIdx, { ..._messagesCache[msgIdx], isRetracted: true });
         dbPutMessage(_messagesCache[msgIdx]);
 
         const sessionId = _messagesCache[msgIdx].sessionId;
@@ -2240,7 +2289,7 @@ export function clearFollowUpSchedule(sessionId: string): void {
 export function updateMessageMediaStatus(messageId: string, newStatus: "pending" | "opened" | "received" | "declined") {
     const idx = _messagesCache.findIndex(m => m.id === messageId);
     if (idx !== -1) {
-        _messagesCache[idx] = { ..._messagesCache[idx], mediaData: { ..._messagesCache[idx].mediaData, status: newStatus } };
+        replaceCachedMessage(idx, { ..._messagesCache[idx], mediaData: { ..._messagesCache[idx].mediaData, status: newStatus } });
         dbPutMessage(_messagesCache[idx]);
     }
 }
@@ -2249,7 +2298,7 @@ export function updateMessageMediaStatus(messageId: string, newStatus: "pending"
 export function updateMessageMediaData(messageId: string, data: ChatMessage["mediaData"]) {
     const idx = _messagesCache.findIndex(m => m.id === messageId);
     if (idx !== -1) {
-        _messagesCache[idx] = { ..._messagesCache[idx], mediaData: data };
+        replaceCachedMessage(idx, { ..._messagesCache[idx], mediaData: data });
         dbPutMessage(_messagesCache[idx]);
     }
 }
@@ -2257,7 +2306,7 @@ export function updateMessageMediaData(messageId: string, data: ChatMessage["med
 export function updateMessageMediaUrl(messageId: string, mediaUrl: string) {
     const idx = _messagesCache.findIndex(m => m.id === messageId);
     if (idx !== -1) {
-        _messagesCache[idx] = { ..._messagesCache[idx], mediaUrl };
+        replaceCachedMessage(idx, { ..._messagesCache[idx], mediaUrl });
         dbPutMessage(_messagesCache[idx]);
     }
 }
@@ -2279,7 +2328,7 @@ export async function persistMessageVoiceAudio(
             mediaUrl,
             mediaData: { ..._messagesCache[idx].mediaData, synthesizedFromText },
         };
-        _messagesCache[idx] = next;
+        replaceCachedMessage(idx, next);
         dbPutMessage(next);
         return;
     }
@@ -2304,7 +2353,7 @@ export function updateChatMessage(
     const idx = _messagesCache.findIndex(m => m.id === messageId);
     if (idx === -1) return null;
 
-    _messagesCache[idx] = { ..._messagesCache[idx], ...patch };
+    replaceCachedMessage(idx, { ..._messagesCache[idx], ...patch });
     const updated = _messagesCache[idx];
     dbPutMessage(updated);
 
@@ -2416,6 +2465,7 @@ export function replaceMessageWithParts(
     const baseOrder = getStableMessageOrder(original) ?? getNextMessageOrder(original.sessionId);
 
     // Remove original
+    indexedMessages = undefined;
     _messagesCache.splice(idx, 1);
     dbDeleteMessage(originalId);
 
@@ -2540,6 +2590,7 @@ export function replaceResponseBatchWithParts(
         : undefined;
     const newMessages = toolCallMessage ? [...visibleMessages, toolCallMessage] : visibleMessages;
 
+    indexedMessages = undefined;
     _messagesCache.splice(insertIdx, 0, ...newMessages);
     dbPutMessages(newMessages);
     reindexSessionMessageOrders(sessionId);
@@ -2639,6 +2690,7 @@ export function replaceGroupResponseRound(
         senderName: msg.senderName,
     }));
 
+    indexedMessages = undefined;
     _messagesCache.splice(insertIdx, 0, ...newMessages);
     dbPutMessages(newMessages);
     reindexSessionMessageOrders(sessionId);

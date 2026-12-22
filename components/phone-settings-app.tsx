@@ -2,7 +2,7 @@
 
 import { readIntro, saveIntro, type IntroMode } from "@/lib/intro-mode";
 import { useState, useEffect, useLayoutEffect, useCallback, useRef, createContext, type CSSProperties, type ReactNode } from "react";
-import { Activity, Check, ChevronRight, Clock, Database, FileText, Fingerprint, Globe, HardDrive, Image, Info, KeyRound, Laptop, Layers, LayoutGrid, Link2, Loader2, LogOut, MessagesSquare, MessageSquare, Mic, SlidersHorizontal, UserCircle, Wrench, X, CloudUpload } from "lucide-react";
+import { Activity, Gauge, Check, ChevronRight, Clock, Database, FileText, Fingerprint, Globe, HardDrive, Image, Info, KeyRound, Laptop, Layers, LayoutGrid, Link2, Loader2, LogOut, MessagesSquare, MessageSquare, Mic, SlidersHorizontal, UserCircle, Wrench, X, CloudUpload } from "lucide-react";
 import { ConfirmDialog } from "./ui/modal";
 import { useAccount } from "@/lib/account-context";
 import { isSelfHostedModeEnabled } from "@/lib/self-hosting";
@@ -13,6 +13,7 @@ import { ImageGenerationSettings } from "./settings/image-generation-settings";
 import { PresetManager } from "./settings/preset-manager";
 import { WorldBookManager } from "./settings/worldbook-manager";
 import { RegexManager } from "./settings/regex-manager";
+import { PerformanceSettings } from "./settings/performance-settings";
 import { DataManagement } from "./settings/data-management";
 import { UserIdentitySettings } from "./settings/user-identity";
 import { AboutDeclaration } from "./settings/about-declaration";
@@ -50,6 +51,7 @@ type SubPage =
     | "presets"
     | "worldbook"
     | "regex"
+    | "performance"
     | "data"
     | "binding"
     | "identity"
@@ -68,6 +70,7 @@ const SETTINGS_MENU = [
     { id: "worldbook", icon: Globe, label: "世界书", desc: "世界观设定", iconColor: BINDING_ACCENTS.worldBook , glass: "worldbook" },
     { id: "regex", icon: Database, label: "正则规则", desc: "文本替换", iconColor: BINDING_ACCENTS.regex , glass: "regex" },
     { id: "data", icon: Layers, label: "数据管理", desc: "导入导出", iconColor: BINDING_ACCENTS.api , glass: "data" },
+    { id: "performance", icon: Gauge, label: "小手机卡顿优化", desc: "聊天联想、全屏特效与存储建议", iconColor: BINDING_ACCENTS.embedding, glass: "" },
     { id: "binding", icon: Link2, label: "配置绑定", desc: "管理全局默认、角色与应用的配置绑定关系", iconColor: BINDING_ACCENTS.identity , glass: "binding" },
     { id: "cloud", icon: CloudUpload, label: "云服务部署", desc: "备份 / 微信 / 推送一站配置", iconColor: BINDING_ACCENTS.api , glass: "" },
     { id: "weixin", icon: MessageSquare, label: "微信接入", desc: "iLink Bot", iconColor: CONTENT_APP_ACCENTS.chat , glass: "weixin" },
@@ -106,6 +109,7 @@ const logoutIconStyle = {
 } as CSSProperties;
 
 export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
+    const returnToPerformance = useRef(false);
     const [currentPage, setCurrentPage] = useState<SubPage>("main");
     const [subpageTitle, setSubpageTitle] = useState<string | null>(null);
     const [subpageRightActions, setSubpageRightActions] = useState<Record<string, ReactNode>>({});
@@ -204,7 +208,8 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
         if (overrideBack) {
             overrideBack();
         } else if (currentPage !== "main") {
-            setCurrentPage("main");
+            setCurrentPage(currentPage === "data" && returnToPerformance.current ? "performance" : "main");
+            returnToPerformance.current = false;
             setSubpageTitle(null);
             setOverrideBack(null);
         } else {
@@ -289,6 +294,7 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
         onClick: () => setCurrentPage("agentComputer"),
     };
 
+    const performanceItem = SETTINGS_MENU.find(i => i.id === "performance")!;
     const bindingItem = SETTINGS_MENU.find(i => i.id === "binding")!;
     const bindingFeaturedItem: FeaturedCardItem = {
         id: bindingItem.id,
@@ -314,6 +320,11 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
                 return <WorldBookManager isActive />;
             case "regex":
                 return <RegexManager isActive />;
+            case "performance":
+                return <PerformanceSettings onOpenData={() => {
+                    returnToPerformance.current = true;
+                    setCurrentPage("data");
+                }} />;
             case "data":
                 return <DataManagement onNotice={onNotice} />;
             case "binding":
@@ -411,6 +422,7 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
                                 <CardGrid
                                     items={SETTINGS_MENU.filter(item => ["presets", "worldbook", "regex", "data"].includes(item.id)).map(makeCardItem)}
                                 />
+                                <FeaturedCard item={{ ...performanceItem, onClick: () => setCurrentPage("performance") }} />
                                 <FeaturedCard item={bindingFeaturedItem} />
                             </div>
                         </div>

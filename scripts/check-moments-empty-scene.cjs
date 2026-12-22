@@ -61,15 +61,58 @@ async function main() {
     assert.equal(staleReference.photoGenerationUsedReference, true);
     assert.match(requests.at(-1).body.get("prompt"), /FIXED_APPEARANCE/);
     moments.saveMomentsConfig({ ...moments.loadMomentsConfig(), imageMode: "legacy" });
+    const prefer = text => engine.parseMomentPostResponse(text, "日记作者", "安然", "legacy");
+    assert.equal(prefer("咖啡[照片:安然坐在窗边喝咖啡]").photoUseReferenceImage, true);
+    assert.equal(prefer("早餐[照片:无人空景:面包和牛奶]").photoUseReferenceImage, false);
+    assert.equal(prefer("散步[照片:两人同框:并肩散步]").photoUseUserReferenceImage, true);
     const legacy = await retry({ ...latest(), photoNoPeople: true }, "无人空景", true, false);
     assert.equal(legacy.photoGenerationUsedReference, true);
     assert.doesNotMatch(requests.at(-1).body.get("prompt"), /这是无人空景/);
-    moments.saveMomentsConfig({ ...moments.loadMomentsConfig(), imageMode: "scene" });
+    moments.saveMomentsConfig({ ...moments.loadMomentsConfig(), imageMode: "always" });
+    assert.equal(moments.loadMomentsConfig().imageMode, "always");
+    const force = text => engine.parseMomentPostResponse(text, "日记作者", "安然", "always");
+    for (const label of ["不使用参考图", "无人空景", "角色出镜"]) {
+        const result = force("下午茶[照片:" + label + ":窗台的咖啡]");
+        assert.equal(result.photoUseReferenceImage, true);
+        assert.equal(result.photoNoPeople, false);
+        assert.equal(result.photoUseUserReferenceImage, false);
+    }
+    assert.equal(force("仅发文字").photoDescription, undefined);
+    const before = requests.length;
+    await photo.generateMomentPhoto("无人空景，咖啡", {
+        characterId: "a", characterReference: false, userReference: false, noPeople: true,
+    });
+    const forced = await retry({ ...latest(), photoNoPeople: true }, "无人空景，咖啡", false, false, true);
+    assert.equal(forced.photoGenerationUsedReference, true);
+    assert.equal(forced.photoNoPeople, false);
+    assert.equal(requests.length, before + 2);
+    for (const request of requests.slice(before)) {
+        assert.match(request.url, /edits$/);
+        const prompt = request.body.get("prompt");
+        assert.match(prompt, /本人必须出镜/);
+        assert.match(prompt, /咖啡/);
+        assert.match(prompt, /FIXED_APPEARANCE/);
+        assert.doesNotMatch(prompt, /无人空景|用户身份参考/);
+    }
+    const original = settings.loadImageGenerationSettings();
+    const attempt = () => photo.generateMomentPhoto("风景", {
+        characterId: "a", characterReference: false, userReference: false,
+    });
+    for (const patch of [{ characterReferences: {} },
+        { characterReferences: { a: { ...reference, enabled: false } } }, { provider: "novelai" }]) {
+        settings.saveImageGenerationSettings({ ...original, ...patch });
+        await assert.rejects(attempt(), /参考图/);
+    }
+    settings.saveImageGenerationSettings(original);
+    assert.equal(requests.length, before + 2, "no API request on unsupported or missing reference");
     await theme.deleteThemeAsset(asset);
+    await assert.rejects(attempt(), /参考图/);
+    assert.equal(requests.length, before + 2);
+    moments.saveMomentsConfig({ ...moments.loadMomentsConfig(), imageMode: "scene" });
     const afterDeletion = await retry(latest(), "安然独自坐在窗边", true, false, false);
     assert.equal(afterDeletion.photoGenerationUsedReference, false, "a missing image must not be marked as sent");
     assert.match(requests.at(-1).url, /generations$/);
-    console.log("PASS Moments empty scenes, no hidden anchors, explicit references and recorded request status.");
+    console.log("PASS Three Moments modes, empty scenes, no hidden anchors, explicit references and recorded request status.");
 }
 
 main().then(() => process.exit(0)).catch(error => { console.error(error); process.exit(1); });

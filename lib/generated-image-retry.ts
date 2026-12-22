@@ -154,8 +154,10 @@ export async function retryMomentGeneratedPhoto(
     const description = (nextDescription ?? post.photoDescription)?.trim();
     if (!description) throw new Error("缺少图片描述，无法重新生成");
 
-    const emptyScene = loadMomentsConfig().imageMode !== "legacy" && ((noPeople ?? post.photoNoPeople ?? false) || isMomentEmptyScene(description));
-    const effectiveUseReference = !emptyScene && (useReferenceImage ?? post.photoUseReferenceImage === true);
+    const mode = loadMomentsConfig().imageMode;
+    const force = post.authorType === "character" && mode === "always";
+    const emptyScene = !force && mode !== "legacy" && ((noPeople ?? post.photoNoPeople ?? false) || isMomentEmptyScene(description));
+    const effectiveUseReference = force || (!emptyScene && (useReferenceImage ?? post.photoUseReferenceImage === true));
     const effectiveUseUserReference = !emptyScene && (useUserReferenceImage ?? post.photoUseUserReferenceImage === true);
 
     // 同聊天：重试先置 pending 并广播，卡片立刻显示"图片生成中…"；成功/失败都会再写状态。

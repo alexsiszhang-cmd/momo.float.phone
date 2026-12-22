@@ -138,6 +138,8 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
     const currentChatAccountId = loadChatScope().chatAccountId || undefined;
     const isLikedByUser = post.likes.some(l => l.authorType === "user" && (l.chatAccountId || undefined) === currentChatAccountId);
     const momentsConfig = loadMomentsConfig();
+    const forceCharacter = !!characterId && momentsConfig.imageMode === "always";
+    const allowEmptyScene = !forceCharacter && momentsConfig.imageMode !== "legacy";
     const defaultTranslationExpanded = momentsConfig.collapseBilingualTranslation === true ? false : true;
 
     const handleLike = () => {
@@ -189,7 +191,7 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
         updateMomentPost(post.id, {
             content,
             photoDescription: photoDescription || undefined,
-            photoUseReferenceImage: photoDescription ? postUseReferenceDraft : false,
+            photoUseReferenceImage: photoDescription ? forceCharacter || postUseReferenceDraft : false,
             photoUseUserReferenceImage: photoDescription ? postUseUserReferenceDraft : false,
             location: postLocationDraft.trim() || undefined,
         });
@@ -278,14 +280,14 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
         setHasRef(latestHasRef);
         setHasUserRef(latestHasUserRef);
         const description = post.photoDescription?.trim() || "";
-        const noPeople = momentsConfig.imageMode !== "legacy" && (post.photoNoPeople === true || isMomentEmptyScene(description));
+        const noPeople = allowEmptyScene && (post.photoNoPeople === true || isMomentEmptyScene(description));
         setPhotoPromptDraft(description);
         setPhotoNoPeopleDraft(noPeople);
         setPhotoUseReferenceDraft(!noPeople && latestHasRef && post.photoUseReferenceImage === true);
         setPhotoUseUserReferenceDraft(!noPeople && latestHasUserRef && post.photoNoPeople !== undefined && post.photoUseUserReferenceImage === true);
         setPhotoRetryError("");
         setShowPhotoPromptEditor(true);
-    }, [characterId, post.photoDescription, post.photoUseReferenceImage, post.photoUseUserReferenceImage, post.photoNoPeople, momentsConfig.imageMode]);
+    }, [characterId, post.photoDescription, post.photoUseReferenceImage, post.photoUseUserReferenceImage, post.photoNoPeople, allowEmptyScene]);
     const handleRegeneratePhotoWithPrompt = useCallback(() => {
         const nextDescription = photoPromptDraft.trim();
         if (!nextDescription) {
@@ -478,7 +480,8 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                                 placeholder="输入图片提示词"
                                 disabled={photoRegenerating}
                             />
-                            {momentsConfig.imageMode !== "legacy" && <label className="chat-generated-image-prompt-check">
+                            {forceCharacter && <div className="chat-generated-image-prompt-empty-hint">始终出镜已开启，重新生成会附上角色参考图，可能增加单次费用。</div>}
+                            {allowEmptyScene && <label className="chat-generated-image-prompt-check">
                                 <input type="checkbox" checked={photoNoPeopleDraft || isMomentEmptyScene(photoPromptDraft)}
                                     disabled={photoRegenerating || isMomentEmptyScene(photoPromptDraft)}
                                     onChange={event => {
@@ -494,8 +497,8 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                                 <label className="chat-generated-image-prompt-check">
                                     <input
                                         type="checkbox"
-                                        checked={photoUseReferenceDraft}
-                                        disabled={photoRegenerating || photoNoPeopleDraft || (momentsConfig.imageMode !== "legacy" && isMomentEmptyScene(photoPromptDraft))}
+                                        checked={forceCharacter || photoUseReferenceDraft}
+                                        disabled={forceCharacter || photoRegenerating || photoNoPeopleDraft || (allowEmptyScene && isMomentEmptyScene(photoPromptDraft))}
                                         onChange={e => setPhotoUseReferenceDraft(e.target.checked)}
                                     />
                                     <span>使用角色参考图（角色出镜）</span>
@@ -508,7 +511,7 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                                     <input
                                         type="checkbox"
                                         checked={photoUseUserReferenceDraft}
-                                        disabled={photoRegenerating || photoNoPeopleDraft || (momentsConfig.imageMode !== "legacy" && isMomentEmptyScene(photoPromptDraft))}
+                                        disabled={photoRegenerating || photoNoPeopleDraft || (allowEmptyScene && isMomentEmptyScene(photoPromptDraft))}
                                         onChange={e => setPhotoUseUserReferenceDraft(e.target.checked)}
                                     />
                                     <span>使用用户参考图（用户出镜）</span>
@@ -568,8 +571,8 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                             <label className="feed-post-edit-check">
                                 <input
                                     type="checkbox"
-                                    checked={postUseReferenceDraft}
-                                    disabled={!postPhotoDescDraft.trim()}
+                                    checked={forceCharacter || postUseReferenceDraft}
+                                    disabled={forceCharacter || !postPhotoDescDraft.trim()}
                                     onChange={e => setPostUseReferenceDraft(e.target.checked)}
                                 />
                                 <span>图片使用角色参考图</span>

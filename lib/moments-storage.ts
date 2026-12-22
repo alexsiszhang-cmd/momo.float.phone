@@ -346,7 +346,7 @@ const MOMENTS_CONFIG_KEY = "ai_phone_moments_config_v1";
 registerKvMigration(MOMENTS_CONFIG_KEY);
 
 export type MomentsInteractionConfig = {
-    imageMode: "scene" | "legacy";
+    imageMode: "scene" | "legacy" | "always";
     postIntervalMinHours: number;   // 发帖间隔最小（小时）
     postIntervalMaxHours: number;   // 发帖间隔最大（小时）
     firstCommentDelaySec: number;   // 首条评论延迟（秒）
@@ -384,6 +384,7 @@ export function loadMomentsConfig(): MomentsInteractionConfig {
         const raw = kvGet(MOMENTS_CONFIG_KEY);
         if (!raw) return DEFAULT_MOMENTS_CONFIG;
         const merged = { ...DEFAULT_MOMENTS_CONFIG, ...JSON.parse(raw) };
+        if (merged.imageMode !== "always" && merged.imageMode !== "legacy") merged.imageMode = "scene";
         if (!Array.isArray(merged.autoPostDisabledCharacterIds)) merged.autoPostDisabledCharacterIds = [];
         return merged;
     } catch { return DEFAULT_MOMENTS_CONFIG; }

@@ -778,7 +778,7 @@ type ImageGenerationInput = {
   referenceSelection?: ImageReferenceSelection;
   explicitReferenceImage?: string;
   explicitReferenceImages?: readonly { dataUrl: string; label: string }[];
-  composition?: "no-people" | "explicit-people";
+  composition?: "no-people" | "explicit-people" | "character-required";
   portraitOutput?: boolean;
   landscapeOutput?: boolean;
   /** Caller owns blob persistence (e.g. facing assets). */
@@ -821,7 +821,9 @@ async function runConfiguredImage(params: ImageGenerationInput, logId: string): 
 
   const description = params.description.trim();
   if (!description) return null;
-  const composition = params.composition === "no-people"
+  const composition = params.composition === "character-required"
+    ? "【最高优先级构图要求】发帖角色本人必须出镜，脸部清晰可见，外貌与角色参考图一致。将场景和物品作为角色身边的环境或道具。忽略与角色出镜冲突的构图要求。"
+    : params.composition === "no-people"
     ? "【构图要求】这是无人空景。只画描述中的场景与物件，不出现人物、脸、身体局部、倒影或剪影。此要求优先于风格预设。"
     : params.composition === "explicit-people"
       ? "【构图要求】只画画面描述明确要求出镜的人，不要根据拍摄者、发帖者、文案或风格预设添加任何人；人物未被明确要求出镜时只画景物。"

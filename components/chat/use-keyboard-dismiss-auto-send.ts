@@ -34,6 +34,7 @@ const VIEWPORT_POLL_MS = 200;
 const INPUT_SELECTOR = ".chat-input-textarea";
 
 interface KeyboardDismissAutoSendOptions {
+    visible?: boolean;
     /** 当前场景是否允许自动触发（离线模式 / 多选模式下传 false） */
     active: boolean;
     /** 确实发过东西、还没被回复 */
@@ -94,7 +95,7 @@ export function useKeyboardDismissAutoSend(
         const keptFocus = collapseKeptFocusRef.current;
         collapseKeptFocusRef.current = false;
         const cur = optionsRef.current;
-        if (!cur.active || !cur.pending || cur.generating || cur.panelOpen) return;
+        if (cur.visible === false || !cur.active || !cur.pending || cur.generating || cur.panelOpen) return;
         if (!isKeyboardAutoSendEnabled(cur.sessionId)) return;
         const focused = document.activeElement;
         if (focused instanceof HTMLElement && focused.matches(INPUT_SELECTOR)) {
@@ -112,7 +113,7 @@ export function useKeyboardDismissAutoSend(
 
     /** 键盘收起 / 面板关闭 → 开一个 N 秒防抖窗口（重复调用会重置计时）。 */
     const scheduleWait = useCallback((keptFocus = false) => {
-        if (!isKeyboardAutoSendEnabled(optionsRef.current.sessionId)) return;
+        if (optionsRef.current.visible === false || !isKeyboardAutoSendEnabled(optionsRef.current.sessionId)) return;
         cancelWait();
         collapseKeptFocusRef.current = keptFocus;
         const n = getKeyboardAutoSendDebounceMs(optionsRef.current.sessionId);
@@ -131,6 +132,7 @@ export function useKeyboardDismissAutoSend(
     // 输入框重新获得焦点 / 有输入 → 用户还要说，取消等待。
     // 用捕获阶段的 document 监听：输入框在子组件里，state 传不进 hook。
     useEffect(() => {
+        if (options.visible === false) { cancelWait(); return; }
         const isOurInput = (target: EventTarget | null) =>
             target instanceof HTMLElement
             && target.matches(INPUT_SELECTOR)
@@ -143,7 +145,7 @@ export function useKeyboardDismissAutoSend(
             document.removeEventListener("focusin", onFocusIn, true);
             document.removeEventListener("input", onInput, true);
         };
-    }, [rootRef, cancelWait]);
+    }, [rootRef, cancelWait, options.visible]);
 
     // 卸载时清掉定时器
     useEffect(() => () => cancelWait(), [cancelWait]);
@@ -152,6 +154,7 @@ export function useKeyboardDismissAutoSend(
     // 事件（resize/scroll/focus）只当「醒来」信号，判定期间另有主动轮询兜底，
     // 不依赖某一次 resize 是否如约而至。
     useEffect(() => {
+        if (options.visible === false) return;
         const viewport = window.visualViewport;
         const touchLike = window.matchMedia("(hover: none) and (pointer: coarse)").matches;
 
@@ -278,5 +281,5 @@ export function useKeyboardDismissAutoSend(
             document.removeEventListener("focusin", handleFocusIn);
             document.removeEventListener("focusout", handleFocusOut);
         };
-    }, [rootRef, cancelWait, scheduleWait]);
+    }, [rootRef, cancelWait, scheduleWait, options.visible]);
 }

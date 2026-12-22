@@ -245,14 +245,57 @@ export async function getThemeAssetDataUrl(id: string): Promise<string | null> {
   return record?.dataUrl ?? null;
 }
 
+// Stickers can have hundreds of local images. Share the connection only for
+// this read, with a bounded number of in-flight requests per transaction.
+async function readStickerRecords(ids: string[]): Promise<(ThemeAssetRecord | null)[]> {
+  if (!ids.length) return [];
+  const db = await openThemeDb();
+  const rows: (ThemeAssetRecord | null)[] = [];
+  const batchSize = 64;
+  try {
+    for (let start = 0; start < ids.length; start += batchSize) {
+      const batch = ids.slice(start, start + batchSize);
+      if (db) {
+        try {
+          const tx = db.transaction(THEME_ASSET_STORE, "readonly");
+          const store = tx.objectStore(THEME_ASSET_STORE);
+          // Queue all reads before awaiting, including transaction completion.
+          const [values] = await Promise.all([
+            Promise.all(batch.map(id => runRequest<ThemeAssetRecord | undefined>(store.get(id)))),
+            runTransactionDone(tx),
+          ]);
+          rows.push(...values.map(value => value ?? null));
+          continue;
+        } catch {
+          // A closed connection or aborted transaction should not block chat.
+        }
+      }
+      rows.push(...await Promise.all(batch.map(id => readAssetRecord(id).catch(() => null))));
+    }
+    return rows;
+  } finally {
+    db?.close();
+  }
+}
+
 export async function getThemeAssetMap(ids: string[]): Promise<Record<string, string>> {
+  return resolveAssetMap(ids, false);
+}
+
+export async function getStickerAssetMap(ids: string[]): Promise<Record<string, string>> {
+  return resolveAssetMap(ids, true);
+}
+
+async function resolveAssetMap(ids: string[], stickers: boolean): Promise<Record<string, string>> {
   const map: Record<string, string> = {};
   const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
   const storedIds = uniqueIds.filter((id) => !/^(?:https?:|data:|blob:)/i.test(id));
   uniqueIds.forEach((id) => {
     if (/^(?:https?:|data:|blob:)/i.test(id)) map[id] = id;
   });
-  const rows = await Promise.all(storedIds.map((id) => readAssetRecord(id)));
+  const rows = stickers
+    ? await readStickerRecords(storedIds)
+    : await Promise.all(storedIds.map((id) => readAssetRecord(id)));
   rows.forEach((row) => {
     if (!row) {
       return;

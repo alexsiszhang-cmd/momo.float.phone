@@ -96,7 +96,8 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
         () => !inspectionControl && loadChatAppSettings().globalChatUiStyle === "imessage",
         [inspectionControl, chatAppSettingsRev]
     );
-    // Cache all visited sessions so their ChatRoom stays mounted (hidden)
+    // Only idle rooms may be evicted. Keep drafts, ongoing calls, generation and reading positions.
+    const roomLayers = useRef(new Map<string, HTMLDivElement>());
     const [visitedSessions, setVisitedSessions] = useState<Map<string, ChatSession>>(new Map());
     const [dbReady, setDbReady] = useState(false);
     const [inspectionRevision, setInspectionRevision] = useState(0);
@@ -187,7 +188,7 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
     }, [sharePayload]);
 
     useEffect(() => {
-        if (inspectionControl) return;
+        if (inspectionControl || !sceneVisible) return;
         const handler = (e: Event) => {
             const sessionId = (e as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
             if (!sessionId) return;
@@ -199,7 +200,7 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
         };
         window.addEventListener(CHAT_OPEN_SESSION_EVENT, handler);
         return () => window.removeEventListener(CHAT_OPEN_SESSION_EVENT, handler);
-    }, [Boolean(inspectionControl)]);
+    }, [Boolean(inspectionControl), sceneVisible]);
 
     // 切换主号/小号后，旧账号的聊天室不能继续留在前台或挂载缓存中。
     useEffect(() => {
@@ -243,6 +244,7 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
     const activeSessionIdRef = useRef<string | null>(null);
     activeSessionIdRef.current = activeSession?.id ?? null;
     useEffect(() => {
+        if (!sceneVisible) return;
         const handler = (e: Event) => {
             const characterId = (e as CustomEvent<{ characterId?: string }>).detail?.characterId;
             if (!characterId) return;
@@ -254,7 +256,7 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
         };
         window.addEventListener(CHAT_OPEN_ADD_CONTACT_EVENT, handler);
         return () => window.removeEventListener(CHAT_OPEN_ADD_CONTACT_EVENT, handler);
-    }, []);
+    }, [sceneVisible]);
 
     const activeSceneCharacter = activeSession && !activeSession.isGroup
         ? loadCharacters().find(character => character.id === activeSession.contactId)
@@ -265,37 +267,45 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
         ? { sessionId: activeSession.id, contactId: activeSession.contactId }
         : {}, sceneVisible && !activeMascot, 0);
 
-    // Notify parent of session changes and cache visited sessions
     useEffect(() => {
-        onSessionChange?.(activeSession);
-        if (activeSession) {
-            setActiveMascot(false);
-            setVisitedSessions(prev => {
-                if (prev.has(activeSession.id)) return prev;
-                const next = new Map(prev);
-                next.set(activeSession.id, activeSession);
-                return next;
-            });
+        if (sceneVisible) onSessionChange?.(activeSession);
+        if (!activeSession) return;
+        setActiveMascot(false);
+        const keep = new Set<string>();
+        for (const [id, layer] of roomLayers.current) {
+            const inputs = layer.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+                'textarea, input:not([type]), input[type="text"], input[type="search"]'
+            );
+            if (layer.querySelector("[data-keep-chat-room]") || Array.from(inputs).some(input => input.value)) {
+                keep.add(id);
+            }
         }
-    }, [activeSession]); // eslint-disable-line react-hooks/exhaustive-deps
+        setVisitedSessions(prev => {
+            const next = new Map(prev);
+            next.delete(activeSession.id);
+            next.set(activeSession.id, activeSession);
+            for (const id of next.keys()) {
+                if (next.size <= 3) break;
+                if (id !== activeSession.id && !keep.has(id)) next.delete(id);
+            }
+            return next;
+        });
+    }, [activeSession, sceneVisible]); // eslint-disable-line react-hooks/exhaustive-deps
 
     useEffect(() => {
+        if (!sceneVisible) return;
         const sessionId = activeSession?.id ?? null;
         setActiveChatSessionId(sessionId);
         if (sessionId) markChatSessionRead(sessionId);
-    }, [activeSession?.id]);
-
-    useEffect(() => () => setActiveChatSessionId(null), []);
-
-    useEffect(() => {
         const markVisibleRoomRead = () => {
-            if (document.visibilityState !== "visible") return;
-            const sessionId = activeSessionIdRef.current;
-            if (sessionId) markChatSessionRead(sessionId);
+            if (sessionId && document.visibilityState === "visible") markChatSessionRead(sessionId);
         };
         document.addEventListener("visibilitychange", markVisibleRoomRead);
-        return () => document.removeEventListener("visibilitychange", markVisibleRoomRead);
-    }, []);
+        return () => {
+            document.removeEventListener("visibilitychange", markVisibleRoomRead);
+            setActiveChatSessionId(null);
+        };
+    }, [activeSession?.id, sceneVisible]);
 
     useEffect(() => {
         if (!activeMascot || !sceneVisible) return;
@@ -411,7 +421,7 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
             )}
             {/* The Main Content Area */}
             <div className="chat-main-content relative flex-1 flex flex-col overflow-hidden" {...(activeSession || activeMascot ? { "data-covered-by-room": "" } : {})}>
-                {activeTab === "messages" && <ChatMessageList defaultAppearance={Boolean(inspectionControl)} inspection={inspectionList} onCloseApp={onClose} activeSession={activeSession} onSelectSession={(session) => { setActiveMascot(false); setActiveSession(session); }} onSelectMascot={handleSelectMascot} />}
+                {activeTab === "messages" && <ChatMessageList covered={!sceneVisible || activeMascot} defaultAppearance={Boolean(inspectionControl)} inspection={inspectionList} onCloseApp={onClose} activeSession={activeSession} onSelectSession={(session) => { setActiveMascot(false); setActiveSession(session); }} onSelectMascot={handleSelectMascot} />}
                 {activeTab === "contacts" && (
                     <ChatContactsList
                         onCloseApp={onClose}
@@ -473,11 +483,15 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
                 </button>
             </nav>
 
-            {/* Chat Rooms — all visited sessions stay mounted, only active one is visible */}
+            {/* Keep recent rooms and any with unfinished work. */}
             {[...visitedSessions.values()].filter(sess => !inspectionControl || (sess.id === activeSession?.id && inspectionList?.sessionIds.includes(sess.id))).map(sess => (
-                <div key={sess.id} style={{ display: activeSession?.id === sess.id ? undefined : 'none' }} className="chat-room-layer absolute inset-0">
+                <div key={sess.id} ref={layer => {
+                    if (layer) roomLayers.current.set(sess.id, layer);
+                    else roomLayers.current.delete(sess.id);
+                }} style={{ display: activeSession?.id === sess.id ? undefined : 'none' }} className="chat-room-layer absolute inset-0">
                     <ChatRoom
                         session={sess}
+                        roomVisible={sceneVisible && activeSession?.id === sess.id && !activeMascot}
                         inspection={inspectionControl}
                         contactCallRequest={contactCall?.sessionId === sess.id ? contactCall : undefined}
                         onContactCallHandled={() => setContactCall(null)}

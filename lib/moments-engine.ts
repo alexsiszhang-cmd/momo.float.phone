@@ -309,9 +309,14 @@ async function triggerAIPost(characterId: string): Promise<void> {
         const llmMessages = assemblePromptPayload(input);
 
         // Append trigger instruction
+        const momentsConfig = loadMomentsConfig();
         llmMessages.push({
             role: "user",
-            content: loadMomentsConfig().imageMode === "legacy" ? "请发一条朋友圈。" : "请发一条朋友圈。配图为可选项。如果是景物、食物或物件特写，优先保持无人空景，用[照片:无人空景:描述]，不要为使用参考图而加人物。实际入镜才写[照片:角色出镜:描述]、[照片:用户出镜:描述]或[照片:两人同框:描述]。有路人但没有这两位时用[照片:不使用参考图:描述]。",
+            content: momentsConfig.imageMode === "always"
+                ? "请发一条朋友圈。配图可选。如配图，发帖角色本人必须清晰露脸，景物或食物作为背景或道具。写[照片:角色出镜:描述]，与用户合照才写[照片:两人同框:描述]。"
+                : momentsConfig.imageMode === "legacy"
+                    ? "请发一条朋友圈。配图可选。优先让发帖角色本人出镜，写[照片:角色出镜:描述]。合照写[照片:两人同框:描述]。确实只想拍景物时可写[照片:无人空景:描述]。"
+                    : "请发一条朋友圈。配图为可选项。如果是景物、食物或物件特写，优先保持无人空景，用[照片:无人空景:描述]，不要为使用参考图而加人物。实际入镜才写[照片:角色出镜:描述]、[照片:用户出镜:描述]或[照片:两人同框:描述]。有路人但没有这两位时用[照片:不使用参考图:描述]。",
             _debugMeta: { marker: "moments_trigger" },
         });
 
@@ -333,7 +338,7 @@ async function triggerAIPost(characterId: string): Promise<void> {
                 .catch(err => console.warn("[Moments] Action dispatch failed:", err));
         }
 
-        const parsed = parseMomentPostResponse(postText, input.userIdentity?.name, character.name, loadMomentsConfig().imageMode === "legacy");
+        const parsed = parseMomentPostResponse(postText, input.userIdentity?.name, character.name, loadMomentsConfig().imageMode);
         if (!parsed) return;
 
         // 内容去重：生图前先判重，命中直接丢弃（防止同一内容经多路径重复入库）
@@ -1151,7 +1156,7 @@ export function onUserComment(postId: string): void {
 
 // ── Response Parser ──
 
-export function parseMomentPostResponse(rawText: string, userName?: string, characterName?: string, legacy = false): {
+export function parseMomentPostResponse(rawText: string, userName?: string, characterName?: string, imageMode: ReturnType<typeof loadMomentsConfig>["imageMode"] | boolean = "scene"): {
     content: string;
     photoDescription?: string;
     photoUseReferenceImage?: boolean;
@@ -1163,30 +1168,26 @@ export function parseMomentPostResponse(rawText: string, userName?: string, char
     const photo = text.match(/\[照片[:：]\s*(?:(无人空景|角色出镜|用户出镜|两人同框|使用参考图|不使用参考图)\s*[:：]\s*)?([^\]]+)\]/);
     const photoDescription = photo?.[2].trim();
     const mode = photo?.[1];
-    if (legacy && photoDescription) {
-        const content = text.replace(/\[照片[:：]\s*[^\]]*\]/g, "").replace(/\[朋友圈\]|\[\/朋友圈\]/g, "").trim();
-        const photoUseReferenceImage = mode ? ["使用参考图", "角色出镜", "两人同框"].includes(mode)
-            : /自拍|对镜拍|selfie/i.test(photoDescription);
-        return content ? { content, photoDescription, photoUseReferenceImage,
-            photoUseUserReferenceImage: descriptionNeedsUserReference(photoDescription, userName), photoNoPeople: false } : null;
-    }
     const photoNoPeople = Boolean(photoDescription && (mode === "无人空景" || isMomentEmptyScene(photoDescription)));
-    const legacyCharacterVisible = Boolean(photoDescription && (
+    const characterVisible = Boolean(photoDescription && (
         /自拍|对镜拍|\bselfie\b|(?:角色本人|发帖人)(?:正)?(?:出镜|站|坐|露脸)/i.test(photoDescription)
         || (characterName && photoDescription.split(characterName).slice(1).some(rest =>
             /^(?:[，, ：:]\s*)?(?:的(?:侧脸|正脸|背影|身影)|(?:正|也|在)?(?:站|坐|躺|蹲|牵手|出镜|露脸))/.test(rest)))
     ));
-    const photoUseReferenceImage = Boolean(photoDescription && !photoNoPeople && (
+    const prefer = imageMode === "legacy" || imageMode === true;
+    const force = imageMode === "always" && !!photoDescription;
+    const photoUseReferenceImage = force || Boolean(photoDescription && !photoNoPeople && (
         mode === "角色出镜" || mode === "两人同框"
-        || ((!mode || mode === "使用参考图") && legacyCharacterVisible)
+        || (prefer && mode === "使用参考图")
+        || ((!mode || mode === "使用参考图") && characterVisible)
     ));
     const photoUseUserReferenceImage = Boolean(photoDescription && !photoNoPeople && (
         mode === "用户出镜" || mode === "两人同框"
-        || (mode === "使用参考图" && descriptionNeedsUserReference(photoDescription, userName))
+        || ((mode === "使用参考图" || (prefer && !mode)) && descriptionNeedsUserReference(photoDescription, userName))
     ));
     const content = text.replace(/\[照片[:：]\s*[^\]]*\]/g, "").replace(/\[朋友圈\]|\[\/朋友圈\]/g, "").trim();
     if (!content) return null;
-    return { content, photoDescription, photoUseReferenceImage, photoUseUserReferenceImage, photoNoPeople };
+    return { content, photoDescription, photoUseReferenceImage, photoUseUserReferenceImage, photoNoPeople: !force && photoNoPeople };
 }
 
 // ── Helpers ──

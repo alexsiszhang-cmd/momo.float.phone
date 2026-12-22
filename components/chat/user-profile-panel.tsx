@@ -1076,11 +1076,17 @@ function InlineMomentsSettings({ onBack }: { onBack: () => void }) {
                 <div className="menu-group">
                     <label className="menu-item"><span className="menu-label">朋友圈生图模式</span>
                         <select aria-label="朋友圈生图模式" value={config.imageMode}
-                            onChange={event => update({ imageMode: event.target.value === "legacy" ? "legacy" : "scene" })}>
-                            <option value="scene">场景优先（当前）</option><option value="legacy">角色优先（旧版）</option>
+                            onChange={event => update({ imageMode: event.target.value === "always" ? "always" : event.target.value === "legacy" ? "legacy" : "scene" })}>
+                            <option value="scene">场景优先</option>
+                            <option value="legacy">角色优先</option>
+                            <option value="always">始终出镜</option>
                         </select>
                     </label>
-                    <div className="menu-item menu-desc">{config.imageMode === "legacy" ? "沿用旧版参考图判断，景物照也可能带出人物。" : "景物和物件优先保持空景，有人出镜时才选用对应人物参考。"}</div>
+                    <div className="menu-item menu-desc">{config.imageMode === "always"
+                        ? "角色发帖有配图时，首次生图和重新生成都会附上角色参考图，要求本人露脸。参考图可能增加单次费用。缺图、未启用或使用 NovelAI 时会暂停生图。不会自动重试。"
+                        : config.imageMode === "legacy"
+                            ? "优先让发帖角色入镜，使用已启用的角色参考图。仍允许纯景物照。"
+                            : "保留风景和物件特写。只有明确出镜的人物才使用对应参考图。"}</div>
                 </div>
                 <div className="menu-group">
                     <ProfileSettingsSliderItem

@@ -503,6 +503,8 @@ function shouldShowTimestamp(currentMsg: string, prevMsg: string | null): boolea
 }
 
 type ChatRoomProps = {
+  roomVisible?: boolean;
+    inspection?: ReverseChatControl;
     session: ChatSession;
     onBack: () => void;
     /** 会话在设置页被删除后回调：由外层卸载本聊天室并回到列表 */
@@ -649,6 +651,7 @@ function normalizeCustomPanelHeight(value: unknown): string | undefined {
 }
 
 const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
+    roomVisible?: boolean;
     characterName: string;
     characterId: string;
     stickerCharacterIds?: string[];
@@ -659,6 +662,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     theaterMode: boolean;
     enterToSendEnabled: boolean;
     storyEntryEnabled: boolean;
+    stickerSuggestionsEnabled: boolean;
     quotingMessage: ChatMessage | null;
     showEmojiPanel: boolean;
     showStickerPanel: boolean;
@@ -682,6 +686,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
 	onSendSticker: (name: string, url?: string) => void;
     isIMessage?: boolean;
 }>(function ChatTextInputBar({
+    roomVisible = true,
     characterName,
     characterId,
     stickerCharacterIds,
@@ -692,6 +697,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     theaterMode,
     enterToSendEnabled,
     storyEntryEnabled,
+    stickerSuggestionsEnabled = true,
     quotingMessage,
     showEmojiPanel,
     showStickerPanel,
@@ -716,6 +722,8 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     isIMessage,
 }, ref) {
     const [inputText, setInputText] = useState("");
+    const composerRef = useRef<HTMLDivElement | null>(null);
+    useChatComposerViewport(composerRef, roomVisible && isIMessage === true);
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
     // 表情包搜索联想：ESC/失焦置 true 隐藏，输入变化重新开启
     const [suggestClosed, setSuggestClosed] = useState(false);
@@ -792,7 +800,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
         () => (isGroup ? (stickerCharacterIds || []) : characterId ? [characterId] : []),
         [isGroup, stickerCharacterIds, characterId],
     );
-    const suggestEnabled = !inputLocked && !panelOpen && !suggestClosed && inputText.trim().length > 0;
+    const suggestEnabled = stickerSuggestionsEnabled && roomVisible && !inputLocked && !panelOpen && !suggestClosed && inputText.trim().length > 0;
     const plusMenuItems = [
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" /></svg>, label: "照片墙", onClick: () => onOpenRichModal("photo") },
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2" /><line x1="7" y1="8" x2="17" y2="8" /><line x1="7" y1="12" x2="14" y2="12" /><line x1="7" y1="16" x2="11" y2="16" /></svg>, label: "文字图片", onClick: () => onOpenRichModal("text_photo") },
@@ -1221,7 +1229,20 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
     );
 }));
 
-export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contactCallRequest, onContactCallHandled }: ChatRoomProps) {
+export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUserMessageSent, contactCallRequest, onContactCallHandled, inspection }: ChatRoomProps) {
+    const [reversePhone, setReversePhone] = useState<{ resumeId?: string; autoContinue?: boolean; replayId?:string } | null>(null);
+    const [reverseInvitation, setReverseInvitation] = useState<{ resumeId?: string } | null>(null);
+    useEffect(() => {
+        if (inspection) return;
+        const open = (event: Event) => { const detail = (event as CustomEvent<{ sessionId: string; resumeId?: string; replay?:boolean }>).detail;
+            if (detail?.sessionId !== session.id || !detail.resumeId) return;
+            const record = loadReverseSession(detail.resumeId, false);
+            if (!record || record.inviteSessionId !== session.id) return;
+            if (record.accepted === true) setReversePhone({ resumeId: record.id, replayId:detail.replay?record.id:undefined });
+            else if (record.status !== "stopped" && record.accepted !== false) setReverseInvitation({ resumeId: record.id }); };
+        window.addEventListener(REVERSE_OPEN_EVENT, open);
+        return () => window.removeEventListener(REVERSE_OPEN_EVENT, open);
+    }, [session.id, !!inspection]);
     const [liveCSS, setLiveCSS] = useState(session.customCSS || "");
     const [messages, setMessages] = useState<ChatMessage[]>([]);
     const [transientMessages, setTransientMessages] = useState<ChatMessage[]>([]);
@@ -1385,10 +1406,14 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         () => resolveChatCharacterAvatar(character),
         [character?.avatar, character?.chatAvatar, character?.chatAvatarEnabled],
     );
-    const globalChatCSS = useMemo(
-        () => loadChatAppSettings().globalChatCustomCSS || "",
-        [chatAppSettingsRevision],
-    );
+    const { globalChatCSS, stickerSuggestionsEnabled, chatScreenEffectsEnabled } = useMemo(() => {
+        const settings = loadChatAppSettings();
+        return {
+            globalChatCSS: settings.globalChatCustomCSS || "",
+            stickerSuggestionsEnabled: settings.stickerSuggestionsEnabled !== false,
+            chatScreenEffectsEnabled: settings.chatScreenEffectsEnabled !== false,
+        };
+    }, [chatAppSettingsRevision]);
     const [bgImageResolved, setBgImageResolved] = useState<string | null>(null);
     const [bgLoading, setBgLoading] = useState(!!effectiveBackgroundImage);
 
@@ -1402,7 +1427,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         return globalPreset || resolveChatBeautyPreset(session);
     }, [session.beautyPreset, session.glassBubblesEnabled, chatAppSettingsRevision]);
     const chatAppearance = useChatAppearance(bgImageResolved);
-    useGlassContrast(wrapperRef, bgImageResolved, isIMessage && beautyPreset === "glass", chatAppearance.dark);
+    useGlassContrast(wrapperRef, bgImageResolved, roomVisible && isIMessage && beautyPreset === "glass", chatAppearance.dark);
     const [showHeaderCallMenu, setShowHeaderCallMenu] = useState(false);
 
     // 全屏特效：命中触发词的新消息播放表情雨/礼花（微信同款）
@@ -1412,7 +1437,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
     useEffect(() => {
         const seen = screenFxSeenRef.current;
-        let fired = activeScreenEffect !== null;
+        // Disable only the overlay. Dice conversion and its system result must still run.
+        if (!chatScreenEffectsEnabled) setActiveScreenEffect(null);
+        let fired = !chatScreenEffectsEnabled || activeScreenEffect !== null;
         for (const msg of messages) {
             if (seen.has(msg.id)) continue;
             seen.add(msg.id);
@@ -1457,7 +1484,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             fired = true;
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [messages]);
+    }, [messages, chatScreenEffectsEnabled]);
 
     useEffect(() => {
         if (!effectiveBackgroundImage) {
@@ -1551,6 +1578,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         wrapperRef,
         scrollRef,
         `${session.id}:${offlineMode}:${isMultiSelectMode}:${showEmojiPanel}:${showStickerPanel}:${showPlusMenu}:${theaterMode}:${!!quotingMessage}`,
+        roomVisible,
     );
 
     const selectStoredMessageWindow = useCallback((allMsgs: ChatMessage[]) => {
@@ -1976,9 +2004,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         setOfflineTurns(loadChatOfflineTurns(session.id));
 
         // Prewarm sticker cache for all relevant characters, then load messages
-        const allMsgs = loadChatMessages(session.id);
-        const msgs = allMsgs.length > INITIAL_LOAD ? allMsgs.slice(-INITIAL_LOAD) : allMsgs;
-        const nextHasMore = allMsgs.length > INITIAL_LOAD;
+        const allMsgs = loadChatMessages(session.id, inspection ? undefined : INITIAL_LOAD + 1);
+        const inspectionMessages = inspection ? allMsgs.filter(message => ["user", "assistant"].includes(message.role) && !message.isRetracted && !["tool_call", "tool_result", "memory_write_request"].includes(message.mediaType ?? "")).slice(-20) : allMsgs;
+        const msgs = inspection ? inspectionMessages : allMsgs.length > INITIAL_LOAD ? allMsgs.slice(-INITIAL_LOAD) : allMsgs;
+        const nextHasMore = !inspection && allMsgs.length > INITIAL_LOAD;
         hasMoreRef.current = nextHasMore;
         setHasMore(nextHasMore);
         const charIds = session.isGroup && session.participantIds
@@ -2156,8 +2185,15 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         }, 3000);
     }, [restoreScrollAnchor, stopLoadMoreAnchorTracking]);
 
+    // DOM pagination is separate from the history used by retry, search and prompt assembly.
+    const [firstRenderedId, setFirstRenderedId] = useState<string | null>(null);
+    const renderStart = useMemo(() => firstRenderedId
+        ? Math.max(0, messages.findIndex(message => message.id === firstRenderedId)) : 0,
+        [messages, firstRenderedId]);
+    const isNearBottomRef = useRef(true);
+    const trimmingRef = useRef(false);
     const loadMore = useCallback(() => {
-        if (!hasMore || loadingMoreRef.current) return;
+        if ((!hasMore && !renderStart) || loadingMoreRef.current) return;
         stopLoadMoreAnchorTracking();
         loadingMoreRef.current = true;
         initialScrollVersionRef.current += 1;
@@ -2168,6 +2204,11 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 scrollHeight: el.scrollHeight,
                 scrollTop: el.scrollTop,
             };
+        }
+        if (renderStart > 0) {
+            const start = Math.max(0, renderStart - LOAD_MORE_COUNT);
+            setFirstRenderedId(start ? messages[start].id : null);
+            return;
         }
         const allMsgs = loadChatMessages(session.id);
         const currentCount = messages.length;
@@ -2186,18 +2227,18 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         hasMoreRef.current = nextHasMore;
         setHasMore(nextHasMore);
         setMessages(nextMessages);
-    }, [captureScrollAnchor, hasMore, messages.length, session.id, stopLoadMoreAnchorTracking]);
+    }, [captureScrollAnchor, hasMore, messages, renderStart, session.id, stopLoadMoreAnchorTracking]);
     // useLayoutEffect: runs synchronously after DOM mutation, before browser paint
     // Prevents flash of wrong scroll position, works reliably under transform: scale()
     const displayMessages = useMemo(() => {
-        return [...messages, ...transientMessages]
+        return [...messages.slice(renderStart), ...transientMessages]
             .map((msg, index) => ({ msg, index }))
             .sort((a, b) => {
                 const orderDiff = compareChatMessages(a.msg, b.msg);
                 return orderDiff !== 0 ? orderDiff : a.index - b.index;
             })
             .map(item => item.msg);
-    }, [messages, transientMessages]);
+    }, [messages, transientMessages, renderStart]);
 
     useLayoutEffect(() => {
         const el = scrollRef.current;
@@ -2260,11 +2301,29 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     img.addEventListener("error", onDone, { once: true });
                 }
             }
-        } else if (displayMessages.length > prevMsgCountRef.current && el) {
+        } else if (trimmingRef.current) {
+            trimmingRef.current = false;
+            if (el) el.scrollTop = el.scrollHeight;
+        } else if (displayMessages.length > prevMsgCountRef.current && el && isNearBottomRef.current) {
             el.scrollTop = el.scrollHeight;
+            // Trim in chunks only on new traffic at the bottom. Never collapse a search,
+            // older page, selected range, or a partly displayed multi-bubble reply.
+            if (roomVisible && !offlineMode && !isMultiSelectMode && !activeMessageId &&
+                !editingMessageId && !editingResponseBatchId && !editingResponseRoundId &&
+                !loadMoreAnchorRef.current && messages.length - renderStart > INITIAL_LOAD + 2 * LOAD_MORE_COUNT) {
+                let start = messages.length - INITIAL_LOAD - LOAD_MORE_COUNT;
+                while (start > renderStart && messages[start].responseBatchId &&
+                    messages[start].responseBatchId === messages[start - 1].responseBatchId) start--;
+                if (start > renderStart) {
+                    trimmingRef.current = true;
+                    setFirstRenderedId(messages[start].id);
+                }
+            }
         }
         prevMsgCountRef.current = displayMessages.length;
-    }, [displayMessages, flashMessageHighlight, restoreScrollAnchor, watchLoadMoreAnchorImages]);
+    }, [displayMessages, flashMessageHighlight, restoreScrollAnchor, watchLoadMoreAnchorImages,
+        roomVisible, offlineMode, isMultiSelectMode, activeMessageId, editingMessageId, editingResponseBatchId,
+        editingResponseRoundId, messages, renderStart, INITIAL_LOAD, LOAD_MORE_COUNT]);
 
     useLayoutEffect(() => {
         if (!offlineMode) return;
@@ -2274,13 +2333,14 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
     // 流式预览增量更新时跟随滚动到底：仅在用户本来就停在底部附近时跟随，
     // 用户上翻历史/查看旧消息时绝不拽回底部（否则长回复生成中根本无法阅读）。
-    const isNearBottomRef = useRef(true);
     useEffect(() => {
         const el = scrollRef.current;
         if (!el) return;
         const onScroll = () => {
             // 距底部 < 120px 视为"在底部附近"；用户上翻即停用自动跟随
+            if (!el.clientHeight) return;
             isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+            el.toggleAttribute("data-keep-chat-room", !isNearBottomRef.current);
         };
         el.addEventListener("scroll", onScroll, { passive: true });
         return () => el.removeEventListener("scroll", onScroll);
@@ -2315,9 +2375,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
     // Sync current session+messages to debug store for DebugPromptPanel
     useEffect(() => {
+        if (!roomVisible) return;
         setDebugChatState({ session, messages });
         return () => { setDebugChatState(null); };
-    }, [session, messages]);
+    }, [roomVisible, session, messages]);
 
     // Listen for AI-initiated call triggers from follow-up service
     useEffect(() => {
@@ -4313,7 +4374,8 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     // 收起键盘（或关掉表情/加号面板）并安静 N 秒后自动触发回复，
     // 等价于替用户点一次「触发回复」。判定全在 hook 内部，配置关掉后与手动模式一致。
     useKeyboardDismissAutoSend(wrapperRef, {
-        active: !offlineMode && !isMultiSelectMode,
+        visible: roomVisible,
+        active: !inspection && !reversePhone && !reverseInvitation && !offlineMode && !isMultiSelectMode,
         pending: pendingGenerate,
         generating: isGenerating,
         panelOpen: showEmojiPanel || showStickerPanel || showPlusMenu,
@@ -5887,6 +5949,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         loadingMoreRef.current = false;
         initialScrollVersionRef.current += 1;
         needsInitialScrollRef.current = false;
+        setFirstRenderedId(null);
         pendingSearchJumpRef.current = {
             messageId,
             ...(fallbackMessageId && fallbackMessageId !== messageId ? { fallbackMessageId } : {}),
@@ -5952,6 +6015,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     return (
         <div
             ref={wrapperRef}
+            data-keep-chat-room={isGenerating || isOfflineGenerating || pendingGenerate || !!pendingOfflineUserText ||
+                showVoiceCall || showVideoCall || showSettings || isMultiSelectMode || !!quotingMessage ||
+                !!editingMessageId || !!editingOfflineTarget || !!editingResponseBatchId || !!editingResponseRoundId ||
+                !!activeCustomChatPlus || !!reversePhone || !!reverseInvitation || !!activeMessageId || undefined}
             className={`session-${session.id} chat-room-wrapper page-shell inset-0 flex flex-col z-20`}
             style={chatRoomBackgroundStyle}
             {...(isIMessage ? { "data-imessage-private": "" } : {})}
@@ -6280,7 +6347,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         )}
                     </div>
                 )}
-                {!offlineMode && hasMore && (
+                {!offlineMode && (hasMore || renderStart > 0) && (
                     <button
                         type="button"
                         className="chat-sys-msg chat-load-more-button"
@@ -6936,6 +7003,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 />
             ) : (
             <ChatTextInputBar
+                roomVisible={roomVisible}
                 ref={chatTextInputRef}
                 characterName={character?.name || "对方"}
                 characterId={session.contactId}
@@ -6948,6 +7016,7 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 	                theaterMode={theaterMode}
 	                enterToSendEnabled={enterToSendEnabled}
 	                storyEntryEnabled={storyEntryEnabled}
+                stickerSuggestionsEnabled={stickerSuggestionsEnabled}
 	                quotingMessage={quotingMessage}
                 showEmojiPanel={showEmojiPanel}
                 showStickerPanel={showStickerPanel}

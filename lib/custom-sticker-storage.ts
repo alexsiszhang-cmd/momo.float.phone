@@ -7,7 +7,7 @@ import {
     saveThemeAssetFromBlob,
     deleteThemeAsset,
     getThemeAssetDataUrl,
-    getThemeAssetMap,
+    getStickerAssetMap,
     isAnimatedImageBlob,
     checkAnimatedAssetSize,
 } from "./theme-storage";
@@ -319,7 +319,7 @@ export async function resolveCustomStickerMap(characterId: string): Promise<Reco
     const stickers = loadCustomStickers(characterId);
     if (stickers.length === 0) return {};
     const assetIds = stickers.filter(s => s.assetId).map(s => s.assetId);
-    const assetMap = assetIds.length > 0 ? await getThemeAssetMap(assetIds) : {};
+    const assetMap = assetIds.length > 0 ? await getStickerAssetMap(assetIds) : {};
     const result: Record<string, string> = {};
     for (const s of stickers) {
         if (s.externalUrl) {
@@ -335,7 +335,7 @@ export async function resolveCustomStickerMap(characterId: string): Promise<Reco
 export async function resolvePackStickerMap(pack: StickerPack): Promise<Record<string, string>> {
     if (pack.stickers.length === 0) return {};
     const assetIds = pack.stickers.filter(s => s.assetId).map(s => s.assetId);
-    const assetMap = assetIds.length > 0 ? await getThemeAssetMap(assetIds) : {};
+    const assetMap = assetIds.length > 0 ? await getStickerAssetMap(assetIds) : {};
     const result: Record<string, string> = {};
     for (const s of pack.stickers) {
         if (s.externalUrl) {

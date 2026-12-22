@@ -2720,10 +2720,12 @@ function customAppHostActionNeedsSettingsStorage(actionType: string): boolean {
 export async function runDueCustomAppTasks(onNotice?: HostNotice): Promise<number> {
   await hydrateKvDb();
   const now = Date.now();
-  const apps = new Map(loadInstalledCustomApps().map(app => [app.id, app]));
   let tasks = loadCustomAppTasks();
   const due = tasks.filter(task => task.status === "pending" && new Date(task.runAt).getTime() <= now);
   if (due.length === 0) return 0;
+
+  // 安装记录还包含 HTML 和图片，空闲轮询只需检查任务队列。
+  const apps = new Map(loadInstalledCustomApps().map(app => [app.id, app]));
 
   let executed = 0;
   for (const task of due) {

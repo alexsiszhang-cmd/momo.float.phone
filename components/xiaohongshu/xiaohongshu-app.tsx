@@ -1353,20 +1353,45 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     return () => window.cancelAnimationFrame(frame);
   }, [selectedNote?.id, activeVideoCaption, videoCaptionExpanded]);
 
+  // Follow the note list, not each completed image. A new list can reuse
+  // pending reads, but an obsolete list must never publish its results.
+  const imageReads = useRef(new Map<string, Promise<string | null>>());
+  const loadedImages = useRef(imageMap);
+  useEffect(() => { loadedImages.current = imageMap; }, [imageMap]);
+
   useEffect(() => {
+    if (!visible) return;
+    let cancelled = false;
     const assetIds = Array.from(new Set([
       ...state.notes.flatMap(note => (note.imageAssetIds && note.imageAssetIds.length > 0 ? note.imageAssetIds : [note.imageAssetId])),
       state.profile.coverImageAssetId,
-    ].filter(Boolean))) as string[];
-    assetIds.forEach((assetId) => {
-      if (imageMap[assetId]) return;
-      getChatImageFromIndexedDB(assetId)
-        .then((dataUrl) => {
-          if (dataUrl) setImageMap(prev => ({ ...prev, [assetId]: dataUrl }));
-        })
-        .catch(() => undefined);
-    });
-  }, [state.notes, state.profile.coverImageAssetId, imageMap]);
+    ].filter((id): id is string => Boolean(id))));
+    const pending = imageReads.current;
+    const load = async () => {
+      const missing = assetIds.filter(id => !loadedImages.current[id]);
+      for (let i = 0; !cancelled && i < missing.length; i += 8) {
+        const batch: Record<string, string> = {};
+        await Promise.all(missing.slice(i, i + 8).map(async id => {
+          if (loadedImages.current[id]) return;
+          let read = pending.get(id);
+          if (!read) {
+            read = getChatImageFromIndexedDB(id)
+              .catch(() => null)
+              .finally(() => pending.delete(id));
+            pending.set(id, read);
+          }
+          const url = await read;
+          if (url) batch[id] = url;
+        }));
+        if (!cancelled && Object.keys(batch).length) {
+          // A newly uploaded local preview takes precedence over a delayed read.
+          setImageMap(prev => ({ ...batch, ...prev }));
+        }
+      }
+    };
+    void load();
+    return () => { cancelled = true; };
+  }, [visible, state.notes, state.profile.coverImageAssetId]);
 
   function persist(next: XiaohongshuState) {
     const saved = saveXiaohongshuState(next);

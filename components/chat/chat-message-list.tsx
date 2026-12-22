@@ -94,11 +94,12 @@ type ChatMessageListProps = {
     inspection?: {sessionIds:readonly string[];characterId:string;sameWorldCharacterIds:readonly string[]};
     onCloseApp: () => void;
     activeSession: ChatSession | null;
+    covered?: boolean;
     onSelectSession: (session: ChatSession | null) => void;
     onSelectMascot: () => void;
 };
 
-export function ChatMessageList({ defaultAppearance = false, inspection, onCloseApp, activeSession, onSelectSession, onSelectMascot }: ChatMessageListProps) {
+export function ChatMessageList({ defaultAppearance = false, inspection, onCloseApp, activeSession, covered = false, onSelectSession, onSelectMascot }: ChatMessageListProps) {
     const inspectionSessionIds = inspection ? new Set(inspection.sessionIds) : null;
     const inspectionWorldIds = new Set(inspection?.sameWorldCharacterIds ?? []);
     const [sessions, setSessions] = useState<ChatSession[]>([]);
@@ -178,25 +179,25 @@ export function ChatMessageList({ defaultAppearance = false, inspection, onClose
         return () => { cancelled = true; };
     }, [mascotSettings.avatarImage]);
 
+    const paused = covered || Boolean(activeSession);
     useEffect(() => {
-        if (!activeSession) {
-            setSessions(loadChatSessions());
-        }
-    }, [activeSession]);
-
-    useEffect(() => {
-        const refreshSessions = () => setSessions([...loadChatSessions()]);
-        window.addEventListener("weixin-messages-updated", refreshSessions);
-        window.addEventListener("chat-messages-updated", refreshSessions);
-        window.addEventListener(CHAT_MESSAGE_PUSHED_EVENT, refreshSessions);
-        window.addEventListener("characters-updated", refreshSessions);
-        return () => {
-            window.removeEventListener("weixin-messages-updated", refreshSessions);
-            window.removeEventListener("chat-messages-updated", refreshSessions);
-            window.removeEventListener(CHAT_MESSAGE_PUSHED_EVENT, refreshSessions);
-            window.removeEventListener("characters-updated", refreshSessions);
+        if (paused) return;
+        let frame: number | undefined;
+        const refreshSessions = () => {
+            if (frame !== undefined) return;
+            frame = requestAnimationFrame(() => {
+                frame = undefined;
+                setSessions([...loadChatSessions()]);
+            });
         };
-    }, []);
+        setSessions([...loadChatSessions()]);
+        const events = ["weixin-messages-updated", "chat-messages-updated", CHAT_MESSAGE_PUSHED_EVENT, "characters-updated"];
+        for (const event of events) window.addEventListener(event, refreshSessions);
+        return () => {
+            if (frame !== undefined) cancelAnimationFrame(frame);
+            for (const event of events) window.removeEventListener(event, refreshSessions);
+        };
+    }, [paused]);
 
     // 进列表时检测重复会话（同一角色的单聊 / 同一批成员的群聊），默认全选
     useEffect(() => {

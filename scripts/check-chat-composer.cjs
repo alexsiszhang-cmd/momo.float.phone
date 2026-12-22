@@ -88,7 +88,14 @@ async function main(){
  assert.equal(composer().style.getPropertyValue('--chat-composer-limit'),'200px');assert.equal(composer().style.getPropertyValue('--chat-composer-bottom'),'344px');
  scale=.8;top=20;await act(async()=>{viewport.offsetTop=20;viewport.height=300;viewport.dispatchEvent(new window.Event('scroll'));await tick();});assert.equal(composer().style.getPropertyValue('--chat-composer-limit'),'188px','scaled CSS pixels');
  await render({showPlusMenu:false,showEmojiPanel:true});assert.ok(composer().querySelector('[data-fixture="emoji"]'));assert.equal(composer().querySelector('.chat-plus-menu'),null);assert.ok(disposals>0);
- await render({isIMessage:false,showPlusMenu:true,showEmojiPanel:false});assert.equal(composer().querySelector('textarea').parentElement,composer(),'classic direct-child custom CSS still works');assert.equal(composer().style.getPropertyValue('--chat-composer-limit'),'');
+ // Hidden rooms release sizing observers and remeasure on return. Linkedom returns
+ // undefined and browsers return an empty string for a removed custom property.
+ await render({roomVisible:false});
+ assert.ok(observers.every(o=>o.disconnected));
+ assert.equal(composer().style.getPropertyValue('--chat-composer-limit') ?? '', '');
+ await render({roomVisible:true});
+ assert.equal(composer().style.getPropertyValue('--chat-composer-limit'),'188px');
+ await render({isIMessage:false,showPlusMenu:true,showEmojiPanel:false});assert.equal(composer().querySelector('textarea').parentElement,composer(),'classic direct-child custom CSS still works');assert.equal(composer().style.getPropertyValue('--chat-composer-limit') ?? '','');
  await act(async()=>root.unmount());assert.ok(observers.every(o=>o.disconnected));
  // Actual PWA marker lifecycle, including the existing explicit display-mode preference.
  let standalone=true;Object.defineProperty(global,'navigator',{configurable:true,value:{userAgent:'iPhone',platform:'iPhone',maxTouchPoints:5,get standalone(){return standalone;}}});

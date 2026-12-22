@@ -147,6 +147,7 @@ export default function MusicApp({ onClose, headerAccessory, initialTogether = f
         } else {
             setPlaylistsLoading(false);
         }
+        return () => window.removeEventListener(MUSIC_HOME_EVENT, returnHome);
     }, []);
 
     useEffect(() => {

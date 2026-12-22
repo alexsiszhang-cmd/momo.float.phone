@@ -49,7 +49,9 @@ export function StickerSearchSuggest({ query, characterIds, onSend, onClose }: S
       const packs = loadStickerPacksForCharacters(characterIds).filter((pack) => pack.stickers.length > 0);
       const urlByName: Record<string, string> = {};
       for (const pack of packs) {
+        if (cancelled) return;
         const map = await resolvePackStickerMap(pack);
+        if (cancelled) return;
         for (const [name, url] of Object.entries(map)) {
           if (url) urlByName[name] = url;
         }
