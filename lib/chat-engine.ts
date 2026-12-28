@@ -761,6 +761,7 @@ async function readSseStream(
     providerKind: ChatCompletionStreamResult["providerKind"],
     callbacks?: ChatCompletionStreamCallbacks,
     stripTimestamps = true,
+    signal?: AbortSignal,
 ): Promise<{ content: string; rawResponse: string }> {
     if (!response.body) throw new ChatEngineError("流式响应没有 body。");
     const reader = response.body.getReader();
@@ -777,7 +778,16 @@ async function readSseStream(
 
     // 容错解析：中转把长 JSON 行切开时做碎片重组，不再静默丢增量（见 sse-json.ts）
     const sseParser = createSseJsonParser();
+    // Buffered SSE can deliver thousands of deltas in one task. Awaiting
+    // resolved callbacks alone never gives touch events or paint a turn.
+    let sliceStart = performance.now();
+    let processed = 0;
     const handleParsed = async (parsed: unknown) => {
+        if (++processed % 32 === 0 && performance.now() - sliceStart >= 6) {
+            await new Promise<void>(resolve => setTimeout(resolve, 0));
+            throwIfAborted(signal);
+            sliceStart = performance.now();
+        }
         const parts = parseProviderStreamDelta(providerKind, parsed);
         if (parts.reasoning) {
             await callbacks?.onReasoningDelta?.(parts.reasoning);
@@ -877,7 +887,7 @@ export async function sendLLMStreamRequest(
                 await (pluginCallbacks ?? callbacks)?.onReasoningDelta?.(text);
             },
         };
-        const { content: streamedContent, rawResponse } = await readSseStream(response, request.providerKind, streamLogCallbacks, !options?.skipTimestampStrip);
+        const { content: streamedContent, rawResponse } = await readSseStream(response, request.providerKind, streamLogCallbacks, !options?.skipTimestampStrip, llmAbort.signal);
         if (!streamedContent.trim()) {
             throw new ChatEngineError("流式响应没有解析到文本增量。");
         }

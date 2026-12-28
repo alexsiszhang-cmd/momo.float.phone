@@ -388,6 +388,8 @@ export type ChatAppSettings = {
     /** Both default to on for existing and newly created profiles. */
     stickerSuggestionsEnabled?: boolean;
     chatScreenEffectsEnabled?: boolean;
+    /** Coalesce streaming previews more aggressively on slower devices. */
+    lightweightStreaming?: boolean;
     globalAppBackground?: string; // base64 or URL
     /** 私聊内“我的头像”默认值；单独会话头像优先 */
     globalChatUserAvatar?: string;
@@ -825,6 +827,9 @@ const messagePositionsBySession = new Map<string, number[]>();
 // place, so cache positions, never a stale copy of the message.
 const previewPositions = new Map<string, number>();
 const needsSessionSort = new Set<string>();
+// Preserve insertion order for the legacy comparator (mixed order/timestamp).
+// Cache positions only, so content edits are immediately visible.
+const sortedPositions = new Map<string, number[]>();
 function indexMessage(message: ChatMessage, index: number) {
     let positions = messagePositionsBySession.get(message.sessionId);
     if (!positions) messagePositionsBySession.set(message.sessionId, positions = []);
@@ -834,6 +839,7 @@ function indexMessage(message: ChatMessage, index: number) {
     if (order === null || (positions.length && (_messagesCache[positions[positions.length - 1]].order ?? Infinity) >= order)) {
         needsSessionSort.add(message.sessionId);
     }
+    sortedPositions.delete(message.sessionId);
     positions.push(index);
     if (!isSessionPreviewCandidate(message)) return;
     const previous = previewPositions.get(message.sessionId);
@@ -847,6 +853,7 @@ function ensureMessageIndex() {
     messagePositionsBySession.clear();
     previewPositions.clear();
     needsSessionSort.clear();
+    sortedPositions.clear();
     _messagesCache.forEach(indexMessage);
     indexedMessages = _messagesCache;
     indexedMessageCount = _messagesCache.length;
@@ -864,7 +871,7 @@ function replaceCachedMessage(index: number, message: ChatMessage) {
     const previous = _messagesCache[index];
     _messagesCache[index] = message;
     if (indexedMessages !== _messagesCache || indexedMessageCount !== _messagesCache.length) return;
-    if (previous.sessionId !== message.sessionId || previous.order !== message.order || previous.createdAt !== message.createdAt) {
+    if (previous.id !== message.id || previous.sessionId !== message.sessionId || previous.order !== message.order || previous.createdAt !== message.createdAt) {
         indexedMessages = undefined;
         return;
     }
@@ -881,10 +888,14 @@ function replaceCachedMessage(index: number, message: ChatMessage) {
 
 function getSortedSessionMessages(sessionId: string, limit?: number): ChatMessage[] {
     ensureMessageIndex();
-    const positions = messagePositionsBySession.get(sessionId) ?? [];
+    let positions = messagePositionsBySession.get(sessionId) ?? [];
     if (needsSessionSort.has(sessionId)) {
-        const sorted = positions.map(index => _messagesCache[index]).sort(compareChatMessages);
-        return limit && limit < sorted.length ? sorted.slice(-limit) : sorted;
+        let sorted = sortedPositions.get(sessionId);
+        if (!sorted) {
+            sorted = positions.slice().sort((a,b) => compareChatMessages(_messagesCache[a], _messagesCache[b]));
+            sortedPositions.set(sessionId, sorted);
+        }
+        positions = sorted;
     }
     const page = limit && limit < positions.length ? positions.slice(-limit) : positions;
     return page.map(index => _messagesCache[index]);
@@ -1220,17 +1231,29 @@ function normalizeLegacyTextToolHistory(messages: ChatMessage[]): {
     items: ChatMessage[];
     changedMessages: ChatMessage[];
 } {
-    const byId = new Map(messages.map(message => [message.id, message]));
+    // Ordinary text, media and native calls never participate in this migration.
+    // Keep the full array in its original order and only sort legacy candidates.
+    const sorted = messages.filter(m =>
+        (m.mediaType === "tool_result" && !m.nativeToolResult && (m.role === "user" || m.role === "assistant"))
+        || (m.mediaType === "tool_notice" && m.role === "assistant")
+    );
+    if (!sorted.length) return { items: messages, changedMessages: [] };
+    sorted.sort(compareChatMessages);
+    const notices = new Map<string, ChatMessage[]>();
+    for (const m of sorted) {
+        if (m.mediaType !== "tool_notice" || !m.responseBatchId) continue;
+        let group = notices.get(m.sessionId);
+        if (!group) notices.set(m.sessionId, group = []);
+        group.push(m);
+    }
     const changed = new Map<string, ChatMessage>();
     const added: ChatMessage[] = [];
-    const sorted = [...messages].sort(compareChatMessages);
 
     for (const original of sorted) {
-        const current = byId.get(original.id) || original;
+        const current = changed.get(original.id) || original;
 
         if (current.role === "user" && current.mediaType === "tool_result" && !current.nativeToolResult) {
             const normalized = { ...current, role: "tool" as const };
-            byId.set(current.id, normalized);
             changed.set(current.id, normalized);
             continue;
         }
@@ -1240,13 +1263,10 @@ function normalizeLegacyTextToolHistory(messages: ChatMessage[]): {
         if (!directiveText) continue;
 
         const currentTime = parseIsoTime(current.createdAt);
-        const candidateCopies = sorted
-            .map(message => byId.get(message.id) || message)
+        const candidateCopies = (notices.get(current.sessionId) ?? [])
             .filter(message => {
                 if (
-                    message.sessionId !== current.sessionId
-                    || message.role !== "assistant"
-                    || message.mediaType !== "tool_notice"
+                    changed.has(message.id)
                     || !message.rawResponseText
                 ) return false;
                 if (message.rawResponseText === current.content) return true;
@@ -1290,7 +1310,6 @@ function normalizeLegacyTextToolHistory(messages: ChatMessage[]): {
             rawResponseText: undefined,
             order: nextOrder,
         };
-        byId.set(current.id, normalizedCall);
         changed.set(current.id, normalizedCall);
 
         for (const copy of matchingCopies) {
@@ -1299,13 +1318,12 @@ function normalizeLegacyTextToolHistory(messages: ChatMessage[]): {
                 mediaType: undefined,
                 responseBatchId,
             };
-            byId.set(copy.id, normalizedCopy);
             changed.set(copy.id, normalizedCopy);
         }
     }
 
     for (const original of sorted) {
-        const current = byId.get(original.id) || original;
+        const current = changed.get(original.id) || original;
         if (
             current.role !== "assistant"
             || current.mediaType !== "tool_notice"
@@ -1315,17 +1333,12 @@ function normalizeLegacyTextToolHistory(messages: ChatMessage[]): {
         const directiveText = extractTextToolDirectiveText(current.rawResponseText);
         if (!directiveText) continue;
 
-        const batchCopies = sorted
-            .map(message => byId.get(message.id) || message)
+        const batchCopies = (notices.get(current.sessionId) ?? [])
             .filter(message =>
-                message.sessionId === current.sessionId
-                && message.responseBatchId === current.responseBatchId
-                && message.role === "assistant"
-                && message.mediaType === "tool_notice"
+                !changed.has(message.id) && message.responseBatchId === current.responseBatchId
             );
         for (const copy of batchCopies) {
             const normalizedCopy: ChatMessage = { ...copy, mediaType: undefined };
-            byId.set(copy.id, normalizedCopy);
             changed.set(copy.id, normalizedCopy);
         }
 
@@ -1348,12 +1361,11 @@ function normalizeLegacyTextToolHistory(messages: ChatMessage[]): {
             senderName: current.senderName,
         };
         added.push(toolCall);
-        byId.set(toolCall.id, toolCall);
         changed.set(toolCall.id, toolCall);
     }
 
     return {
-        items: [...messages.map(message => byId.get(message.id) || message), ...added],
+        items: changed.size ? messages.map(message => changed.get(message.id) || message).concat(added) : messages,
         changedMessages: [...changed.values()],
     };
 }
@@ -2236,6 +2248,25 @@ export function loadChatAppSettings(): ChatAppSettings {
     } catch {
         return DEFAULT_CHAT_APP_SETTINGS;
     }
+}
+
+// Stable snapshot for mounted composers, settings and preview timers. The raw
+// value comes from the in-memory KV cache. Never parse avatars/CSS per keystroke.
+let performanceRaw: string | null = null;
+let performanceSettings = { stickerSuggestionsEnabled: true, chatScreenEffectsEnabled: true, lightweightStreaming: false };
+
+export function getPerformanceSettings() {
+    const raw = kvGet(SETTINGS_KEY);
+    if (raw !== performanceRaw) {
+        const settings = loadChatAppSettings();
+        performanceSettings = {
+            stickerSuggestionsEnabled: settings.stickerSuggestionsEnabled !== false,
+            chatScreenEffectsEnabled: settings.chatScreenEffectsEnabled !== false,
+            lightweightStreaming: settings.lightweightStreaming === true,
+        };
+        performanceRaw = raw;
+    }
+    return performanceSettings;
 }
 
 export function saveChatAppSettings(settings: ChatAppSettings) {

@@ -1,0 +1,25 @@
+.optional-apps {
+  background: var(--c-card, #fff);
+  color: var(--c-text, #222);
+  border: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+  border-radius: 16px;
+  margin: 8px 0 14px;
+  padding: 0 14px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.optional-apps > summary { padding: 14px 0; font-weight: 600; cursor: pointer; }
+.optional-apps > summary span { float: right; font-weight: 400; }
+.optional-apps > p, .optional-apps > summary span, .optional-apps small { font-size: 12px; opacity: .74; }
+.optional-apps > p { margin: 0 0 12px; }
+.optional-apps small { display: block; }
+.optional-app-row {
+  display: flex; align-items: center; gap: 5px; padding: 8px 0;
+  border-top: 1px solid color-mix(in srgb, currentColor 8%, transparent);
+}
+.optional-app-row > div { flex: 1; }
+.optional-app-row button {
+  padding: 8px 12px; border: 0; border-radius: 20px; font-size: 13px;
+  color: inherit; background: color-mix(in srgb, currentColor 7%, transparent);
+}
+.optional-app-row button[data-restore="true"] { background: var(--c-icon-blue, #316ac6); color: white; }

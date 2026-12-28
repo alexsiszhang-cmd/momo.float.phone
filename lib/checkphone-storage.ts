@@ -1,4 +1,5 @@
 import Dexie from "dexie";
+import { readStoragePages } from "./read-storage-pages";
 import { CHECKPHONE_APP_SPECS, type CheckPhoneAppId, type CheckPhoneManifest, type CheckPhoneSnapshot } from "./checkphone-config";
 import { kvGet, kvRemove, kvSet, registerDynamicPrefix } from "./kv-db";
 import { formatPromptTimestamp } from "./prompt-time";
@@ -138,7 +139,7 @@ export async function hydrateCheckPhoneStorage(): Promise<void> {
   try {
     const [rows, snapshots] = await Promise.all([
       db.manifests.toArray(),
-      db.snapshots.toArray(),
+      readStoragePages(db.snapshots, row => row.id, 32),
     ]);
     for (const row of rows) {
       manifestCache.set(row.characterId, row);

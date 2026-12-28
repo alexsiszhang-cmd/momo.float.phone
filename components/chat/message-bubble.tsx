@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef, useMemo, memo } from "react";
-import { findCustomStickerByName, resolveCustomStickerUrl } from "@/lib/custom-sticker-storage";
+import { resolveVisibleSticker } from "@/lib/custom-sticker-storage";
 import { isMediaStoreRef, loadMediaObjectUrl } from "@/lib/media-cache-storage";
 import { getChatImageFromIndexedDB } from "@/lib/chat-asset-storage";
 import { ChatMessage, createOrGetSession, loadChatAppSettings, resolveChatCharacterAvatar, resolveMeetingInviteCardConfig, updateMessageMediaStatus, updateMessageMediaData } from "@/lib/chat-storage";
@@ -1626,52 +1626,21 @@ function PokeBubble({ msg, charName, userName }: { msg: ChatMessage; charName?: 
 
 // ── Sticker ─────────────────────────────
 
-// In-memory cache: assetId/name → resolved URL (survives re-renders, cleared on page reload)
-const _stickerUrlCache = new Map<string, string>();
-
-/** Pre-populate sticker cache for a character. Call before rendering messages. */
-export async function prewarmStickerCache(characterId: string): Promise<void> {
-    const { resolveCustomStickerMap } = await import("@/lib/custom-sticker-storage");
-    const map = await resolveCustomStickerMap(characterId);
-    for (const [name, url] of Object.entries(map)) {
-        _stickerUrlCache.set(`${characterId}:${name}`, url);
-    }
-}
-
 function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: string }) {
-    const d = msg.mediaData;
-    const label = d?.label || "";
-
-    // Check pre-resolved URL or memory cache first
-    const cacheKey = `${characterId || ""}:${label}`;
-    const cachedUrl = d?.stickerUrl || _stickerUrlCache.get(cacheKey);
-    const [resolvedUrl, setResolvedUrl] = useState<string | null>(cachedUrl || null);
+    const label = msg.mediaData?.label || "";
+    const savedUrl = msg.mediaData?.stickerUrl;
+    const [resolved, setResolved] = useState<{ characterId: string; label: string; url: string }>();
 
     useEffect(() => {
-        if (resolvedUrl || d?.stickerUrl || !label || !characterId) return;
-        const custom = findCustomStickerByName(characterId, label);
-        if (!custom) return;
-        if (custom.externalUrl) {
-            _stickerUrlCache.set(cacheKey, custom.externalUrl);
-            setResolvedUrl(custom.externalUrl);
-            return;
-        }
-        if (!custom.assetId) return;
-        // Check cache
-        const cached = _stickerUrlCache.get(cacheKey);
-        if (cached) { setResolvedUrl(cached); return; }
-        // Only hit IndexedDB once, then cache
+        if (savedUrl || !label || !characterId) return;
         let cancelled = false;
-        resolveCustomStickerUrl(custom.assetId).then(url => {
-            if (!cancelled && url) {
-                _stickerUrlCache.set(cacheKey, url);
-                setResolvedUrl(url);
-            }
+        void resolveVisibleSticker(characterId, label).then(url => {
+            if (!cancelled && url) setResolved({ characterId, label, url });
         });
         return () => { cancelled = true; };
-    }, [label, characterId, d?.stickerUrl]);
+    }, [label, characterId, savedUrl]);
 
-    const imgUrl = d?.stickerUrl || resolvedUrl;
+    const imgUrl = savedUrl || (resolved && resolved.characterId === characterId && resolved.label === label ? resolved.url : undefined);
     if (imgUrl) {
         return (
             <div className="chat-sticker chat-sticker-image sticker-bounce p-1">

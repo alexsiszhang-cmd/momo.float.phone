@@ -7,6 +7,7 @@ import type { Character } from "@/lib/character-types";
 import { loadCharacters } from "@/lib/character-storage";
 import type { DwellingLayout, DwellingRoom, DwellingFurniture, DwellingFurnitureItem } from "@/lib/dwelling-storage";
 import {
+    readDwellingLayoutCache,
     loadDwellingLayout,
     saveDwellingLayout,
     clearDwellingData,
@@ -138,20 +139,6 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
         const chars = loadCharacters();
         setCharacters(chars);
         if (chars.length === 1) setActiveCharId(chars[0].id);
-        // Pre-load all characters' cached layouts + item HTML so ✓ shows immediately
-        (async () => {
-            for (const c of chars) {
-                const cs = getCharState(c.id);
-                if (cs.loaded) continue;
-                const cached = await loadDwellingLayout(c.id);
-                cs.loaded = true;
-                if (cached) {
-                    cs.layout = cached.layout;
-                    cs.itemHtmlCache = loadAllItemHtmlForChar(c.id);
-                }
-            }
-            rerender();
-        })();
     }, []);
 
     useEffect(() => {
@@ -163,10 +150,15 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
         (async () => {
             const cached = await loadDwellingLayout(activeCharId);
             if (cancelled) return;
-            cs.loaded = true;
-            if (cached) {
-                cs.layout = cached.layout;
-                cs.itemHtmlCache = loadAllItemHtmlForChar(activeCharId);
+            try {
+                const pages = cached ? await loadAllItemHtmlForChar(activeCharId) : {};
+                if (cancelled) return;
+                cs.itemHtmlCache = pages;
+                cs.layout = cached?.layout ?? null;
+                cs.loaded = true;
+            } catch {
+                if (cancelled) return;
+                cs.error = "物品记录读取失败，请重新打开栖所。";
             }
             rerender();
         })();
@@ -448,7 +440,7 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
                             <button key={c.id} className="dwelling-char-chip"
                                 data-active={activeCharId === c.id ? "true" : undefined}
                                 onClick={() => { setActiveCharId(c.id); setActiveRoomIdx(0); setItemDetail(null); }}>
-                                <span className="dw-chip-zh">{c.name}{s.isGenerating ? " …" : s.layout ? " ✓" : ""}</span>
+                                <span className="dw-chip-zh">{c.name}{s.isGenerating ? " …" : (s.layout || (!s.loaded && readDwellingLayoutCache(c.id))) ? " ✓" : ""}</span>
                                 {charChipEn(c.name) && <span className="dw-chip-en">{charChipEn(c.name)}</span>}
                             </button>
                         );

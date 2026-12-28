@@ -21,7 +21,7 @@ import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt } from
 import { getWeekStartIso } from "./calendar-utils";
 import { parseStoryResponse } from "./story-parser";
 import { STORY_PARSER_VERSION } from "./story-parser";
-import { loadStorySessions, loadStoryMessages, replaceStoryMessages, resolveActiveStorySchemes, type StoryCharacterSettings, type StoryGlobalSettings, type StoryIllustration, type StoryMessage } from "./story-storage";
+import { loadStorySessions, loadStoryMessages, saveStoryRenderBatch, resolveActiveStorySchemes, type StoryCharacterSettings, type StoryGlobalSettings, type StoryIllustration, type StoryMessage } from "./story-storage";
 import { buildStoryIllustrationMessages, readStoryIllustration, storyIllustrationSettingsForRound, stripStoryIllustrationBlock } from "./story-illustration";
 import type { ChatMessage } from "./chat-storage";
 import { MacroEngine } from "./macro-engine";
@@ -144,24 +144,32 @@ function escapeTagName(tag: string): string {
   return tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function stripContextExcludedTags(text: string, excludedTags?: string): string {
+async function prepareStoryHistory(history: StoryMessage[], excludedTags?: string, signal?: AbortSignal) {
+  // Compile once per request. Long branches can contain thousands of paragraphs:
+  // give touch input and the stop button time between slices without trimming history.
   const tags = Array.from(new Set((excludedTags ?? DEFAULT_STORY_CONTEXT_EXCLUDED_TAGS).split(",").map(t => t.trim()).filter(Boolean)));
-  if (tags.length === 0) return text;
-
   const tagAlternation = tags.map(escapeTagName).join("|");
-  const rx = new RegExp(`<(${tagAlternation})>[\\s\\S]*?<\\/\\1>`, "gi");
-  return text.replace(rx, "").replace(/\n{3,}/g, "\n\n").trim();
-}
-
-function toHistoryMessage(message: StoryMessage, contextExcludedTags?: string): ChatMessage {
-  return {
-    id: message.id,
-    sessionId: message.sessionId,
-    role: message.contextRole || message.role,
-    content: stripContextExcludedTags(message.imageRef && (message.contextRole || message.role) === "user" ? formatStoryImageInput(message.rawContent) : message.rawContent, contextExcludedTags),
-    status: "sent",
-    createdAt: message.createdAt,
-  };
+  const rx = tags.length ? new RegExp(`<(${tagAlternation})>[\\s\\S]*?<\\/\\1>`, "gi") : null;
+  const result: ChatMessage[] = [];
+  let started = performance.now();
+  for (const message of history) {
+    const role = message.contextRole || message.role;
+    const text = message.imageRef && role === "user" ? formatStoryImageInput(message.rawContent) : message.rawContent;
+    result.push({
+      id: message.id,
+      sessionId: message.sessionId,
+      role,
+      content: rx ? text.replace(rx, "").replace(/\n{3,}/g, "\n\n").trim() : text,
+      status: "sent",
+      createdAt: message.createdAt,
+    });
+    if (result.length % 16 === 0 && performance.now() - started >= 5) {
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+      throwIfAborted(signal);
+      started = performance.now();
+    }
+  }
+  return result;
 }
 
 function resolveStoryConfigs(characterId: string): {
@@ -377,7 +385,7 @@ async function buildStoryPromptMessages(
     .filter((item): item is NonNullable<typeof item> => Boolean(item));
   const effectiveWorldBooks = mergeParticipantWorldBooks(worldBooks, participantCharacters.map((item) => item.id));
   const isEnsemble = participantCharacters.length > 1;
-  const historyMessages = history.map((message) => toHistoryMessage(message, contextExcludedTags));
+  const historyMessages = await prepareStoryHistory(history, contextExcludedTags, signal);
   const memConfig = loadMemoryConfig();
   const independent = storyMemory?.independent ?? sourceSession?.independentStory ?? false;
   const openingSnapshot = independent ? storyMemory?.openingRecentMemory ?? sourceSession?.openingRecentMemory : undefined;
@@ -567,9 +575,11 @@ export async function previewStoryPromptPayload(
   };
 }
 
-export function rebuildStorySessionRenderCache(characterId: string, sessionId: string, options?: { sessionFoldTags?: string }): StoryMessage[] {
-  const { regexSignature, parserVersion } = getStoryRenderSignature(characterId);
-  const { regexes, summaryTag } = resolveStoryConfigs(characterId);
+export async function rebuildStorySessionRenderCache(characterId: string, sessionId: string, options?: {
+  sessionFoldTags?: string; staleOnly?: boolean; cancelled?: () => boolean;
+}): Promise<StoryMessage[]> {
+  const { regexes, summaryTag, regexSignature } = resolveStoryConfigs(characterId);
+  const parserVersion = STORY_PARSER_VERSION;
   const effectiveFoldTags = options?.sessionFoldTags?.trim() || DEFAULT_STORY_FOLD_TAGS;
 
   const character = loadCharacters().find((c) => c.id === characterId);
@@ -577,7 +587,7 @@ export function rebuildStorySessionRenderCache(characterId: string, sessionId: s
   const userIdentity=sourceSession?.facingIdentity!==undefined?sourceSession.facingIdentity:resolveUserIdentity(characterId,"story");
   const macroEngine = new MacroEngine(character?.name ?? "", userIdentity?.name ?? "用户");
 
-  const rebuilt = loadStoryMessages(sessionId).map((message) => {
+  function render(message: StoryMessage): StoryMessage {
     if (message.role !== "assistant") {
       return {
         ...message,
@@ -599,7 +609,22 @@ export function rebuildStorySessionRenderCache(characterId: string, sessionId: s
       regexSignature,
       parserVersion,
     };
-  });
-  replaceStoryMessages(sessionId, rebuilt);
-  return rebuilt;
+  }
+
+  const messages = loadStoryMessages(sessionId);
+  // Refresh the visible tail first and yield between slices on the main thread.
+  let offset = messages.length;
+  while (offset > 0 && !options?.cancelled?.()) {
+    const start = performance.now();
+    const batch = [];
+    do {
+      const before = messages[--offset];
+      if (options?.staleOnly && (before.role !== "assistant" ||
+        (before.renderedContent != null && before.regexSignature === regexSignature && before.parserVersion === parserVersion))) continue;
+      batch.push({ offset, before, after: render(before) });
+    } while (offset > 0 && batch.length < 24 && performance.now() - start < 5);
+    if (batch.length) saveStoryRenderBatch(sessionId, batch);
+    if (offset > 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
+  }
+  return loadStoryMessages(sessionId);
 }

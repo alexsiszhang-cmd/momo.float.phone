@@ -1,7 +1,9 @@
 // lib/music-context.tsx — Global music playback state & <audio> management
 "use client";
 
-import { createContext, useContext, useState, useRef, useCallback, useEffect, useMemo, type ReactNode } from "react";
+import { getListeningRoom, leaveListeningRoom } from "./listen-together";
+import { appInstalled, subscribeApps } from "./optional-apps";
+import { useSyncExternalStore, createContext, useContext, useState, useRef, useCallback, useEffect, useMemo, type ReactNode } from "react";
 import type { MusicTrack } from "./music-storage";
 import { getAudioBlob, markTrackPlayed } from "./music-storage";
 import { findPlayableMatch, getNeteaseLyrics, getNeteaseLyricData, getNeteasePlayUrl, getNeteasePlayInfo, getNeteaseSongDetail } from "./music-service";
@@ -93,6 +95,7 @@ function persistQueue(q: MusicTrack[]): void {
 // ── Provider ──
 
 export function MusicProvider({ children }: { children: ReactNode }) {
+    const enabled = useSyncExternalStore(subscribeApps, () => appInstalled("music"), () => true);
     const audioRef = useRef<HTMLAudioElement | null>(null);
     const blobUrlRef = useRef<string | null>(null);
 
@@ -141,6 +144,16 @@ export function MusicProvider({ children }: { children: ReactNode }) {
 
     // Initialize audio element once
     useEffect(() => {
+        if (!enabled) {
+            const room = getListeningRoom();
+            if (room) leaveListeningRoom(room.sessionId);
+            setCurrentTrack(null);
+            setIsPlaying(false);
+            setCurrentTime(0);
+            setDuration(0);
+            setShowFullPlayer(false);
+            return;
+        }
         const audio = new Audio();
         audio.volume = 0.8;
         audioRef.current = audio;
@@ -167,11 +180,12 @@ export function MusicProvider({ children }: { children: ReactNode }) {
 
         return () => {
             audio.pause();
-            audio.src = "";
+            audioRef.current = null;
+            audio.removeAttribute("src");
             if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
         };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, []);
+    }, [enabled]);
 
     const handleTrackEnd = useCallback(() => {
         setCurrentTrack(prev => {
@@ -225,7 +239,7 @@ export function MusicProvider({ children }: { children: ReactNode }) {
         const online = track.id.startsWith("netease_");
         const source = online ? await getNeteasePlayUrl(parseInt(track.id.replace("netease_", ""), 10))
             : await getAudioBlob(track.id);
-        if (!source || canPlay?.() === false) return false;
+        if (audio !== audioRef.current || !source || canPlay?.() === false) return false;
 
         cleanupBlobUrl();
         audio.pause();
@@ -458,6 +472,7 @@ export function MusicProvider({ children }: { children: ReactNode }) {
     }, [playResolvedTrack, queue]);
 
     useEffect(() => {
+        if (!enabled) return;
         registerMusicControlBridge({
             getState: () => ({
                 currentTrack,
@@ -480,7 +495,7 @@ export function MusicProvider({ children }: { children: ReactNode }) {
         });
         return () => registerMusicControlBridge(null);
     }, [
-        currentTrack, isPlaying, currentTime, duration, playMode, queue, volume,
+        enabled, currentTrack, isPlaying, currentTime, duration, playMode, queue, volume,
         playResolvedTrack, playByQuery, addToQueue, pause, resume, stop, next, prev, setPlayMode,
     ]);
 
@@ -500,8 +515,8 @@ export function MusicProvider({ children }: { children: ReactNode }) {
     }), [controlsValue, currentTime]);
 
     return (
-        <MusicControlsContext.Provider value={controlsValue}>
-            <MusicContext.Provider value={value}>
+        <MusicControlsContext.Provider value={enabled ? controlsValue : null}>
+            <MusicContext.Provider value={enabled ? value : null}>
                 {children}
             </MusicContext.Provider>
         </MusicControlsContext.Provider>

@@ -1,5 +1,7 @@
 "use client";
 import { startActivity } from "@/lib/runtime-activity";
+import { watchStoryScroll } from "@/lib/story-reader-scroll";
+import { scheduleStreamPreview } from "@/lib/stream-preview-scheduler";
 import { createPreview, StreamPreview } from "../stream-preview-boundary";
 
 
@@ -83,6 +85,7 @@ import {
   getStorySessionOwnerKey,
   hydrateStoryStorage,
   loadStoryGroups,
+  getStoryGroupsRaw,
   loadStoryGlobalSettings,
   loadStoryMessages,
   mergeStoryBranchesIntoMain,
@@ -665,7 +668,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
   const [generatingSessionIds, setGeneratingSessionIds] = useState<ReadonlySet<string>>(() => new Set());
   const streamStore = useMemo(()=>createPreview<Record<string,string>>({}), []);
   const streamAccumulatorRef = useRef(new Map<string, string>());
-  const streamPaintFrameRef = useRef(new Map<string, number>());
+  const streamPaintCancelRef = useRef(new Map<string, () => void>());
   // 抽屉滑动手势用 ref 而不是 state：手指按住时 touchmove 每帧都在触发，
   // 逐帧 setState 会让整个剧情页以事件频率重渲染（iOS 上拉到顶/底按住不动时
   // 表现为持续的重排/闪烁）
@@ -727,14 +730,16 @@ export function StoryApp({ onClose }: StoryAppProps) {
     [characters, activeCharacterId]
   );
   const sessions = loadStorySessions();
-  const storyGroups: StoryGroup[] = loadStoryGroups();
+  // Keep the active group stable so unrelated renders do not reload floating chat history.
+  const groupsRaw = getStoryGroupsRaw();
+  const storyGroups: StoryGroup[] = useMemo(() => loadStoryGroups(groupsRaw), [groupsRaw]);
   const activeGroup = storyGroups.find((group) => group.id === activeGroupId) || null;
   const activeGroupCharacters = activeGroup
     ? activeGroup.characterIds.map((id) => characters.find((character) => character.id === id)).filter(Boolean) as typeof characters
     : [];
   const activeOwnerType: StoryOwnerType = activeGroup ? "group" : "single";
   const activeOwnerId = activeGroup?.id || activeCharacterId;
-  const ownerSessions = activeOwnerId ? loadStorySessionsForOwner(activeOwnerType, activeOwnerId) : [];
+  const ownerSessions = activeOwnerId ? loadStorySessionsForOwner(activeOwnerType, activeOwnerId, sessions) : [];
   const ownerMainSession = ownerSessions.find((session) => (session.branchId || "main") === "main") || ownerSessions[0] || null;
   const currentSession = useMemo(
     () => sessions.find((session) => session.id === activeSessionId) || null,
@@ -830,21 +835,30 @@ export function StoryApp({ onClose }: StoryAppProps) {
     });
   }, []);
 
-  const appendStoryStreamDelta = useCallback((sessionId: string, delta: string) => {
-    streamAccumulatorRef.current.set(sessionId, (streamAccumulatorRef.current.get(sessionId) || "") + delta);
-    if (streamPaintFrameRef.current.has(sessionId)) return;
-    const frame = window.requestAnimationFrame(() => {
-      streamPaintFrameRef.current.delete(sessionId);
-      const nextText = stripStoryIllustrationBlock(streamAccumulatorRef.current.get(sessionId) || "");
-      streamStore.publish({...streamStore.read(), [sessionId]: nextText});
+  const manualScrollRef = useRef(false);
+  const queueStoryPaint = useCallback((sessionId: string) => {
+    if (manualScrollRef.current && sessionId === activeSessionIdRef.current) return;
+    if (streamPaintCancelRef.current.has(sessionId)) return;
+    const cancel = scheduleStreamPreview(() => {
+      streamPaintCancelRef.current.delete(sessionId);
+      if (manualScrollRef.current && sessionId === activeSessionIdRef.current) return;
+      const raw = streamAccumulatorRef.current.get(sessionId);
+      if (!raw) return;
+      const nextText = stripStoryIllustrationBlock(raw);
+      const current = streamStore.read();
+      if (current[sessionId] !== nextText) streamStore.publish({ ...current, [sessionId]: nextText });
     });
-    streamPaintFrameRef.current.set(sessionId, frame);
+    streamPaintCancelRef.current.set(sessionId, cancel);
   }, [streamStore]);
 
+  const appendStoryStreamDelta = useCallback((sessionId: string, delta: string) => {
+    streamAccumulatorRef.current.set(sessionId, (streamAccumulatorRef.current.get(sessionId) || "") + delta);
+    queueStoryPaint(sessionId);
+  }, [queueStoryPaint]);
+
   const clearStoryStream = useCallback((sessionId: string) => {
-    const frame = streamPaintFrameRef.current.get(sessionId);
-    if (frame) window.cancelAnimationFrame(frame);
-    streamPaintFrameRef.current.delete(sessionId);
+    streamPaintCancelRef.current.get(sessionId)?.();
+    streamPaintCancelRef.current.delete(sessionId);
     streamAccumulatorRef.current.delete(sessionId);
     const next = {...streamStore.read()};
     delete next[sessionId];
@@ -868,8 +882,8 @@ export function StoryApp({ onClose }: StoryAppProps) {
       voiceRequestIdRef.current += 1;
       voicePlaybackRef.current?.abort();
       if (voiceNoticeTimerRef.current) clearTimeout(voiceNoticeTimerRef.current);
-      for (const frame of streamPaintFrameRef.current.values()) window.cancelAnimationFrame(frame);
-      streamPaintFrameRef.current.clear();
+      for (const cancel of streamPaintCancelRef.current.values()) cancel();
+      streamPaintCancelRef.current.clear();
       if (activeSessionIdRef.current) {
         cancelStoryGenerationRun(activeSessionIdRef.current);
       }
@@ -1025,7 +1039,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
   // 高度自适应改由纯 CSS 镜像（.story-grow-wrap::after）完成，打字零 JS 干预。
   const editingDraftRef = useRef("");
   const scrollStoryToBottom = useCallback(() => {
-    if (editingMessageIdRef.current) return; // 段落编辑期间任何路径都不允许自动贴底
+    if (manualScrollRef.current || editingMessageIdRef.current) return;
     const node = scrollRef.current;
     if (!node) return;
     // 已经贴底（或 iOS 橡皮筋回弹超出底部）时不再强写 scrollTop：
@@ -1038,6 +1052,27 @@ export function StoryApp({ onClose }: StoryAppProps) {
     node.style.scrollBehavior = prevBehavior;
   }, []);
 
+  useLayoutEffect(() => {
+    const node = scrollRef.current;
+    if (!node || !activeSessionId) return;
+    const flush = () => {
+      if (streamAccumulatorRef.current.has(activeSessionId)) queueStoryPaint(activeSessionId);
+    };
+    flush();
+    const cleanup = watchStoryScroll(node, () => {
+      manualScrollRef.current = true;
+      setAutoReading(false);
+    }, () => {
+      manualScrollRef.current = false;
+      flush();
+      if (autoBottomLockRef.current) scrollStoryToBottom();
+    });
+    return () => {
+      manualScrollRef.current = false;
+      cleanup();
+    };
+  }, [activeSessionId, settingsOpen, queueStoryPaint, scrollStoryToBottom]);
+
   // Keep the reader at the latest story entry on entry/session switch/message append.
   const prevMsgCountRef = useRef(0);
   const prevScrollSessionRef = useRef("");
@@ -1045,10 +1080,18 @@ export function StoryApp({ onClose }: StoryAppProps) {
     const node = scrollRef.current;
     if (!node) return;
     const sessionChanged = prevScrollSessionRef.current !== activeSessionId;
-    const shouldStickToBottom = sessionChanged || (autoBottomLockRef.current && messages.length > prevMsgCountRef.current);
+    const previousCount = prevMsgCountRef.current;
+    const added = messages.length - previousCount;
     prevScrollSessionRef.current = activeSessionId;
     prevMsgCountRef.current = messages.length;
-    if (!shouldStickToBottom || loadMoreRestoreRef.current) return;
+    if (loadMoreRestoreRef.current || (!sessionChanged && added <= 0)) return;
+    if (!sessionChanged && (manualScrollRef.current || !autoBottomLockRef.current)) {
+      // While reading above the tail, don't evict the first visible paragraph
+      // when the reply replaces the generating bubble. Keeping scrollTop alone
+      // would still advance the text by one row without browser scroll anchoring.
+      setVisibleMessageCount(count => Math.max(count, Math.min(previousCount, count) + added));
+      return;
+    }
     autoBottomLockRef.current = true;
     scrollStoryToBottom();
   }, [messages.length, activeSessionId, scrollStoryToBottom]);
@@ -1061,7 +1104,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
     const observer = new ResizeObserver(() => {
       if (performance.now() < foldToggleSuppressUntilRef.current) return;
       if (editingMessageIdRef.current) return; // 编辑中不自动贴底
-      if (!autoBottomLockRef.current) return;
+      if (manualScrollRef.current || !autoBottomLockRef.current) return;
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(()=>{ if (autoBottomLockRef.current && !editingMessageIdRef.current) scrollStoryToBottom(); });
     });
@@ -1300,7 +1343,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
     }
     const { regexSignature, parserVersion } = signature;
     const hasStaleMessage = activeAssistantMessages.some((message) => (
-      !message.renderedContent
+      message.renderedContent == null
       || message.regexSignature !== regexSignature
       || message.parserVersion !== parserVersion
     ));
@@ -1314,11 +1357,13 @@ export function StoryApp({ onClose }: StoryAppProps) {
     let timeoutId: number | null = null;
     let idleId: number | null = null;
 
-    const runRefresh = () => {
+    const runRefresh = async () => {
       if (cancelled) return;
       let rebuilt: StoryMessage[];
       try {
-        rebuilt = rebuildStorySessionRenderCache(activeCharacterId, currentSession.id, { sessionFoldTags: currentSession.foldTags });
+        rebuilt = await rebuildStorySessionRenderCache(activeCharacterId, currentSession.id, {
+          sessionFoldTags: currentSession.foldTags, staleOnly: true, cancelled: () => cancelled,
+        });
       } catch {
         if (cacheRefreshKeyRef.current === refreshKey) cacheRefreshKeyRef.current = null;
         return;
@@ -2429,9 +2474,13 @@ export function StoryApp({ onClose }: StoryAppProps) {
             setSettingsOpen(false);
             setCssModalOpen(true);
           }}
-          onRebuildCache={() => {
+          onRebuildCache={async () => {
+            const cancelled = () => !mountedRef.current || activeSessionIdRef.current !== currentSession.id;
             try {
-              const rebuilt = rebuildStorySessionRenderCache(activeCharacterId, currentSession.id, { sessionFoldTags: currentSession.foldTags });
+              const rebuilt = await rebuildStorySessionRenderCache(activeCharacterId, currentSession.id, {
+                sessionFoldTags: currentSession.foldTags, cancelled,
+              });
+              if (cancelled()) return;
               setMessages(rebuilt);
               setStorageVersion((value) => value + 1);
               alert(`缓存重建完成，${rebuilt.length} 条消息已更新`);
@@ -2508,7 +2557,8 @@ export function StoryApp({ onClose }: StoryAppProps) {
             stageScrollMemoRef.current = node.scrollTop; // 持续记录，供设置页返回时恢复
             if (performance.now() < foldToggleSuppressUntilRef.current) return;
             const distanceFromBottom = node.scrollHeight - node.scrollTop - node.clientHeight;
-            autoBottomLockRef.current = distanceFromBottom <= 12;
+            // Even a short intentional drag should release the reader.
+            autoBottomLockRef.current = distanceFromBottom <= (manualScrollRef.current ? 1 : 12);
           }}
         >
           <div className={`story-stage-inner${storyStageAppearanceClass(uiPrefs)}`}>

@@ -1,4 +1,5 @@
 "use client";
+import { OptionalApps } from "../optional-apps";
 import { ExtensionPermissions } from "../floating-extensions";
 
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -1172,10 +1173,11 @@ export function AppMarketApp({ onClose, onOpenCustomApp, onInstallToDesktop, onN
 
         {tab === "installed" ? (
           <>
+            <OptionalApps />
             {apps.length === 0 ? (
               <div className="app-market-empty">
                 <HardDrive size={26} />
-                <p>还没有安装应用，去发现页逛逛吧</p>
+                <p>还没有安装第三方应用</p>
               </div>
             ) : (
               <section className="app-market-section">

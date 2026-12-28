@@ -62,7 +62,7 @@ export function saveChatAltAccounts(accounts: ChatAltAccount[]): void {
     window.dispatchEvent(new CustomEvent(CHAT_ALT_ACCOUNTS_UPDATED_EVENT));
 }
 
-export function createChatAltAccount(input: Pick<ChatAltAccount, "userIdentityId" | "nickname" | "gender" | "age" | "signature">): ChatAltAccount {
+export function createChatAltAccount(input: Pick<ChatAltAccount, "userIdentityId" | "nickname" | "gender" | "age" | "signature" | "avatarUrl">): ChatAltAccount {
     const now = new Date().toISOString();
     const account: ChatAltAccount = {
         id: `chat-alt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -71,6 +71,7 @@ export function createChatAltAccount(input: Pick<ChatAltAccount, "userIdentityId
         gender: input.gender.trim(),
         age: input.age.trim(),
         signature: input.signature.trim(),
+        avatarUrl: input.avatarUrl,
         friendCharacterIds: [],
         createdAt: now,
         updatedAt: now,

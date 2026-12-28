@@ -3,6 +3,7 @@
 // Provides async persistence behind the synchronous in-memory cache in chat-storage.ts.
 
 import Dexie from "dexie";
+import { readStoragePages } from "./read-storage-pages";
 import type { ChatMessage, ChatSession, ChatContact } from "./chat-storage";
 
 // ── Database Schema ──────────────────────────────
@@ -79,7 +80,7 @@ export async function initChatDb(): Promise<{
 
         if (indexedDbHasData) {
             const [messages, sessions, contacts] = await Promise.all([
-                chatDb.messages.toArray(),
+                readStoragePages(chatDb.messages, row => row.id, 512),
                 chatDb.sessions.toArray(),
                 chatDb.contacts.toArray(),
             ]);
@@ -156,7 +157,7 @@ async function loadFromIndexedDbWithRetries(): Promise<{
     for (let attempt = 0; attempt < 3; attempt++) {
         try {
             const [messages, sessions, contacts] = await Promise.all([
-                chatDb.messages.toArray(),
+                readStoragePages(chatDb.messages, row => row.id, 512),
                 chatDb.sessions.toArray(),
                 chatDb.contacts.toArray(),
             ]);

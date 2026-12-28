@@ -12,7 +12,7 @@ function load(file, deps, suffix = "", globals = {}) {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
   }).outputText;
   vm.runInNewContext(code, { module, exports: module.exports, require: name => deps[name] || empty,
-    console, Date, Error, setTimeout, clearTimeout, fetch: noApi, ...globals });
+    console, Date, Error, performance, setTimeout, clearTimeout, fetch: noApi, ...globals });
   return module.exports;
 }
 
@@ -52,6 +52,11 @@ async function main() {
       sendLLMStreamRequest: async (_api, _preset, messages, _regex, _macro, _options, handlers) => { requests.push(messages); handlers.onDelta(reply); return { content: reply }; } },
   }, "\nexport const testLegacyFormat = STORY_VOICE_FORMAT_PROMPT;");
   const options = { globalSettings: { timeAware: false }, storyMemory: { independent: true } };
+  const longHistory = Array.from({length:521}, (_,i)=>({
+    id:String(i),sessionId:"long",role:"assistant",rawContent:"第"+i+"行<hidden>略</hidden>",createdAt:"2026-01-01T00:00:00Z",
+  }));
+  const longPreview = await engine.previewStoryPromptPayload("a",longHistory,{...options,sessionContextExcludedTags:"hidden"});
+  assert.deepEqual(Array.from(longPreview.messages.filter(m=>m.role==="assistant"), m=>m.content),longHistory.map((_,i)=>"第"+i+"行"));
   const preview = settings => engine.previewStoryPromptPayload("a", [], { ...options, settings });
   const format = result => result.messages.at(-1).content;
   assert.equal(format(await preview({})), engine.testLegacyFormat);
@@ -104,7 +109,7 @@ async function main() {
   imageRecognition=false;const beforeNoVision=requests.length;
   await assert.rejects(engine.generateStoryCompletion("a",[old],options),/开启识图/);assert.equal(requests.length,beforeNoVision);imageRecognition=true;
 
-  const facingFormats=load("lib/facing-reply-format.ts",{"./call-action-text":load("lib/call-action-text.ts",{})});
+  const facingFormats=load("lib/facing-reply-format.ts",{"./facing-safe-text":load("lib/facing-safe-text.ts",{}),"./call-action-text":load("lib/call-action-text.ts",{})});
   const facingStorage=load("lib/facing-storage.ts",{"./facing-reply-format":facingFormats,"./memory-source-deletions":{isNativeMemorySourceDeleted:()=>false}}),facingRequests=[];
   const facing=load("lib/facing-engine.ts",{
     "./facing-reply-format":facingFormats,

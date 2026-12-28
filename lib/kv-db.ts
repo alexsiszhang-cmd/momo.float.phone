@@ -3,6 +3,7 @@
 // Replaces all localStorage usage to avoid the ~5-10MB quota limit.
 
 import Dexie from "dexie";
+import { readStoragePages } from "./read-storage-pages";
 
 class KvDatabase extends Dexie {
     entries!: Dexie.Table<{ key: string; value: string }, string>;
@@ -120,7 +121,7 @@ export function hydrateKvDb(): Promise<void> {
     if (_hydratePromise) return _hydratePromise;
     _hydratePromise = (async () => {
         // Load existing IDB data into cache
-        const all = await kvDb.entries.toArray();
+        const all = await readStoragePages(kvDb.entries, row => row.key, 32);
         for (const { key, value } of all) {
             if (!_cache.has(key)) _cache.set(key, value);
         }
