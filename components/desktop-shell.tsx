@@ -5,6 +5,7 @@ import { Component, memo, useCallback, useEffect, useInsertionEffect, useLayoutE
 
 import { updateStatusBarTone } from "@/lib/bg-tone";
 import { startDiaryEntryTimerService, stopDiaryEntryTimerService } from "@/lib/diary-entry-timer-service";
+import { startTwitterAgentService, stopTwitterAgentService } from "@/lib/twitter-agent-service";
 import { startFollowUpService, stopFollowUpService } from "@/lib/follow-up-service";
 import { startMomentsService, stopMomentsService } from "@/lib/moments-engine";
 import { bgTimerCleanup } from "@/lib/bg-timer";
@@ -48,6 +49,7 @@ import { getMixSession, MIX_SESSION_DELETED_EVENT } from "@/lib/mixology/storage
 import InterviewMagazineApp from "@/components/interview/interview-magazine-app";
 import { CoCreateApp } from "@/components/cocreate/cocreate-app";
 import { AppMarketApp } from "@/components/app-market/app-market-app";
+import { TwitterApp } from "@/components/twitter/twitter-app";
 import { CustomAppRunner } from "@/components/app-market/custom-app-runner";
 import { CustomAppForegroundBoundary } from "@/components/app-market/custom-app-failure";
 import { hydrateKvDb, kvGet, kvSet, kvRemove, kvKeysWithPrefix } from "@/lib/kv-db";
@@ -1816,6 +1818,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
       startFollowUpService();
       startMomentsService();
       startDiaryEntryTimerService();
+      startTwitterAgentService();
       const stopWeixinCloudRealtimeSync = startWeixinCloudRealtimeSync();
       servicesStarted = true;
       cleanupWeixinCloudRealtimeSync = stopWeixinCloudRealtimeSync;
@@ -1834,6 +1837,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
         stopFollowUpService();
         stopMomentsService();
         stopDiaryEntryTimerService();
+        stopTwitterAgentService();
       }
       bgTimerCleanup();
     };
@@ -4241,6 +4245,10 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
 
     if (activeApp === "cocreate") {
       return <CoCreateApp onClose={() => setActiveApp(null)} onNotice={setNotice} />;
+    }
+
+    if (activeApp === "twitter") {
+      return <TwitterApp onClose={() => setActiveApp(null)} />;
     }
 
     return activeApp in ICONS
