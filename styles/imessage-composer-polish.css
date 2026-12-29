@@ -3,16 +3,23 @@
   stroke-width: 1.15;
 }
 
-/* 占位符与主题标签：去除过度透明的 color-mix，保持高保真清晰灰度 */
-.chat-room-wrapper[data-imessage-private] .imessage-composer-subject-label {
+/* 占位符、主题标签与输入文字：经典与玻璃模式下均统一步调，保持高保真清晰色调一致 */
+.chat-room-wrapper[data-imessage-private] .imessage-composer-subject-label,
+.chat-room-wrapper[data-imessage-private] .chat-input-textarea::placeholder,
+.chat-room-wrapper[data-imessage-private] .chat-input-textarea {
   color: #55555a !important;
+  text-shadow: none !important;
+}
+.chat-room-wrapper[data-imessage-private] .imessage-composer-subject-label {
   font-weight: 500 !important;
 }
-.chat-room-wrapper[data-imessage-private] .chat-input-textarea::placeholder {
-  color: #78787d !important;
-}
-.chat-room-wrapper[data-imessage-private] .chat-input-textarea {
-  color: #111111 !important;
+
+/* 深色模式与深色壁纸下（经典模式 + 玻璃模式）：输入文字、主题、占位符统一保持一致高保真浅灰白颜色 */
+.chat-room-wrapper[data-imessage-private]:is([data-chat-dark], [data-dark-wallpaper]) .imessage-composer-subject-label,
+.chat-room-wrapper[data-imessage-private]:is([data-chat-dark], [data-dark-wallpaper]) .chat-input-textarea::placeholder,
+.chat-room-wrapper[data-imessage-private]:is([data-chat-dark], [data-dark-wallpaper]) .chat-input-textarea {
+  color: rgba(255, 255, 255, 0.75) !important;
+  text-shadow: none !important;
 }
 
 .chat-room-wrapper[data-imessage-private]:is([data-beauty-preset="classic"],[data-beauty-preset="glass"]) .chat-voice-message-btn svg {
@@ -148,16 +155,11 @@
   color: #55555a !important;
 }
 
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles]):not([data-chat-dark]) .imessage-composer-subject-label,
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles]):not([data-chat-dark]) .chat-input-textarea::placeholder,
 .chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles]):not([data-chat-dark]) .chat-input-textarea {
-  color: #111111 !important;
-}
-
-.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles]):not([data-chat-dark]) .imessage-composer-subject-label {
   color: #55555a !important;
-}
-
-.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles]):not([data-chat-dark]) .chat-input-textarea::placeholder {
-  color: #78787d !important;
+  text-shadow: none !important;
 }
 
 .chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles]):not([data-chat-dark]) .imessage-composer-subject::after {
@@ -197,13 +199,11 @@
   color: rgba(255, 255, 255, 0.75) !important;
 }
 
-.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles])[data-chat-dark] .chat-input-textarea {
-  color: #f5f5f7 !important;
-}
-
 .chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles])[data-chat-dark] .imessage-composer-subject-label,
-.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles])[data-chat-dark] .chat-input-textarea::placeholder {
-  color: rgba(255, 255, 255, 0.65) !important;
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles])[data-chat-dark] .chat-input-textarea::placeholder,
+.chat-room-wrapper[data-imessage-private]:not([data-glass-bubbles])[data-chat-dark] .chat-input-textarea {
+  color: rgba(255, 255, 255, 0.75) !important;
+  text-shadow: none !important;
 }
 
 /* ── 核心修复 4：主题栏表情与贴纸双入口隐形暗门（视觉完全隐藏，保留占位与点击暗门，内部面板不隐藏） ── */
