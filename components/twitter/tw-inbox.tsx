@@ -4,12 +4,7 @@ import { AtSign, Heart, MessageCircle, Quote, Repeat2, UserRound } from "lucide-
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUp, ChevronLeft, ImagePlus } from "lucide-react";
 import { SessionCustomCSS } from "@/components/ui/session-custom-css";
-import { loadChatBackgroundUrl } from "@/lib/chat-background";
-import { buildBubbleCss } from "@/lib/chat-bubble-theme";
-import { getChatPrefs } from "@/lib/chat-prefs";
 import { loadChatSessions } from "@/lib/chat-storage";
-import { chatBubbleCSS } from "@/lib/nine-patch";
-import "@/components/chat/chat-classic.css";
 import { twitterDb as db } from "@/lib/twitter-db";
 import { markRead, sendDm, thread } from "@/lib/twitter-dm";
 import { loadNotices } from "@/lib/twitter-notifications";
@@ -83,7 +78,6 @@ export function ChatPage({ id }: { id: string }) {
     const me = accounts.user.id;
     const [text, setText] = useState("");
     const [failed, setFailed] = useState("");
-    const [wallpaper, setWallpaper] = useState<string | null>(null);
     const body = useRef<HTMLDivElement>(null);
     const { data, error, retry } = useLive(async () => {
         const other = await db.accounts.get(id);
@@ -93,15 +87,8 @@ export function ChatPage({ id }: { id: string }) {
     useEffect(() => { void markRead(me, id); }, [me, id, count]);
     useEffect(() => { body.current?.scrollTo({ top: body.current.scrollHeight }); }, [count]);
 
-    // 和这个角色的聊天室共用美化：气泡预设、点九气泡、自定义 CSS、聊天背景
     const characterId = data?.other?.characterId;
     const session = useMemo(() => characterId ? loadChatSessions().find(s => !s.isGroup && s.contactId === characterId) : undefined, [characterId]);
-    useEffect(() => {
-        let gone = false;
-        setWallpaper(null);
-        if (session?.backgroundImage) void loadChatBackgroundUrl(session.backgroundImage).then(url => { if (!gone) setWallpaper(url); });
-        return () => { gone = true; };
-    }, [session?.backgroundImage]);
 
     const send = (image?: Blob) => sendDm(me, id, image ? "" : text, Date.now(), image).then(
         () => { if (!image) setText(""); setFailed(""); },
@@ -116,13 +103,8 @@ export function ChatPage({ id }: { id: string }) {
     if (!data) return <><PageHeader onBack={back} title="私信" /><Skeleton /></>;
     const other = data.other;
     if (!other) return <><PageHeader onBack={back} title="私信" /><Empty title="账号不存在" text="它可能属于另一个世界。" /></>;
-    const bubbleCSS = session ? buildBubbleCss(getChatPrefs(session.id), `.session-${session.id}`) : "";
     return (
-        <div className={`${session ? `session-${session.id} ` : ""}chat-room-wrapper chat-classic page-shell tw-dm`}
-            style={wallpaper ? { backgroundImage: `url("${wallpaper}")`, backgroundSize: "cover", backgroundPosition: "center" } : undefined}
-            {...(wallpaper ? { "data-has-bg-image": "" } : {})}>
-            {bubbleCSS && <style dangerouslySetInnerHTML={{ __html: bubbleCSS }} />}
-            <style dangerouslySetInnerHTML={{ __html: chatBubbleCSS() }} />
+        <div className={`${session ? `session-${session.id} ` : ""}chat-room-wrapper chat-classic page-shell tw-dm`}>
             {session?.customCSS && <SessionCustomCSS css={session.customCSS} scope={`.session-${session.id}`} />}
             <header className="page-header" data-ui="header">
                 <div className="page-header-safe-area" />
