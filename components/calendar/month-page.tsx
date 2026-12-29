@@ -6,6 +6,8 @@ import type { CalendarScheduleItem } from "@/lib/calendar-types";
 import type { MenstrualDayState } from "@/lib/menstrual-storage";
 import { formatIsoDate } from "@/lib/calendar-utils";
 import { getLunarInfoByIso } from "@/lib/lunar";
+import { getChinaCalendarMark } from "@/lib/calendar-china";
+import { ChinaCalendarBadge } from "./china-mark";
 
 const MONTH_CN = ["一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月"];
 const WEEKDAY_CN = ["日", "一", "二", "三", "四", "五", "六"];
@@ -62,7 +64,7 @@ export function CalendarMonthPage({
   todayIso,
   itemsByDate,
   cycleMap,
-  ownerStrip,
+  ownerStrip,labels,
   onPickDay,
   onClose,
   onOpenTheme,
@@ -70,7 +72,7 @@ export function CalendarMonthPage({
   todayIso: string;
   itemsByDate: Map<string, CalendarScheduleItem[]>;
   cycleMap: Map<string, MenstrualDayState> | null;
-  ownerStrip: ReactNode;
+  ownerStrip: ReactNode; labels?:(day:string)=>string[];
   onPickDay: (iso: string) => void;
   onClose: () => void;
   onOpenTheme: () => void;
@@ -153,6 +155,8 @@ export function CalendarMonthPage({
               <div key={wi} className="calendar-month-week">
                 {week.map(cell => {
                   const items = itemsByDate.get(cell.iso);
+                  const mark = getChinaCalendarMark(cell.iso);
+                  const events=labels?.(cell.iso);
                   const cycle = cycleMap?.get(cell.iso) ?? null;
                   return (
                     <button
@@ -161,11 +165,13 @@ export function CalendarMonthPage({
                       className="calendar-month-cell"
                       data-today={cell.iso === todayIso ? "true" : undefined}
                       style={{ gridColumnStart: cell.weekday + 1 }}
-                      aria-label={`${block.month + 1}月${cell.day}日${items?.length ? `，${items.length}个日程` : ""}`}
+                      title={[...(events??[]),mark.description].filter(Boolean).join(" · ")}
+                      aria-label={[`${block.month + 1}月${cell.day}日`, mark.description, items?.length && `${items.length}个日程`].filter(Boolean).join("，")}
                       onClick={() => onPickDay(cell.iso)}
                     >
                       <span className="calendar-month-num">{cell.day}</span>
-                      <span className={`calendar-month-lunar${cell.lunarFirst ? " is-first" : ""}`}>{cell.lunarLabel}</span>
+                      <span className={`calendar-month-lunar${cell.lunarFirst ? " is-first" : ""}`}>{(events ? events[0]?.slice(0,5) : mark.label) || cell.lunarLabel}</span>
+                      <ChinaCalendarBadge badge={mark.badge} />
                       <span className="calendar-month-dots" aria-hidden="true">
                         {cycle ? <i className="calendar-cycle-dot" data-type={cycle.type} /> : null}
                         {items && items.length > 0 ? <i className="calendar-event-dot" data-color={items[0].colorKey} /> : null}

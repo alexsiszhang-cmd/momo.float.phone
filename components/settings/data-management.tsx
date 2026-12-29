@@ -24,6 +24,10 @@ import {
   UsersRound,
   type LucideIcon,
 } from "lucide-react";
+import {AvBackupPanel} from "./av-backup-panel";
+import {allAv,AV_SOURCES} from "@/lib/av-backup";
+import { ImageBackupPanel } from "./image-backup-panel";
+import { DEFAULT_IMAGE_SELECTION, type ImageBackupSelection } from "@/lib/image-backup";
 import { DATA_MODULES, getLightModuleIds } from "@/lib/data-management/modules";
 import { BINDING_ACCENTS, CONTENT_APP_ACCENTS } from "@/lib/ui-accent-colors";
 import { Select, Toggle } from "@/components/ui/form";
@@ -43,6 +47,7 @@ import {
   clearModules,
   createBackupBlob,
   downloadBackupBlob,
+  backupFilename,
   formatBytes,
   importBackupBlob,
   inspectData,
@@ -64,6 +69,7 @@ import { isAndroidBrowser, isIOSBrowser } from "@/lib/download-utils";
 import type { BackupManifest, DataModuleId, DataSnapshot, ImportResult, ModuleStats } from "@/lib/data-management/types";
 
 type PendingImport = {
+  avOnly:boolean;
   file: File;
   manifest: BackupManifest;
 };
@@ -77,10 +83,9 @@ type PendingCloudRestore = {
   item: CloudBackupListItem;
 };
 
-type DynamicImageRange = "all" | "7d" | "3d";
 
 type ConfirmRequest =
-  | { type: "export"; moduleIds: DataModuleId[]; labels: string; dynamicImageDays?: 3 | 7 }
+  | { type: "export"; moduleIds: DataModuleId[]; labels: string; images?: ImageBackupSelection }
   | { type: "import"; moduleIds: DataModuleId[]; labels: string; overwrite: boolean }
   | { type: "clear"; moduleIds: DataModuleId[]; labels: string }
   | { type: "media-maintenance" }
@@ -99,6 +104,7 @@ const MODULE_ICONS: Record<DataModuleId, LucideIcon> = {
   desktop: Palette,
   memory: Brain,
   social: UsersRound,
+  favorites: Archive,
   apps: Smartphone,
   resource_hub: Store,
   creative: Sparkles,
@@ -112,6 +118,7 @@ const MODULE_ACCENTS: Record<DataModuleId, string> = {
   desktop: BINDING_ACCENTS.voice,
   memory: BINDING_ACCENTS.memory,
   social: CONTENT_APP_ACCENTS.moments,
+  favorites: CONTENT_APP_ACCENTS.chat,
   apps: CONTENT_APP_ACCENTS.calendar,
   resource_hub: CONTENT_APP_ACCENTS.shopping,
   creative: CONTENT_APP_ACCENTS.story,
@@ -283,17 +290,22 @@ function buildRestartMessage(summary: string): string {
 export function DataManagement({ onNotice }: DataManagementProps) {
   const [snapshot, setSnapshot] = useState<DataSnapshot | null>(null);
   const [selectedExportModules, setSelectedExportModules] = useState<DataModuleId[]>(ALL_MODULE_IDS);
-  const [dynamicImageRange, setDynamicImageRange] = useState<DynamicImageRange>("all");
+  const [av,setAv]=useState(allAv),[attachAv,setAttachAv]=useState(false);
+  const [imageSelection, setImageSelection] = useState<ImageBackupSelection>(DEFAULT_IMAGE_SELECTION);
+  const [attachImages, setAttachImages] = useState(false);
   const [selectedImportModules, setSelectedImportModules] = useState<DataModuleId[]>([]);
   const [selectedClearModules, setSelectedClearModules] = useState<DataModuleId[]>([]);
   const [pendingImport, setPendingImport] = useState<PendingImport | null>(null);
   const [pendingExport, setPendingExport] = useState<PendingExport | null>(null);
+  const savingAttempt = useRef(0);
+  const [saveNotice, setSaveNotice] = useState("");
   const [exportSaving, setExportSaving] = useState(false);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const [restartNotice, setRestartNotice] = useState<RestartNotice | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [persisted, setPersisted] = useState<boolean | null>(null);
   const [persistSupported, setPersistSupported] = useState(false);
+  const avInput=useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [cloudConfig, setCloudConfig] = useState<CloudBackupConfig>(DEFAULT_CLOUD_BACKUP_CONFIG);
@@ -330,8 +342,13 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     setCloudBackingUp(true);
     try {
       saveCloudBackupConfig(cloudConfig);
-      // Cloud uploads are chunked → large media is fine; always back up in full (incl. images).
-      const result = await runCloudBackup(cloudConfig, { force: true, excludeMedia: false, onProgress: setCloudProgress });
+      setShowRestore(false);
+      const result = await runCloudBackup(cloudConfig, {
+        force: true,
+        moduleIds: cloudConfig.content === "custom" ? cloudConfig.selectedModules ?? [] : undefined,
+        excludeMedia: cloudConfig.content === "regular",
+        onProgress: setCloudProgress,
+      });
       setCloudState(loadCloudBackupState());
       if (result.status === "anomaly") {
         onNotice?.("数据明显变小，已存为待复核备份并保留之前的备份。");
@@ -414,7 +431,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     () => pendingImport?.manifest.modules.map((module) => ({
       id: module.id,
       label: module.label,
-      meta: `${module.records} 项 · ${formatBytes(module.bytes)}`,
+      meta: pendingImport.manifest.origin==="special"?"自动匹配":`${module.records} 项 · ${formatBytes(module.bytes)}`,
     })) ?? [],
     [pendingImport],
   );
@@ -424,20 +441,21 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     setPersisted(nextSnapshot.storage?.persisted ?? null);
   };
 
+  const initialNotice = useRef(onNotice);
   useEffect(() => {
     setPersistSupported(typeof navigator !== "undefined" && Boolean(navigator.storage?.persist));
     void reloadStats().catch((error) => {
-      onNotice?.("读取数据统计失败。");
+      initialNotice.current?.("读取数据统计失败。");
       console.warn("[DataManagement] inspect failed:", error);
     });
-  }, [onNotice]);
+  }, []);
 
-  const runAction = async (label: string, action: () => Promise<string | void>) => {
+  const runAction = async (label: string, action: () => Promise<string | void>, refresh = true) => {
     setBusy(label);
     try {
       const message = await action();
       if (message) onNotice?.(message);
-      await reloadStats();
+      if (refresh) await reloadStats();
     } catch (error) {
       onNotice?.(error instanceof Error ? error.message : "操作失败，请稍后再试。");
       console.warn("[DataManagement] action failed:", error);
@@ -452,59 +470,71 @@ export function DataManagement({ onNotice }: DataManagementProps) {
       return;
     }
     const labels = moduleIds.map(moduleLabel).join("、");
-    const dynamicImageDays = cloudConfig.excludeMedia
-      ? undefined
-      : dynamicImageRange === "3d" ? 3 : dynamicImageRange === "7d" ? 7 : undefined;
-    setConfirmRequest({ type: "export", moduleIds, labels, dynamicImageDays });
+    if (attachImages && !imageSelection.modules.length) { onNotice?.("请至少选择一个图片专项模块。"); return; }
+    setConfirmRequest({ type: "export", moduleIds, labels, images:attachImages ? imageSelection : undefined });
   };
 
-  const executeExport = (moduleIds: DataModuleId[], dynamicImageDays?: 3 | 7) => runAction("导出中", async () => {
+  const executeExport = (moduleIds: DataModuleId[], images?: ImageBackupSelection) => runAction("导出中", async () => {
     // 本地文件带上云服务连接信息：恢复后云备份直接是通的，不用再走一遍部署
     const { blob, manifest, warnings } = await createBackupBlob(moduleIds, {
-      excludeMedia: cloudConfig.excludeMedia,
-      dynamicImageDays,
+      separateAv:true, avPackage:attachAv?av:undefined,
+      separateContentImages: true,
+      imagePackage: images,
       includeCloudCredentials: true,
     });
-    const note = manifest.mediaExcluded
-      ? "（不含图片/多媒体）"
-      : manifest.dynamicImageDays
-        ? `（动态图片仅最近${manifest.dynamicImageDays}天，头像与主题资源完整）`
-        : "";
+    const note = manifest.imagePackage ? "（含所选图片专项，常驻资源完整）" : "（内容图片另存，常驻资源完整）";
     // 导出侧不静默：数据库打不开 / 关键模块 0 记录必须当面告知，
     // 否则用户会带着一个"看起来成功、实际缺整库"的备份走（用户实报踩坑）
     const warnNote = warnings.length > 0 ? `⚠️ ${warnings.join("；")}` : "";
     if (isIOSBrowser() || isAndroidBrowser()) {
+      setSaveNotice("");
       setPendingExport({ blob, manifest });
       return `备份文件已生成：${manifest.modules.length} 个模块，${formatBytes(manifest.totalBytes)}${note}。请点“保存备份文件”。${warnNote}`;
     }
     await downloadBackupBlob(blob, manifest, { disableNativeShare: true });
     return `已导出 ${manifest.modules.length} 个模块，${formatBytes(manifest.totalBytes)}${note}。${warnNote}`;
-  });
+  }, false);
 
-  const savePendingExport = async () => {
+  const savePendingExport = async (fallback = false) => {
     if (!pendingExport || exportSaving) return;
     setExportSaving(true);
-    try {
-      const useNativeShare = isIOSBrowser();
-      await downloadBackupBlob(pendingExport.blob, pendingExport.manifest, useNativeShare ? { nativeShareOnly: true } : { disableNativeShare: true });
-      setPendingExport(null);
-      onNotice?.(useNativeShare ? "已打开系统分享，请选择“存储到文件”。" : "已开始下载备份文件。");
-    } catch (error) {
-      onNotice?.(error instanceof Error ? error.message : "无法打开系统分享，请稍后再试。");
-    } finally {
+    const attempt = ++savingAttempt.current;
+    const useNativeShare = isIOSBrowser() && !fallback;
+    // A standalone WebKit view may never settle its share promise. Let the
+    // owner retry without an automatic second share or losing the generated ZIP.
+    const timer = useNativeShare ? window.setTimeout(() => {
+      if (savingAttempt.current !== attempt) return;
+      ++savingAttempt.current;
       setExportSaving(false);
+      setSaveNotice("还没有收到分享结果。如果面板没有打开，可重试或使用备用下载。");
+    }, 15000) : undefined;
+    try {
+      await downloadBackupBlob(pendingExport.blob, pendingExport.manifest, useNativeShare ? { nativeShareOnly: true } : { disableNativeShare: true });
+      if (attempt !== savingAttempt.current) return;
+      if (!isIOSBrowser()) {
+        setPendingExport(null);
+        onNotice?.("已请求下载备份文件。");
+      } else {
+        setSaveNotice("请到“文件”中确认备份已保存。没找到时可以重试，关闭此窗口才会释放备份。");
+      }
+    } catch (error) {
+      if (attempt === savingAttempt.current) setSaveNotice(error instanceof Error ? error.message : "保存失败，请重试。");
+    } finally {
+      window.clearTimeout(timer);
+      if (attempt === savingAttempt.current) setExportSaving(false);
     }
   };
 
-  const handleFileSelected = async (file: File | undefined) => {
+  const handleFileSelected = async (file: File | undefined,avOnly=false) => {
     if (!file) return;
     await runAction("读取备份", async () => {
-      const manifest = await readBackupManifest(file);
-      setPendingImport({ file, manifest });
+      const manifest = await readBackupManifest(file,avOnly);
+      setPendingImport({ file, manifest,avOnly });
       setSelectedImportModules(manifest.modules.map((module) => module.id));
       return `已读取备份：${manifest.modules.map((module) => module.label).join("、")}`;
     });
     if (fileInputRef.current) fileInputRef.current.value = "";
+    if(avInput.current)avInput.current.value="";
   };
 
   const handleImport = (overwrite = false) => {
@@ -522,17 +552,17 @@ export function DataManagement({ onNotice }: DataManagementProps) {
 
   const executeImport = (moduleIds: DataModuleId[], overwrite = false) => runAction("导入中", async () => {
     if (!pendingImport) return "请先选择备份文件。";
-    const result: ImportResult = await importBackupBlob(pendingImport.file, moduleIds, { overwrite });
-    const importedCount = result.added + result.overwritten;
-    if (importedCount === 0 && result.errors.length > 0) {
+    const result: ImportResult = await importBackupBlob(pendingImport.file, moduleIds, { overwrite,avOnly:pendingImport.avOnly });
+    const importedCount = result.added + result.overwritten + (result.av?.restored||0) + (result.images?.restored||0);
+    if (!result.av && importedCount === 0 && result.errors.length > 0) {
       throw new Error(`导入失败：${result.errors[0]}`);
     }
     setPendingImport(null);
-    const summary = `导入完成：新增 ${result.added}，跳过 ${result.skipped}，覆盖 ${result.overwritten}`;
+    const summary = `导入完成：新增 ${result.added}，跳过 ${result.skipped}，覆盖 ${result.overwritten}${result.av ? `；音视频补回 ${result.av.restored}，待匹配 ${result.av.pending}，跳过 ${result.av.skipped}，失败 ${result.av.errors.length}` : ""}${result.images ? `；已补回 ${result.images.restored} 张图片，${result.images.pending} 张待匹配` : ""}`;
     const errorNote = result.errors.length > 0
       ? `，错误 ${result.errors.length} 个${result.errors[0] ? `\n首个错误：${result.errors[0]}` : ""}`
       : "";
-    setRestartNotice({ title: "导入完成，请彻底重启应用", summary: `${summary}${errorNote}。` });
+    setRestartNotice({ title: "导入完成，请彻底重启应用", summary: `${summary}${errorNote}。${result.av?.pending?"待匹配的音视频已暂存，导入对应常规数据后自动匹配。":""}${result.av?.errors.length?"缺失或损坏的文件请从原设备重新导出。":""}` });
   });
 
   const handlePersist = () => runAction("申请保护", async () => {
@@ -606,7 +636,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     const request = confirmRequest;
     setConfirmRequest(null);
     if (request.type === "export") {
-      void executeExport(request.moduleIds, request.dynamicImageDays);
+      void executeExport(request.moduleIds, request.images);
       return;
     }
     if (request.type === "import") {
@@ -673,32 +703,6 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             <span className="menu-right">
               <Toggle checked={mediaConfig.enabled} onChange={updateMediaMaintenance} disabled={Boolean(busy)} />
             </span>
-          </div>
-          <div className="menu-item data-readonly-item data-image-range-item">
-            <div className="menu-label-group">
-              <span className="menu-label">动态图片备份范围</span>
-              <span className="menu-desc">限制聊天与朋友圈图片的时间范围；用户/角色头像、主题图片、图标和壁纸始终完整保留。</span>
-            </div>
-            <div className="data-image-range-options" role="group" aria-label="动态图片备份范围">
-              {([
-                { value: "all", label: "全部" },
-                { value: "7d", label: "最近7天" },
-                { value: "3d", label: "最近3天" },
-              ] as const).map((option) => (
-                <button
-                  key={option.value}
-                  type="button"
-                  className={`ui-btn data-image-range-button ${dynamicImageRange === option.value && !cloudConfig.excludeMedia ? "ui-btn-primary" : "ui-btn-outline"}`}
-                  onClick={() => {
-                    setDynamicImageRange(option.value);
-                    if (cloudConfig.excludeMedia) updateCloud({ excludeMedia: false });
-                  }}
-                  disabled={Boolean(busy)}
-                >
-                  {option.label}
-                </button>
-              ))}
-            </div>
           </div>
           <div className="menu-item data-readonly-item">
             <div className="menu-label-group">
@@ -788,17 +792,19 @@ export function DataManagement({ onNotice }: DataManagementProps) {
         <div className="menu-group">
           <div className="menu-item data-readonly-item">
             <div className="menu-label-group">
-              <span className="menu-label">本地导出·不含图片/多媒体</span>
-              <span className="menu-desc">仅【本地导出备份文件】生效：去掉壁纸、聊天图、朋友圈图等大文件（保留角色头像），文件更小、导出不卡。云端备份已支持分片上传，会完整备份图片，不受此开关影响。</span>
+              <span className="menu-label">本地备份与统一导入</span>
+              <span className="menu-desc">「内容应用」包含日程、生日、纪念日和节日预设。「记忆」包含日历记忆和标签。未写入的整理回复仅暂存本机。图片与音视频可独立保存或随包导出。下方导入自动识别，先导入专项时未匹配文件暂存，导入基础数据后重试。云端设置不变。</span>
             </div>
-            <span className="menu-right">
-              <Toggle checked={cloudConfig.excludeMedia} onChange={(checked) => updateCloud({ excludeMedia: checked })} />
-            </span>
           </div>
+          <input type="file" hidden aria-label="选择音视频专项 ZIP" ref={avInput} accept=".zip,.aiphone,application/zip" onChange={e=>void handleFileSelected(e.target.files?.[0],true)}/>
+          <AvBackupPanel onImport={()=>avInput.current?.click()} value={av} change={setAv} attached={attachAv} attach={setAttachAv} busy={!!busy} onBusy={b=>setBusy(b?"音视频处理中":null)}/>
+          <ImageBackupPanel selection={imageSelection} onChange={setImageSelection} attached={attachImages} onAttach={setAttachImages} disabled={Boolean(busy)} onBusy={active=>setBusy(active?"图片处理中":null)}/>
           <div className="menu-item data-readonly-item">
             <div className="menu-label-group">
               <span className="menu-label">导出模块</span>
-              <span className="menu-desc">已选择 {selectedExportModules.length} / {DATA_MODULES.length} 个模块</span>
+              <span className="menu-desc">已选择 {selectedExportModules.length} / {DATA_MODULES.length} 个模块，收藏可单独取消</span>
+              {!selectedExportModules.includes("apps") && <span className="menu-desc" role="status">未选「内容应用」，本次不导出日历日程、生日、纪念日和节日预设。</span>}
+              {!selectedExportModules.includes("memory") && <span className="menu-desc" role="status">未选「记忆」，本次不导出日历记忆和标签。</span>}
             </div>
             <div className="menu-right data-inline-actions">
               <button type="button" className="ui-btn ui-btn-outline py-1 px-3 ts-12" onClick={() => setSelectedExportModules(ALL_MODULE_IDS)}>
@@ -859,12 +865,31 @@ export function DataManagement({ onNotice }: DataManagementProps) {
               </button>
             </div>
 
+            <label className="data-cloud-field">
+              <span className="menu-desc">云端备份内容 · 仅用于立即备份</span>
+              <Select value={cloudConfig.content ?? "full"} disabled={cloudBackingUp}
+                onChange={e => updateCloud({
+                  content: e.target.value as CloudBackupConfig["content"],
+                  selectedModules: cloudConfig.selectedModules ?? ALL_MODULE_IDS,
+                })}>
+                <option value="full">全部备份（含媒体）</option>
+                <option value="regular">常规备份（精简媒体）</option>
+                <option value="custom">自选模块（含媒体）</option>
+              </Select>
+            </label>
+            {cloudConfig.content === "regular" && <div className="data-cloud-status">保留角色、桌面和设置资源，精简其他模块的大型图片与音视频。恢复时只补缺。</div>}
+            {cloudConfig.content === "custom" && <div className="data-chip-panel">
+              <ModuleChipSelector items={moduleChipItems} selectedIds={cloudConfig.selectedModules ?? []}
+                onChange={ids => { if (!cloudBackingUp) updateCloud({ selectedModules: ids }); }} ariaLabel="选择云端备份模块" />
+              {!cloudConfig.selectedModules?.length && <span role="status">请至少选择一个模块，否则不会上传。</span>}
+            </div>}
+            <div className="data-cloud-status">保留份数适用于手动及自动备份，按内容范围分别计算。待复核备份不自动清理。{cloudConfig.keepCount === 1 ? "只留最新一份时会回读校验，消耗额外流量。请使用 Wi-Fi。" : cloudConfig.keepCount === "all" ? "保留全部会持续占用云端空间。" : ""}</div>
             <div className="data-cloud-actions">
               <button
                 type="button"
                 className={`ui-btn ui-btn-primary ${cloudBackingUp ? "is-busy" : ""}`}
                 onClick={() => void runBackupNow()}
-                disabled={cloudBackingUp || !isCloudBackupConfigured(cloudConfig)}
+                disabled={cloudBackingUp || Boolean(busy) || !isCloudBackupConfigured(cloudConfig) || (cloudConfig.content === "custom" && !cloudConfig.selectedModules?.length)}
               >
                 {cloudBackingUp ? <><Loader2 size={16} className="animate-spin" /> 备份中…</> : <><CloudUpload size={16} /> 立即备份</>}
               </button>
@@ -903,7 +928,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
 
             {showRestore && (
               <div className="data-cloud-restore">
-                <div className="data-cloud-status">恢复会合并写入：同 ID 以云端为准，本机额外数据会保留。</div>
+                <div className="data-cloud-status">常规备份只补缺。其他备份恢复时同 ID 以云端为准，保留本机额外数据。</div>
                 {busy === "恢复中" ? (
                   <div className="data-cloud-progress" role="status">
                     <div className="data-cloud-progress-track">
@@ -926,6 +951,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                             {formatTime(item.createdAt)}{item.error ? " · 清单损坏" : item.quarantine ? " · 待复核" : ""}
                           </span>
                           <span className="menu-desc">
+                            {item.scope === "regular" ? "常规 · " : item.scope?.startsWith("custom:") ? "自选（" + item.labels + "） · " : item.scope ? "全部 · " : ""}
                             {item.error ?? `${formatBytes(item.totalBytes)} · ${item.totalRecords} 项`}
                           </span>
                         </div>
@@ -948,7 +974,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
           <div className="menu-item data-readonly-item">
             <div className="menu-label-group">
               <span className="menu-label">自动备份</span>
-              <span className="menu-desc">开启后按间隔在后台静默备份。</span>
+              <span className="menu-desc">开启后按间隔自动备份全部模块及媒体，不使用上方的手动选择。</span>
             </div>
             <span className="menu-right">
               <Toggle
@@ -978,11 +1004,18 @@ export function DataManagement({ onNotice }: DataManagementProps) {
               <span className="menu-desc ml-1">保留份数</span>
               <Select
                 value={String(cloudConfig.keepCount)}
-                onChange={(e) => updateCloud({ keepCount: Number(e.target.value) })}
-                disabled={!cloudConfig.enabled}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  if (value === "1" && !window.confirm("下次同范围备份校验成功后，将清理该范围的旧版本。确定只保留最新一份？")) return;
+                  updateCloud({ keepCount: value === "all" ? "all" : Number(value) });
+                }}
+                disabled={cloudBackingUp}
               >
+                <option value="1">仅最新 1 份</option>
                 <option value="2">2 份</option>
                 <option value="3">3 份</option>
+                {(cloudConfig.keepCount === 4 || cloudConfig.keepCount === 5) && <option value={cloudConfig.keepCount}>{cloudConfig.keepCount} 份</option>}
+                <option value="all">保留全部</option>
               </Select>
             </label>
           </div>
@@ -1043,20 +1076,22 @@ export function DataManagement({ onNotice }: DataManagementProps) {
       )}
 
       {pendingExport && (
-        <div className="modal-overlay" data-ui="modal" onClick={() => { if (!exportSaving) setPendingExport(null); }}>
+        <div className="modal-overlay" data-ui="modal">
           <div className="modal-dialog data-import-modal" data-ui="modal-dialog" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header" data-ui="modal-header">
               <h3 className="modal-title">保存备份文件</h3>
             </div>
             <div className="modal-body" data-ui="modal-body" style={{ textAlign: "left", width: "100%" }}>
               <p className="menu-desc" style={{ marginBottom: 12 }}>
-                {pendingExport.manifest.modules.length} 个模块 · {formatBytes(pendingExport.manifest.totalBytes)}
-                {pendingExport.manifest.mediaExcluded ? " · 不含图片/多媒体" : ""}
+                {pendingExport.manifest.modules.length} 个模块 · {formatBytes(pendingExport.blob.size)} · ZIP
+                {pendingExport.manifest.avPackage && " · 含音视频专项"}{pendingExport.manifest.imagePackage ? " · 含图片专项" : pendingExport.manifest.mediaExcluded ? " · 常规数据不含多媒体" : ""}
                 {pendingExport.manifest.dynamicImageDays ? ` · 动态图片最近${pendingExport.manifest.dynamicImageDays}天` : ""}
               </p>
+              <p style={{ overflowWrap: "anywhere" }}>{backupFilename(pendingExport.manifest)}</p>
+              {saveNotice && <p role="status" className="menu-desc">{saveNotice}</p>}
               <p className="menu-desc">
                 {isIOSBrowser()
-                  ? "iOS 需要从系统分享面板保存备份文件。请点击下方按钮，然后选择“存储到文件”。"
+                  ? "点分享后选择“存储到文件”。若面板未打开，可尝试备用下载。"
                   : "备份文件已准备好。请点击下方按钮下载文件。"}
               </p>
             </div>
@@ -1068,7 +1103,8 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                     ? <><Share2 size={16} /> 分享/保存文件</>
                     : <><Download size={16} /> 下载备份文件</>}
               </button>
-              <button type="button" className="ui-btn ui-btn-outline" style={{ width: "100%", whiteSpace: "nowrap" }} onClick={() => setPendingExport(null)} disabled={exportSaving}>取消</button>
+              {isIOSBrowser() && <button type="button" className="ui-btn ui-btn-outline" onClick={() => void savePendingExport(true)} disabled={exportSaving}>备用下载</button>}
+              <button type="button" className="ui-btn ui-btn-outline" onClick={() => setPendingExport(null)} disabled={exportSaving}>关闭</button>
             </div>
           </div>
         </div>
@@ -1078,12 +1114,14 @@ export function DataManagement({ onNotice }: DataManagementProps) {
         <div className="modal-overlay" data-ui="modal" onClick={() => { if (!busy) setPendingImport(null); }}>
           <div className="modal-dialog data-import-modal" data-ui="modal-dialog" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header" data-ui="modal-header">
-              <h3 className="modal-title">导入备份</h3>
+              <h3 className="modal-title">{pendingImport.avOnly?"导入音视频专项":"导入备份"}</h3>
             </div>
             <div className="modal-body" data-ui="modal-body" style={{ textAlign: "left", width: "100%" }}>
               <p className="menu-desc" style={{ marginBottom: 12 }}>
                 {formatTime(pendingImport.manifest.createdAt)} · {formatBytes(pendingImport.manifest.totalBytes)}
-                {pendingImport.manifest.mediaExcluded ? " · 不含图片" : ""}
+                {pendingImport.manifest.avPackage && " · 含音视频专项"}{pendingImport.manifest.imagePackage ? " · 含图片专项，自动补图" : pendingImport.manifest.mediaExcluded ? " · 常规数据不含多媒体" : ""}
+                {pendingImport.avOnly&&" · 仅恢复音视频，合并时保留本机可用媒体"}
+                {Object.entries(pendingImport.manifest.avCounts??{}).map(([source,n])=><span style={{display:"block"}} key={source}>{AV_SOURCES[source as keyof typeof AV_SOURCES]} · {n} 处</span>)}
                 {pendingImport.manifest.dynamicImageDays ? ` · 动态图片最近${pendingImport.manifest.dynamicImageDays}天` : ""}
               </p>
               <div className="data-inline-actions" style={{ marginBottom: 10 }}>
@@ -1168,11 +1206,11 @@ export function DataManagement({ onNotice }: DataManagementProps) {
           }
           message={
             confirmRequest.type === "export"
-              ? `将导出以下模块：${confirmRequest.labels}。${cloudConfig.excludeMedia ? "本次不包含图片/多媒体。" : confirmRequest.dynamicImageDays ? `聊天与朋友圈动态图片仅包含最近${confirmRequest.dynamicImageDays}天，头像与主题资源完整保留。` : "本次包含全部图片/多媒体。"}是否继续？`
+              ? `将导出以下模块：${confirmRequest.labels}。头像和主题等常驻资源完整保留；${attachAv?"含所选音视频专项。":"音视频请单独导出。"}${confirmRequest.images ? "同时扫描并加入所选图片专项，文件会增大。" : "内容图片由图片专项单独导出。"}是否继续？`
               : confirmRequest.type === "import"
-                ? confirmRequest.overwrite
-                  ? `覆盖导入会用备份中的数据覆盖已选模块：${confirmRequest.labels}。建议先导出当前数据。是否继续？`
-                  : `将合并导入以下模块：${confirmRequest.labels}。列表型数据会按 ID 去重合并，同 ID 项以备份为准。是否继续？`
+                ? pendingImport?.avOnly ? `仅恢复所选模块的音视频（${confirmRequest.labels}）。${confirmRequest.overwrite?"将覆盖匹配的已有媒体。":"保留已有媒体，仅补缺失项。"}未匹配项会暂存。继续吗？` : confirmRequest.overwrite
+                  ? `覆盖导入会替换匹配记录并补充缺失项，保留未匹配的本机记录。所选模块：${confirmRequest.labels}。建议先导出当前数据。是否继续？`
+                  : `将合并导入以下模块：${confirmRequest.labels}。列表型数据会按 ID 去重合并，同 ID 保留本机数据，仅补缺失项。是否继续？`
                 : confirmRequest.type === "media-maintenance"
                   ? "将按规则压缩/清理过期动态媒体：4 天以上压缩图片，7 天以上清理聊天图片、朋友圈/小红书真实图和本地音乐，并清理确定无引用的旧主题素材。壁纸、图标、dock、字体等仍在引用的常驻资源不会删除。是否继续？"
                   : confirmRequest.type === "orphan-theme"
@@ -1198,7 +1236,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
       {restorePending && (
         <ConfirmDialog
           title="确认从云端恢复？"
-          message={`将把 ${formatTime(restorePending.item.createdAt)} 这份云端备份合并到本机数据；本机没有的数据会新增，同 ID 数据以云端为准，本机额外数据会保留。建议先「立即备份」当前数据。是否继续？`}
+          message={`将把 ${formatTime(restorePending.item.createdAt)} 这份云端备份合并到本机数据；${restorePending.item.scope === "regular" ? "只补充缺失记录，不覆盖现有数据。" : "同 ID 数据以云端为准，本机额外数据会保留。建议先导出本机备份。"}是否继续？`}
           icon={CloudDownload}
           variant="action"
           confirmLabel="确认恢复"

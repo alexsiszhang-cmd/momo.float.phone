@@ -1,6 +1,6 @@
 import type { Character, CanvasBgItem } from "./character-types";
 import { normalizeTimeZone } from "./character-time";
-import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { kvGet, kvSet, kvUpdatePersisted, registerKvMigration } from "./kv-db";
 
 /** Thrown when a character card contains fields unsupported by the current schema */
 export const CHAR_BLOCKED_FIELDS = "CHAR_BLOCKED_FIELDS";
@@ -65,6 +65,11 @@ export function loadCharacters(): Character[] {
         char.avatar = null;
         needsSave = true;
       }
+      if (char.chatAvatar && !char.chatAvatar.startsWith("data:") && !char.chatAvatar.startsWith("http://") && !char.chatAvatar.startsWith("https://")) {
+        char.chatAvatar = null;
+        char.chatAvatarEnabled = false;
+        needsSave = true;
+      }
       return char as Character;
     });
 
@@ -83,6 +88,28 @@ export function saveCharacters(chars: Character[]): void {
   kvSet(STORAGE_KEY, JSON.stringify(chars));
   _charsCache = null;
   window.dispatchEvent(new CustomEvent(CHARACTERS_UPDATED_EVENT));
+}
+
+/** Update the avatar currently selected in the chat app and wait for storage. */
+export async function saveRecommendedChatAvatar(character: Character, avatar: string): Promise<boolean> {
+  let saved = false;
+  await kvUpdatePersisted(STORAGE_KEY, raw => {
+    const characters = JSON.parse(raw ?? "[]") as Character[];
+    const index = characters.findIndex(item => item.id === character.id);
+    if (index < 0) return raw ?? "[]";
+    const current = characters[index];
+    const field = current.chatAvatarEnabled && current.chatAvatar ? "chatAvatar" : "avatar";
+    const previousField = character.chatAvatarEnabled && character.chatAvatar ? "chatAvatar" : "avatar";
+    if (field !== previousField || current[field] !== character[previousField]) return raw ?? "[]";
+    characters[index] = { ...current, [field]: avatar, updatedAt: new Date().toISOString() };
+    saved = true;
+    return JSON.stringify(characters);
+  });
+  if (saved) {
+    _charsCache = null;
+    if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(CHARACTERS_UPDATED_EVENT));
+  }
+  return saved;
 }
 
 export function loadBackgroundItems(): CanvasBgItem[] {
@@ -150,6 +177,11 @@ export function exportCharacterAsJson(char: Character): void {
     tags: char.tags || [],
     wechatID: char.wechatID || "",
     timeZone: char.timeZone || "",
+    polaroidStyle: char.polaroidStyle ?? 0,
+    polaroidSize: char.polaroidSize || "random",
+    polaroidImageX: char.polaroidImageX ?? 50,
+    polaroidImageY: char.polaroidImageY ?? 50,
+    polaroidImageZoom: char.polaroidImageZoom ?? 1,
   };
   const blob = new Blob([JSON.stringify(payload, null, 2)], {
     type: "application/json",
@@ -185,6 +217,22 @@ export function parseCharacterFromJson(
       throw new Error(CHAR_BLOCKED_FIELDS);
     }
 
+    const polaroidStyle = typeof src.polaroidStyle === "number" && Number.isFinite(src.polaroidStyle)
+      ? Math.max(0, Math.min(4, Math.round(src.polaroidStyle)))
+      : undefined;
+    const polaroidSize = src.polaroidSize === "small" || src.polaroidSize === "medium" || src.polaroidSize === "large"
+      ? src.polaroidSize
+      : "random" as const;
+    const polaroidImageX = typeof src.polaroidImageX === "number" && Number.isFinite(src.polaroidImageX)
+      ? Math.max(0, Math.min(100, src.polaroidImageX))
+      : undefined;
+    const polaroidImageY = typeof src.polaroidImageY === "number" && Number.isFinite(src.polaroidImageY)
+      ? Math.max(0, Math.min(100, src.polaroidImageY))
+      : undefined;
+    const polaroidImageZoom = typeof src.polaroidImageZoom === "number" && Number.isFinite(src.polaroidImageZoom)
+      ? Math.max(1, Math.min(3, src.polaroidImageZoom))
+      : undefined;
+
     return {
       name: String(src.name ?? ""),
       persona: String(src.description ?? src.persona ?? ""),
@@ -193,6 +241,11 @@ export function parseCharacterFromJson(
       tags: Array.isArray(src.tags) ? src.tags.map(String) : [],
       wechatID: typeof src.wechatID === "string" && src.wechatID.trim() ? src.wechatID : undefined,
       timeZone: normalizeTimeZone(src.timeZone ?? src.timezone ?? src.time_zone),
+      polaroidStyle,
+      polaroidSize,
+      polaroidImageX,
+      polaroidImageY,
+      polaroidImageZoom,
     };
   } catch (e) {
     if (e instanceof Error && e.message === CHAR_BLOCKED_FIELDS) throw e;

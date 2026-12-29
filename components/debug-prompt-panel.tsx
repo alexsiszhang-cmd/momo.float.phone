@@ -1,10 +1,19 @@
 "use client";
 
-import { useState, useEffect, useRef, useSyncExternalStore, useMemo, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { OPEN_FLOATING_TOOL } from "@/lib/roleplay-discussion";
+import { useState, useEffect, useRef, useSyncExternalStore, useMemo, useCallback, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type CSSProperties } from "react";
 import { getDebugChatState, getDebugPromptSnapshot, subscribeDebugChatState, subscribeDebugPromptSnapshot, type DebugPromptSnapshot } from "@/lib/debug-store";
 import { previewPromptRequestSnapshot, ChatEngineError } from "@/lib/chat-engine";
 import { previewGroupPromptRequestSnapshot } from "@/lib/group-chat-engine";
-import { FileText, X } from "lucide-react";
+import { FileText, Tags, X } from "lucide-react";
+import {
+    getFloatingDockState,
+    subscribeFloatingDockState,
+    expandFloatingDock,
+    collapseFloatingDock,
+    setFloatingDockAnchor,
+    setActiveFloatingTool,
+} from "@/lib/floating-dock-store";
 import {
     previewMomentsPostPrompt,
     previewMomentsCommentPrompt,
@@ -13,12 +22,14 @@ import {
     type MomentsPreviewResult,
 } from "@/lib/moments-engine";
 import { previewCalendarPromptPayload } from "@/lib/calendar-engine";
-import { CHAT_APP_SETTINGS_UPDATED_EVENT, loadChatAppSettings, loadChatContacts, loadChatMessages, loadChatSessions, type ChatSession } from "@/lib/chat-storage";
+import { CHAT_APP_SETTINGS_UPDATED_EVENT, hydrateChatStorage, loadChatAppSettings, loadChatContacts, loadChatMessages, loadChatSessions, type ChatSession } from "@/lib/chat-storage";
+import { estimateTokens } from "@/lib/token-counter";
+import { loadFacingMeetings, facingEffectiveSettings, facingMeetingPosition, groupFacingScenes, loadFacingUsableAssets } from "@/lib/facing-storage";
 import { loadCharacters } from "@/lib/character-storage";
 import { getAllPosts } from "@/lib/moments-storage";
 import type { LLMMessage } from "@/lib/llm-prompt-assembler";
 import { getWeekStartIso } from "@/lib/calendar-utils";
-import { loadStorySessions, loadStoryMessages } from "@/lib/story-storage";
+import { getStorySessionOwnerKey, hydrateStoryStorage, loadStoryGlobalSettings, loadStoryGroups, loadStorySessions, loadStoryMessages, nextStoryRound } from "@/lib/story-storage";
 import { previewStoryPromptPayload } from "@/lib/story-engine";
 import { loadVnSessions, loadVnMessages } from "@/lib/vn-storage";
 import { previewVnPromptPayload } from "@/lib/vn-engine";
@@ -94,7 +105,7 @@ function isExtraPromptMode(mode: DebugMode): mode is ExtraPromptAppId {
     return EXTRA_PROMPT_APPS.some(app => app.id === mode);
 }
 
-export function DebugPromptPanel() {
+export function DebugPromptPanel({ combined = false }: { combined?: boolean } = {}) {
     const chatState = useSyncExternalStore(subscribeDebugChatState, getDebugChatState, () => null);
     const promptSnapshot = useSyncExternalStore(subscribeDebugPromptSnapshot, getDebugPromptSnapshot, () => null);
     const [collapsed, setCollapsed] = useState(true);
@@ -102,6 +113,9 @@ export function DebugPromptPanel() {
     const [mode, setMode] = useState<DebugMode>("chat");
     const [floatingPosition, setFloatingPosition] = useState<FloatingPosition | null>(null);
     const [draggingFloatingButton, setDraggingFloatingButton] = useState(false);
+    const [floatingDockEnabled, setFloatingDockEnabled] = useState(false);
+    const [quickActionEnabled, setQuickActionEnabled] = useState(false);
+    const dockState = useSyncExternalStore(subscribeFloatingDockState, getFloatingDockState, getFloatingDockState);
     const floatingDragRef = useRef<FloatingDragState | null>(null);
     const suppressFloatingClickRef = useRef(false);
     const [selectedChatSessionId, setSelectedChatSessionId] = useState("");
@@ -132,7 +146,8 @@ export function DebugPromptPanel() {
         model: string;
         presetName: string;
     } | null>(null);
-    const [storyCharacterId, setStoryCharacterId] = useState<string>("");
+    const [storyOwnerKey, setStoryOwnerKey] = useState<string>("");
+    const [storySessionId, setStorySessionId] = useState<string>("");
 
     // VN state
     const [vnResult, setVnResult] = useState<{
@@ -144,6 +159,7 @@ export function DebugPromptPanel() {
     const [vnCharacterId, setVnCharacterId] = useState<string>("");
 
     // Extra app state
+    const [meetingId,setMeetingId] = useState("");
     const [extraResult, setExtraResult] = useState<PromptPreviewResult | null>(null);
     const [extraAppId, setExtraAppId] = useState<ExtraPromptAppId>("checkphone");
     const [extraCharacterId, setExtraCharacterId] = useState<string>("");
@@ -169,7 +185,18 @@ export function DebugPromptPanel() {
     const [error, setError] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
     const [expandedIdx, setExpandedIdx] = useState<Set<number>>(new Set());
+    const [badgesShownIdx, setBadgesShownIdx] = useState<Set<number>>(new Set());
     const scrollRef = useRef<HTMLDivElement>(null);
+    // 聊天存储是异步水合的：面板可能在水合完成前就算出空的会话列表，
+    // 之后不点进聊天室依赖不变化，列表永远是空的。这里等水合完成后主动刷新一次。
+    const [sessionsVersion, setSessionsVersion] = useState(0);
+    useEffect(() => {
+        let cancelled = false;
+        void Promise.all([hydrateChatStorage(), hydrateStoryStorage()]).then(() => {
+            if (!cancelled) setSessionsVersion(v => v + 1);
+        });
+        return () => { cancelled = true; };
+    }, []);
     const chatSessionOptions = useMemo(() => {
         if (typeof window === "undefined") return [] as { session: ChatSession; label: string }[];
         const sessions = loadChatSessions();
@@ -197,7 +224,8 @@ export function DebugPromptPanel() {
                     label: charNameById.get(session.contactId) || session.alias || session.contactId,
                 };
             });
-    }, [enabled, chatState?.session?.id]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [enabled, chatState?.session?.id, sessionsVersion, collapsed]);
     const activeChatSession = chatSessionOptions.find(option => option.session.id === selectedChatSessionId)?.session
         ?? chatState?.session
         ?? null;
@@ -222,7 +250,7 @@ export function DebugPromptPanel() {
         setVnResult(null);
         setExtraResult(null);
         setError(null);
-        setExpandedIdx(new Set());
+        setExpandedIdx(new Set()); setBadgesShownIdx(new Set());
     }, [activeChatSession?.id, mode, extraAppId, readingMode]);
 
     useEffect(() => {
@@ -233,13 +261,23 @@ export function DebugPromptPanel() {
         if (nextSessionId !== selectedChatSessionId) setSelectedChatSessionId(nextSessionId);
     }, [chatSessionOptions, chatState?.session?.id, selectedChatSessionId]);
 
+    const handleClosePanel = useCallback(() => {
+        setCollapsed(true);
+        if (floatingDockEnabled) {
+            collapseFloatingDock();
+        }
+    }, [floatingDockEnabled]);
+
     useEffect(() => {
         const syncEnabled = (event?: Event) => {
             const detail = (event as CustomEvent | undefined)?.detail;
+            const settings = loadChatAppSettings();
             const nextEnabled = typeof detail?.promptViewerEnabled === "boolean"
                 ? detail.promptViewerEnabled
-                : loadChatAppSettings().promptViewerEnabled === true;
+                : settings.promptViewerEnabled === true;
             setEnabled(nextEnabled);
+            setQuickActionEnabled(typeof detail?.quickActionEnabled === "boolean" ? detail.quickActionEnabled : settings.quickActionEnabled === true);
+            setFloatingDockEnabled(typeof detail?.floatingDockEnabled === "boolean" ? detail.floatingDockEnabled : settings.floatingDockEnabled === true);
             if (!nextEnabled) setCollapsed(true);
         };
         syncEnabled();
@@ -248,9 +286,23 @@ export function DebugPromptPanel() {
     }, []);
 
     useEffect(() => {
+        if (collapsed) return;
+        const handlePointerDown = (event: PointerEvent) => {
+            const panel = document.querySelector(".pv-panel");
+            const floatBtn = (event.target as HTMLElement | null)?.closest(".prompt-viewer-float-button");
+            if (floatBtn) return;
+            if (panel && !panel.contains(event.target as Node)) {
+                handleClosePanel();
+            }
+        };
+        document.addEventListener("pointerdown", handlePointerDown);
+        return () => document.removeEventListener("pointerdown", handlePointerDown);
+    }, [collapsed, handleClosePanel]);
+
+    useEffect(() => {
         if (mode !== "chat" || !activeChatSnapshot) return;
         setError(null);
-        setExpandedIdx(new Set());
+        setExpandedIdx(new Set()); setBadgesShownIdx(new Set());
         requestAnimationFrame(() => { scrollRef.current?.scrollTo(0, 0); });
     }, [activeChatSnapshot?.id, mode]);
 
@@ -357,11 +409,11 @@ export function DebugPromptPanel() {
                         latestMessages,
                         followUpMode
                             ? { followUpAuto: true, appTags: ["chat", "text", "followup"] }
-                            : { appTags: ["chat", "text"] }
+                            : { appTags: ["chat", "text"], allowMomentsCoverChange: true }
                     );
                 }
             }
-            setExpandedIdx(new Set());
+            setExpandedIdx(new Set()); setBadgesShownIdx(new Set());
             requestAnimationFrame(() => { scrollRef.current?.scrollTo(0, 0); });
         } catch (e) {
             setError(e instanceof ChatEngineError ? e.message : String(e));
@@ -377,7 +429,7 @@ export function DebugPromptPanel() {
         try {
             const result = await previewCalendarPromptPayload("character", calendarOwnerId, calendarWeekStart);
             setCalendarResult(result);
-            setExpandedIdx(new Set());
+            setExpandedIdx(new Set()); setBadgesShownIdx(new Set());
             requestAnimationFrame(() => { scrollRef.current?.scrollTo(0, 0); });
         } catch (e) {
             setError(e instanceof Error ? e.message : String(e));
@@ -388,17 +440,45 @@ export function DebugPromptPanel() {
     }
 
     async function handleStoryPreview() {
-        if (!storyCharacterId) return;
+        const session = loadStorySessions().find(item => item.id === storySessionId && getStorySessionOwnerKey(item) === storyOwnerKey);
+        if (!session) return;
         setError(null);
         setLoading(true);
         try {
-            const session = loadStorySessions().find(s => s.characterId === storyCharacterId);
-            const history = session ? loadStoryMessages(session.id) : [];
-            const result = await previewStoryPromptPayload(storyCharacterId, history, {
-                sessionContextExcludedTags: session?.contextExcludedTags,
+            const history = loadStoryMessages(session.id);
+            let floatingChatContext = "";
+            if (!session.independentStory && session.settings?.floatingPhoneInContext) {
+                const group = session.ownerType === "group" ? loadStoryGroups().find(item => item.id === session.ownerId) : null;
+                const chatSession = group
+                    ? loadChatSessions().find(item => item.isGroup && group.characterIds.every(id => item.participantIds?.includes(id)))
+                    : loadChatSessions().find(item => !item.isGroup && item.contactId === session.characterId);
+                const identity = resolveUserIdentity(session.characterId, "story");
+                const character = loadCharacters().find(item => item.id === session.characterId);
+                if (chatSession) {
+                    floatingChatContext = loadChatMessages(chatSession.id)
+                        .filter(message => message.role === "user" || message.role === "assistant")
+                        .slice(-30)
+                        .map(message => `${new Date(message.createdAt).toLocaleString()} ${message.role === "user" ? (identity?.name || "用户") : (message.senderName || character?.name || "角色")}：${message.content.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()}`)
+                        .join("\n");
+                }
+            }
+            const result = await previewStoryPromptPayload(session.characterId, history, {
+                sessionContextExcludedTags: session.contextExcludedTags,
+                settings: session.settings,
+                globalSettings: loadStoryGlobalSettings(),
+                round: nextStoryRound(session.id),
+                floatingChatContext,
+                participantIds: session.participantIds || [session.characterId],
+                storyMemory: {
+                    independent: session.independentStory,
+                    openingRecentMemory: session.openingRecentMemory,
+                    inheritRecentMemory: session.inheritRecentMemory ?? true,
+                    startedAt: session.createdAt,
+                },
             });
-            setStoryResult(result);
-            setExpandedIdx(new Set());
+            const ownerLabel = storyOwnerOptions.find(item => item.key === storyOwnerKey)?.label.replace(/^.+? · /, "") || result.characterName;
+            setStoryResult({ ...result, characterName: `${ownerLabel} · ${session.branchName || "主线剧情"}` });
+            setExpandedIdx(new Set()); setBadgesShownIdx(new Set());
             requestAnimationFrame(() => { scrollRef.current?.scrollTo(0, 0); });
         } catch (e) {
             setError(e instanceof Error ? e.message : String(e));
@@ -418,7 +498,7 @@ export function DebugPromptPanel() {
             const history = session ? loadVnMessages(session.id) : [];
             const result = await previewVnPromptPayload(vnCharacterId, history);
             setVnResult(result);
-            setExpandedIdx(new Set());
+            setExpandedIdx(new Set()); setBadgesShownIdx(new Set());
             requestAnimationFrame(() => { scrollRef.current?.scrollTo(0, 0); });
         } catch (e) {
             setError(e instanceof Error ? e.message : String(e));
@@ -457,7 +537,7 @@ export function DebugPromptPanel() {
                 return;
             }
             setMomentsResult(result);
-            setExpandedIdx(new Set());
+            setExpandedIdx(new Set()); setBadgesShownIdx(new Set());
             requestAnimationFrame(() => { scrollRef.current?.scrollTo(0, 0); });
         } catch (e) {
             setError(String(e));
@@ -467,6 +547,11 @@ export function DebugPromptPanel() {
         }
     }
 
+    const facingMeetings=useMemo(()=>!collapsed && mode==="facing" && extraCharacterId ?
+        loadFacingMeetings(extraCharacterId,resolveUserIdentity(extraCharacterId,"facing")?.id??null,true) : [],
+        [collapsed,mode,extraCharacterId]);
+    const selectedMeeting=facingMeetings.find(m=>m.id===meetingId)??facingMeetings[0];
+
     async function handleExtraPreview() {
         const requiresCharacter = extraAppId !== "shopping";
         if (requiresCharacter && !extraCharacterId) return;
@@ -474,7 +559,15 @@ export function DebugPromptPanel() {
         setLoading(true);
         try {
             let result: PromptPreviewResult;
-            if (extraAppId === "checkphone") {
+            if(extraAppId==="facing"){
+                const meeting=loadFacingMeetings(extraCharacterId,resolveUserIdentity(extraCharacterId,"facing")?.id??null,true).find(m=>m.id===selectedMeeting?.id);
+                if(!meeting) throw new Error("请选择一条现有见面记录");
+                const character=loadCharacters().find(c=>c.id===meeting.characterId);
+                if(!character) throw new Error("找不到见面角色");
+                const {previewFacingPromptPayload}=await import("@/lib/facing-engine");
+                result=await previewFacingPromptPayload({character,meeting,settings:facingEffectiveSettings(character.id,undefined,meeting),
+                    scene:facingMeetingPosition(meeting).sceneName,scenes:groupFacingScenes(loadFacingUsableAssets(character.id)),signal:new AbortController().signal});
+            } else if (extraAppId === "checkphone") {
                 result = await previewCheckPhonePromptPayload(extraCharacterId, checkPhoneAppId);
             } else if (extraAppId === "reading") {
                 const book = loadBooks().find(item => item.id === readingBookId);
@@ -541,7 +634,7 @@ export function DebugPromptPanel() {
                 );
             }
             setExtraResult(result);
-            setExpandedIdx(new Set());
+            setExpandedIdx(new Set()); setBadgesShownIdx(new Set());
             requestAnimationFrame(() => { scrollRef.current?.scrollTo(0, 0); });
         } catch (e) {
             setError(e instanceof Error ? e.message : String(e));
@@ -559,15 +652,22 @@ export function DebugPromptPanel() {
             return next;
         });
     }
+    function toggleBadges(idx: number) {
+        setBadgesShownIdx(prev => {
+            const next = new Set(prev);
+            if (next.has(idx)) next.delete(idx); else next.add(idx);
+            return next;
+        });
+    }
     function expandAll() { setExpandedIdx(new Set(displayMessages.map((_, i) => i))); }
-    function collapseAll() { setExpandedIdx(new Set()); }
+    function collapseAll() { setExpandedIdx(new Set()); setBadgesShownIdx(new Set()); }
     const allMessagesExpanded = displayMessages.length > 0 && expandedIdx.size === displayMessages.length;
 
     function clampFloatingPosition(value: number, max: number): number {
         return Math.min(Math.max(value, 12), max);
     }
 
-    function getFloatingButtonBounds(button: HTMLButtonElement) {
+    function getFloatingButtonBounds(button: HTMLButtonElement, currentPos: FloatingPosition | null) {
         const parent = button.offsetParent instanceof HTMLElement ? button.offsetParent : null;
         const parentRect = parent?.getBoundingClientRect() ?? {
             left: 0,
@@ -575,19 +675,30 @@ export function DebugPromptPanel() {
             width: window.innerWidth,
             height: window.innerHeight,
         };
-        const rect = button.getBoundingClientRect();
+        // 始终使用未变换的纯净布局坐标：优先使用 state 中的位置，若初始未拖拽则取 offsetLeft / offsetTop（不受 CSS transform 影响）
+        const left = currentPos ? currentPos.left : button.offsetLeft;
+        const top = currentPos ? currentPos.top : button.offsetTop;
         return {
-            left: rect.left - parentRect.left,
-            top: rect.top - parentRect.top,
-            maxLeft: Math.max(12, parentRect.width - rect.width - 12),
-            maxTop: Math.max(12, parentRect.height - rect.height - 12),
+            left,
+            top,
+            maxLeft: Math.max(12, parentRect.width - 56 - 12),
+            maxTop: Math.max(12, parentRect.height - 56 - 12),
+            parentWidth: parentRect.width,
+            parentHeight: parentRect.height,
         };
     }
 
     function handleFloatingPointerDown(event: ReactPointerEvent<HTMLButtonElement>) {
+        const isDual = floatingDockEnabled && quickActionEnabled && enabled;
+        const isPromptPrimary = !isDual || dockState.primaryTool === "prompt-viewer";
+        if (dockState.isExpanded || (isDual && !isPromptPrimary)) {
+            // 双球模式下且并非当前停靠主球，或处于展开挑选态时，不接受拖拽
+            return;
+        }
         event.stopPropagation();
         const button = event.currentTarget;
-        const bounds = getFloatingButtonBounds(button);
+        const anchor = isDual ? dockState.anchorPosition : null;
+        const bounds = getFloatingButtonBounds(button, (isDual && anchor) ? anchor : floatingPosition);
         floatingDragRef.current = {
             pointerId: event.pointerId,
             startClientX: event.clientX,
@@ -598,7 +709,7 @@ export function DebugPromptPanel() {
             maxTop: bounds.maxTop,
             moved: false,
         };
-        setDraggingFloatingButton(true);
+        // 不在 pointerDown 立即 setDraggingFloatingButton(true)，避免普通点击时瞬间取消 is-docked 产生动画抖动
         button.setPointerCapture(event.pointerId);
     }
 
@@ -608,8 +719,14 @@ export function DebugPromptPanel() {
         event.stopPropagation();
         const deltaX = event.clientX - drag.startClientX;
         const deltaY = event.clientY - drag.startClientY;
-        if (Math.abs(deltaX) > 3 || Math.abs(deltaY) > 3) {
-            drag.moved = true;
+        if (!drag.moved) {
+            // 超过 3px 移动阈值才判定为拖拽，杜绝手指/鼠标微小震颤把贴边位移写入 floatingPosition
+            if (Math.abs(deltaX) > 3 || Math.abs(deltaY) > 3) {
+                drag.moved = true;
+                setDraggingFloatingButton(true);
+            } else {
+                return;
+            }
         }
         setFloatingPosition({
             left: clampFloatingPosition(drag.left + deltaX, drag.maxLeft),
@@ -621,7 +738,25 @@ export function DebugPromptPanel() {
         const drag = floatingDragRef.current;
         if (!drag || drag.pointerId !== event.pointerId) return;
         event.stopPropagation();
-        if (drag.moved) suppressFloatingClickRef.current = true;
+        if (drag.moved) {
+            suppressFloatingClickRef.current = true;
+            if (floatingDockEnabled) {
+                const bounds = getFloatingButtonBounds(event.currentTarget, floatingPosition);
+                const midX = bounds.parentWidth / 2;
+                const currentX = drag.left + (event.clientX - drag.startClientX);
+                const currentTop = drag.top + (event.clientY - drag.startClientY);
+                const isLeft = currentX < midX;
+                const snappedLeft = isLeft ? 18 : Math.max(18, bounds.parentWidth - 56 - 18);
+                const snappedTop = clampFloatingPosition(currentTop, bounds.maxTop);
+                const newPos = { left: snappedLeft, top: snappedTop };
+                setFloatingPosition(newPos);
+                setFloatingDockAnchor({ ...newPos, dockSide: isLeft ? "left" : "right" });
+                if (collapsed) {
+                    collapseFloatingDock();
+                }
+            }
+        }
+
         floatingDragRef.current = null;
         setDraggingFloatingButton(false);
         if (event.currentTarget.hasPointerCapture(event.pointerId)) {
@@ -635,6 +770,20 @@ export function DebugPromptPanel() {
             suppressFloatingClickRef.current = false;
             return;
         }
+        if (!collapsed) {
+            handleClosePanel();
+            return;
+        }
+        if (floatingDockEnabled) {
+            const isDual = quickActionEnabled && enabled;
+            const isPromptPrimary = !isDual || dockState.primaryTool === "prompt-viewer";
+            // Dual-ball mode: if currently docked as primary and not expanded, clicking expands both balls!
+            if (isDual && isPromptPrimary && dockState.isDocked && !dockState.isExpanded) {
+                expandFloatingDock();
+                return;
+            }
+            setActiveFloatingTool("prompt-viewer");
+        }
         setCollapsed(false);
     }
 
@@ -645,8 +794,23 @@ export function DebugPromptPanel() {
         setMode(nextMode);
     }
 
-    const totalChars = displayMessages.reduce((sum, m) => sum + stringifyContent(m.content).length, 0);
-    const estimatedTokens = Math.round(totalChars / 2);
+    const groups = new Map<string,{tokens:number;indices:number[]}>();
+    let totalChars=0,estimatedTokens=0;
+    displayMessages.forEach((message,i)=>{
+        const text=stringifyContent(message.content), marker=message.marker??"";
+        const label=/calendar_write/.test(marker)||text.includes("【记忆日历操作】")?"日历识别规则"
+            : /memory_calendar/.test(marker)||text.includes("<memory_calendar>")?"日历记忆"
+            : /coreMemory|coreMemories|核心记忆/i.test(marker)?"核心记忆"
+            : /longTerm|长期记忆/i.test(marker)?"长期记忆"
+            : /shortTerm|短期记忆/i.test(marker)?"短期记忆"
+            : /WB:|worldbook|worldInfo/i.test(marker)?"世界书"
+            : /charDescription|charPersonality|persona|character|角色设定/i.test(marker)?"角色与身份"
+            : /History/i.test(marker)||(!marker && message.role!=="system")?"对话上下文"
+            : marker?"预设与格式":"应用指令";
+        const group=groups.get(label)??{tokens:0,indices:[]};
+        const n=estimateTokens(text);
+        totalChars+=text.length;estimatedTokens+=n;group.tokens+=n;group.indices.push(i);groups.set(label,group);
+    });
 
     const debugTabs: [DebugMode, string][] = [
         ["chat", activeChatSession?.isGroup ? "群聊" : "聊天"],
@@ -664,11 +828,35 @@ export function DebugPromptPanel() {
         const chars = loadCharacters();
         const map = new Map<string, string>();
         contacts.forEach(c => {
-            map.set(c.characterId, chars.find(ch => ch.id === c.characterId)?.name ?? c.characterId);
+            const name = chars.find(ch => ch.id === c.characterId)?.name;
+            if (name) map.set(c.characterId, name);
         });
         chars.forEach(c => map.set(c.id, c.name));
         return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
     }, []);
+
+    const storyOwnerOptions = useMemo(() => {
+        if (typeof window === "undefined") return [] as { key: string; label: string }[];
+        const chars = loadCharacters().map(character => ({ key: `single:${character.id}`, label: `单人 · ${character.name}` }));
+        const groups = loadStoryGroups().map(group => ({ key: `group:${group.id}`, label: `多人组 · ${group.name}` }));
+        return [...chars, ...groups];
+    }, [sessionsVersion, enabled]);
+    const storySessionOptions = useMemo(() => {
+        if (!storyOwnerKey) return [];
+        return loadStorySessions()
+            .filter(session => getStorySessionOwnerKey(session) === storyOwnerKey)
+            .sort((a, b) => (a.branchOrder ?? 0) - (b.branchOrder ?? 0));
+    }, [storyOwnerKey, sessionsVersion]);
+
+    useEffect(() => {
+        if (storyOwnerKey && storyOwnerOptions.some(item => item.key === storyOwnerKey)) return;
+        setStoryOwnerKey(storyOwnerOptions[0]?.key || "");
+    }, [storyOwnerKey, storyOwnerOptions]);
+
+    useEffect(() => {
+        if (storySessionId && storySessionOptions.some(item => item.id === storySessionId)) return;
+        setStorySessionId(storySessionOptions.find(item => (item.branchId || "main") === "main")?.id || storySessionOptions[0]?.id || "");
+    }, [storySessionId, storySessionOptions]);
 
     const readingBookOptions = useMemo(() => {
         if (typeof window === "undefined") return [];
@@ -754,26 +942,78 @@ export function DebugPromptPanel() {
         setAdventureWorldId(adventureWorldOptions[0].id);
     }, [adventureWorldId, adventureWorldOptions]);
 
+    useEffect(() => {
+        if (!combined || !enabled) return;
+        const openTool = (event: Event) => {
+            if ((event as CustomEvent).detail !== "prompt-viewer") return;
+            setCollapsed(false);
+        };
+        window.addEventListener(OPEN_FLOATING_TOOL, openTool);
+        return () => window.removeEventListener(OPEN_FLOATING_TOOL, openTool);
+    }, [combined, enabled]);
+
     if (!enabled) return null;
 
+    const isPanelOpen = !collapsed;
+    const showFloatingButton = !combined && (collapsed || floatingDockEnabled);
+    const isDual = floatingDockEnabled && quickActionEnabled && enabled;
+    const isPromptPrimary = !isDual || dockState.primaryTool === "prompt-viewer";
+
+    const isHiddenBehind = isDual && !isPromptPrimary && !isPanelOpen && !dockState.isExpanded;
+    const isDocked = floatingDockEnabled && !isPanelOpen && (
+        isPromptPrimary
+            ? (dockState.isDocked && !draggingFloatingButton)
+            : false
+    );
+    const isExpanded = floatingDockEnabled && !isPanelOpen && dockState.isExpanded;
+    const isPaired = isDual && !isPromptPrimary && !isPanelOpen && dockState.isExpanded;
+    const anchor = isDual ? dockState.anchorPosition : null;
+    const dockSide = dockState.dockSide;
+
+    const buttonClass = [
+        "prompt-viewer-float-button",
+        isHiddenBehind ? "is-hidden-behind" : "",
+        isDocked ? "is-docked" : "",
+        isPanelOpen ? "is-open" : "",
+        isExpanded ? "is-expanded" : "",
+        isPaired ? "is-paired" : "",
+    ].filter(Boolean).join(" ");
+
+    let buttonStyle: CSSProperties | undefined;
+    if (draggingFloatingButton && floatingPosition) {
+        buttonStyle = { left: floatingPosition.left, top: floatingPosition.top };
+    } else if (isDual && anchor) {
+        buttonStyle = { left: anchor.left, top: anchor.top };
+    } else if (floatingPosition) {
+        buttonStyle = { left: floatingPosition.left, top: floatingPosition.top };
+    } else if (isDual) {
+        buttonStyle = { bottom: 148, right: 18 };
+    }
+    if (isPanelOpen) {
+        buttonStyle = { ...buttonStyle, zIndex: 100001 };
+    }
+
+    const floatingButton = showFloatingButton ? (
+        <button
+            type="button"
+            className={buttonClass}
+            aria-label={isPanelOpen ? "关闭提示词查看器" : "打开提示词查看器"}
+            data-positioned={(isDual ? !!anchor : !!floatingPosition) ? "" : undefined}
+            data-dragging={draggingFloatingButton ? "" : undefined}
+            data-dock-side={floatingDockEnabled ? dockSide : undefined}
+            onPointerDown={handleFloatingPointerDown}
+            onPointerMove={handleFloatingPointerMove}
+            onPointerUp={handleFloatingPointerEnd}
+            onPointerCancel={handleFloatingPointerEnd}
+            onClick={handleFloatingButtonClick}
+            style={buttonStyle}
+        >
+            <FileText size={24} strokeWidth={1.9} />
+        </button>
+    ) : null;
+
     if (collapsed) {
-        return (
-            <button
-                type="button"
-                className="prompt-viewer-float-button"
-                aria-label="打开提示词查看器"
-                data-positioned={floatingPosition ? "" : undefined}
-                data-dragging={draggingFloatingButton ? "" : undefined}
-                onPointerDown={handleFloatingPointerDown}
-                onPointerMove={handleFloatingPointerMove}
-                onPointerUp={handleFloatingPointerEnd}
-                onPointerCancel={handleFloatingPointerEnd}
-                onClick={handleFloatingButtonClick}
-                style={floatingPosition ? { left: floatingPosition.left, top: floatingPosition.top } : undefined}
-            >
-                <FileText size={24} strokeWidth={1.9} />
-            </button>
-        );
+        return floatingButton;
     }
 
     const renderCharSelect = (value: string, onChange: (v: string) => void) => (
@@ -822,6 +1062,10 @@ export function DebugPromptPanel() {
     const renderExtraControls = () => (
         <>
             {extraAppId !== "shopping" && renderCharSelect(extraCharacterId, setExtraCharacterId)}
+            {extraAppId==="facing" && <select className="pv-select" aria-label="见面记录" value={selectedMeeting?.id??""} onChange={e=>{setMeetingId(e.target.value);setExtraResult(null);}}>
+                {!facingMeetings.length && <option value="">暂无见面记录</option>}
+                {facingMeetings.map(m=><option key={m.id} value={m.id}>{m.type==="independent"?"独立 · ":""}{m.title||facingMeetingPosition(m).sceneName} · {m.updatedAt.slice(0,10)}</option>)}
+            </select>}
             {extraAppId === "checkphone" && (
                 <select value={checkPhoneAppId} onChange={e => setCheckPhoneAppId(e.target.value as CheckPhoneAppId | "manifest")} className="pv-select">
                     <option value="manifest">桌面清单</option>
@@ -917,13 +1161,15 @@ export function DebugPromptPanel() {
     );
 
     return (
-        <div className="pv-panel" onPointerDown={e => e.stopPropagation()}>
+        <>
+            {floatingButton}
+            <div className="pv-panel" onPointerDown={e => e.stopPropagation()}>
             {/* Header */}
             <div className="pv-header">
                 <span className="pv-header-title">提示词查看器</span>
                 {resultMeta && <span className="pv-header-meta">{resultMeta.characterName}</span>}
                 <span style={{ flex: 1 }} />
-                <button type="button" className="pv-close-btn" aria-label="关闭" onClick={(e) => { e.stopPropagation(); setCollapsed(true); }}>
+                <button type="button" className="pv-close-btn" aria-label="关闭" onClick={(e) => { e.stopPropagation(); handleClosePanel(); }}>
                     <X size={18} strokeWidth={2} />
                 </button>
             </div>
@@ -1004,8 +1250,15 @@ export function DebugPromptPanel() {
                 )}
                 {mode === "story" && (
                     <>
-                        {renderCharSelect(storyCharacterId, setStoryCharacterId)}
-                        {renderPreviewBtn(handleStoryPreview, loading || !storyCharacterId)}
+                        <select value={storyOwnerKey} onChange={e => setStoryOwnerKey(e.target.value)} className="pv-select">
+                            <option value="">选择角色或多人组...</option>
+                            {storyOwnerOptions.map(item => <option key={item.key} value={item.key}>{item.label}</option>)}
+                        </select>
+                        <select value={storySessionId} onChange={e => setStorySessionId(e.target.value)} className="pv-select" disabled={!storyOwnerKey}>
+                            <option value="">选择主线/分线...</option>
+                            {storySessionOptions.map(item => <option key={item.id} value={item.id}>{(item.branchId || "main") === "main" ? "主线" : `分线 ${item.branchOrder ?? ""}`} · {item.branchName || "未命名"}{item.independentStory ? "（独立）" : ""}</option>)}
+                        </select>
+                        {renderPreviewBtn(handleStoryPreview, loading || !storySessionId)}
                     </>
                 )}
                 {mode === "vn" && (
@@ -1030,6 +1283,16 @@ export function DebugPromptPanel() {
             <div ref={scrollRef} className="pv-body">
                 {error && <div className="pv-error">{error}</div>}
 
+                {!!groups.size && <details style={{padding:"8px 0",fontSize:12}}>
+                  <summary>提示词组成 · 约 {estimatedTokens} Tokens</summary>
+                  <div style={{display:"flex",flexWrap:"wrap",gap:5,marginBlock:8}}>
+                    {Array.from(groups,([label,group])=><button key={label} type="button" className="pv-btn" onClick={()=>{
+                        setExpandedIdx(prev=>new Set([...prev,...group.indices]));
+                        requestAnimationFrame(()=>scrollRef.current?.querySelectorAll(".pv-msg")[group.indices[0]]?.scrollIntoView({block:"nearest"}));
+                    }}>{label} · {group.tokens}</button>)}
+                  </div>
+                  <small>按消息来源估算，合并消息归入一个分类。{!groups.has("日历记忆")&&"本次没有单独的日历回忆。"}日历识别规则用于记录新事件。</small>
+                </details>}
                 {displayMessages.map((msg, idx) => {
                     const isExpanded = expandedIdx.has(idx);
                     const textContent = stringifyContent(msg.content);
@@ -1037,13 +1300,24 @@ export function DebugPromptPanel() {
                     const needsTruncation = textContent.length > 120;
                     const markerBadges = splitMarkerBadges(msg.marker);
 
+                    const badgesVisible = badgesShownIdx.has(idx);
+
                     return (
                         <div key={idx} className="pv-msg">
                             <div className="pv-msg-header" onClick={() => toggleExpand(idx)}>
                                 <span className="pv-msg-role" data-role={msg.role}>{msg.role}</span>
-                                {markerBadges.map((badge, bi) => (
-                                    <span key={`${idx}-${bi}`} className="pv-msg-badge">{badge}</span>
-                                ))}
+                                {markerBadges.length > 0 && (
+                                    <button
+                                        type="button"
+                                        className="pv-msg-badge-toggle"
+                                        aria-label={badgesVisible ? "收起组成标签" : "展开组成标签"}
+                                        {...(badgesVisible ? { "data-active": "" } : {})}
+                                        onClick={e => { e.stopPropagation(); toggleBadges(idx); }}
+                                    >
+                                        <Tags size={11} strokeWidth={2} />
+                                        {markerBadges.length}
+                                    </button>
+                                )}
                                 {msg.depth !== undefined && (
                                     <span className="pv-msg-depth">D:{msg.depth} O:{msg.order}</span>
                                 )}
@@ -1052,6 +1326,13 @@ export function DebugPromptPanel() {
                                     {isExpanded ? "▼" : "▶"} {textContent.length}c
                                 </span>
                             </div>
+                            {badgesVisible && markerBadges.length > 0 && (
+                                <div className="pv-msg-badges">
+                                    {markerBadges.map((badge, bi) => (
+                                        <span key={`${idx}-${bi}`} className="pv-msg-badge">{badge}</span>
+                                    ))}
+                                </div>
+                            )}
                             <div className="pv-msg-body" style={{
                                 maxHeight: isExpanded ? undefined : 60,
                                 overflow: isExpanded ? undefined : "hidden",
@@ -1092,5 +1373,6 @@ export function DebugPromptPanel() {
                 </>
             )}
         </div>
+        </>
     );
 }

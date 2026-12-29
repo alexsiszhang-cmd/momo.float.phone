@@ -1,5 +1,6 @@
 "use client";
 
+import { clearImageCalls, imageCallServerResult, IMAGE_CALL_LOG_CHANGED, IMAGE_CALL_STAGE, loadImageCalls, markImageCall } from "@/lib/image-call-log";
 import { useState, useEffect, useMemo, useRef, type CSSProperties } from "react";
 import CSSSchemeBar from "@/components/ui/css-scheme-picker";
 import {
@@ -7,10 +8,15 @@ import {
     saveFollowUpConfig,
     getDefaultFollowUpConfig,
     loadUserIdentities,
-    resolveUserIdentity,
     saveUserIdentities,
     USER_IDENTITIES_UPDATED_EVENT,
 } from "@/lib/settings-storage";
+import {
+    CHAT_SCOPE_UPDATED_EVENT,
+    characterMatchesChatScope,
+    loadChatScope,
+    resolveChatScopeUserIdentity,
+} from "@/lib/chat-scope-storage";
 import { fileToUserAvatarDataUrl } from "@/lib/user-avatar-image";
 import { loadChatAppSettings, saveChatAppSettings } from "@/lib/chat-storage";
 import type { UserIdentity } from "@/components/settings/user-identity";
@@ -25,7 +31,7 @@ import { ChatPluginPageBoundary } from "./chat-plugin-page-boundary";
 import { GlobalChatInfoSettings } from "./global-chat-info-settings";
 import { WalletPanel } from "./wallet-panel";
 import { loadMomentsConfig, saveMomentsConfig, DEFAULT_MOMENTS_CONFIG, type MomentsInteractionConfig, getAllPosts } from "@/lib/moments-storage";
-import { loadChatContacts } from "@/lib/chat-storage";
+import { loadChatContacts, resolveChatCharacterAvatar } from "@/lib/chat-storage";
 import { loadCharacters } from "@/lib/character-storage";
 import { triggerImmediatePost } from "@/lib/moments-engine";
 import type { Character } from "@/lib/character-types";
@@ -40,6 +46,8 @@ import { addChatContact, createOrGetSession } from "@/lib/chat-storage";
 import { kvGet, kvSet, kvRemove } from "@/lib/kv-db";
 import { formatWalletAmount, getWalletBalance, loadWalletState, WALLET_UPDATED_EVENT } from "@/lib/wallet-storage";
 import { ChatFallbackAvatar } from "./chat-fallback-avatar";
+import { ChatScopeSwitcher } from "./chat-scope-switcher";
+import { findChatAltAccount } from "@/lib/chat-alt-account-storage";
 import {
     Loader2,
     Bell,
@@ -151,6 +159,23 @@ function isBrowserNotificationGranted(): boolean {
         && Notification.permission === "granted";
 }
 
+function readScopedUserStats() {
+    const scope = loadChatScope();
+    const altAccount = findChatAltAccount(scope.chatAccountId);
+    const contactsCount = (altAccount
+        ? altAccount.friendCharacterIds
+        : loadChatContacts().map(contact => contact.characterId))
+        .filter(characterId => characterMatchesChatScope(characterId, scope)).length;
+    const userPostsCount = getAllPosts().filter(post => post.authorType === "user"
+        && (post.chatAccountId || null) === scope.chatAccountId
+        && (Boolean(scope.chatAccountId) || !scope.userIdentityId || !post.userIdentityId || post.userIdentityId === scope.userIdentityId)).length;
+    return {
+        chats: contactsCount,
+        moments: userPostsCount,
+        visitors: 1234 + contactsCount * 17 + userPostsCount * 43,
+    };
+}
+
 /* ══════════════════════════════════════════
    Main export
    ══════════════════════════════════════════ */
@@ -181,7 +206,7 @@ export function UserProfilePanel({ onClose, className }: UserProfilePanelProps) 
     });
 
     useEffect(() => {
-        setIdentity(resolveUserIdentity());
+        setIdentity(resolveChatScopeUserIdentity());
         const settings = loadChatAppSettings();
         const browserGranted = isBrowserNotificationGranted();
         setNotifEnabled(settings.browserNotificationsEnabled === true && browserGranted);
@@ -197,35 +222,37 @@ export function UserProfilePanel({ onClose, className }: UserProfilePanelProps) 
         });
 
         // Fetch dynamic user stats
-        try {
-            const contactsCount = loadChatContacts().length;
-            const userPostsCount = getAllPosts().filter(p => p.authorType === "user").length;
-            setUserStats({
-                chats: contactsCount,
-                moments: userPostsCount,
-                visitors: 1234 + contactsCount * 17 + userPostsCount * 43 // simple deterministic mock equation
-            });
-        } catch (e) { }
+        try { setUserStats(readScopedUserStats()); } catch { }
     }, []);
 
     useEffect(() => {
-        const syncIdentity = () => setIdentity(resolveUserIdentity());
+        const syncIdentity = () => {
+            setIdentity(resolveChatScopeUserIdentity());
+            try { setUserStats(readScopedUserStats()); } catch { }
+        };
         window.addEventListener(USER_IDENTITIES_UPDATED_EVENT, syncIdentity);
-        return () => window.removeEventListener(USER_IDENTITIES_UPDATED_EVENT, syncIdentity);
+        window.addEventListener(CHAT_SCOPE_UPDATED_EVENT, syncIdentity);
+        return () => {
+            window.removeEventListener(USER_IDENTITIES_UPDATED_EVENT, syncIdentity);
+            window.removeEventListener(CHAT_SCOPE_UPDATED_EVENT, syncIdentity);
+        };
     }, []);
 
     const handleProfileAvatarChange = async (file?: File) => {
         if (!file) return;
-        const currentIdentity = resolveUserIdentity();
+        const currentIdentity = resolveChatScopeUserIdentity();
         if (!currentIdentity) {
             window.alert("请先在设置的“用户信息”中创建用户身份");
             return;
         }
         try {
             const avatarUrl = await fileToUserAvatarDataUrl(file);
+            const currentScope = loadChatScope();
+            const altAccount = findChatAltAccount(currentScope.chatAccountId);
+            const targetIdentityId = altAccount?.userIdentityId || currentIdentity.id;
             const identities = loadUserIdentities();
             saveUserIdentities(identities.map(item => (
-                item.id === currentIdentity.id ? { ...item, avatarUrl } : item
+                item.id === targetIdentityId ? { ...item, avatarUrl } : item
             )));
         } catch (error) {
             console.error("更新用户资料头像失败", error);
@@ -355,7 +382,12 @@ export function UserProfilePanel({ onClose, className }: UserProfilePanelProps) 
                     display: none;
                 }
             `}</style>
-            <PageShell title="" onBack={onClose} className={`user-profile-page-root ${className || ""}`}>
+            <PageShell
+                title=""
+                onBack={onClose}
+                rightAction={<ChatScopeSwitcher />}
+                className={`user-profile-page-root ${className || ""}`}
+            >
                 <div className="relative z-[1] w-full max-w-2xl mx-auto flex flex-col pb-8">
                     
                     {/* User Info & Stats Block */}
@@ -419,6 +451,7 @@ export function UserProfilePanel({ onClose, className }: UserProfilePanelProps) 
                     <button
                         type="button"
                         className="mx-4 mb-4 rounded-2xl overflow-hidden text-left relative min-h-[132px] p-5 flex flex-col justify-between"
+                        data-reverse-target="assets"
                         onClick={() => { window.dispatchEvent(new CustomEvent("chat-hide-tabbar", { detail: true })); setShowWalletPanel(true); }}
                         style={{ background: "#eaf5ff", boxShadow: "0 8px 24px rgba(0,0,0,0.025)", border: "1px solid rgba(255,255,255,0.72)", color: "#172033" }}
                     >
@@ -598,6 +631,7 @@ function ChatCSSEditor({ onBack }: { onBack: () => void }) {
 function FollowUpSettingsEditor({ onBack }: { onBack: () => void }) {
     const defaults = getDefaultFollowUpConfig();
     const [config, setConfig] = useState<FollowUpConfig>(defaults);
+    const characters = loadCharacters();
 
     useEffect(() => {
         setConfig(loadFollowUpConfig());
@@ -617,6 +651,38 @@ function FollowUpSettingsEditor({ onBack }: { onBack: () => void }) {
     return (
         <PageShell title="追发设置" onBack={onBack} className="absolute inset-0 z-[100]">
             <div className="page-menu profile-settings-menu">
+                <div className="menu-group">
+                    <div className="menu-item">
+                        <ProfileSettingsIcon icon={MessageSquare} color={CONTENT_APP_ACCENTS.chat} />
+                        <div className="menu-label-group">
+                            <span className="menu-label">关闭角色追发消息</span>
+                            <span className="menu-desc">开启后所有角色默认不再追发</span>
+                        </div>
+                        <Toggle checked={config.disableAllCharacters} onChange={value => updateConfig({ disableAllCharacters: value })} />
+                    </div>
+                    {config.disableAllCharacters && characters.map(character => {
+                        const allowed = config.allowCharacterIds.includes(character.id);
+                        return (
+                            <div className="menu-item" key={character.id}>
+                                <div className="h-9 w-9 shrink-0 overflow-hidden rounded-full bg-[var(--c-input)]">
+                                    {resolveChatCharacterAvatar(character) ? <img src={resolveChatCharacterAvatar(character)} alt="" className="h-full w-full object-cover" /> : <ChatFallbackAvatar />}
+                                </div>
+                                <div className="menu-label-group">
+                                    <span className="menu-label">{character.name || "未命名角色"}</span>
+                                    <span className="menu-desc">{allowed ? "例外：允许追发" : "跟随全局：关闭追发"}</span>
+                                </div>
+                                <Toggle
+                                    checked={allowed}
+                                    onChange={value => updateConfig({
+                                        allowCharacterIds: value
+                                            ? Array.from(new Set([...config.allowCharacterIds, character.id]))
+                                            : config.allowCharacterIds.filter(id => id !== character.id),
+                                    })}
+                                />
+                            </div>
+                        );
+                    })}
+                </div>
                 <p className="menu-group-desc mx-2">
                     延迟计算：焦虑值={config.anxietyThreshold} → {config.anxietyMaxDelay}秒，焦虑值=100 → {config.anxietyMinDelay}秒，中间线性插值。焦虑值&lt;{config.anxietyThreshold}时不追发。
                 </p>
@@ -691,6 +757,10 @@ function FollowUpSettingsEditor({ onBack }: { onBack: () => void }) {
    ══════════════════════════════════════════ */
 function ApiLogViewer({ onBack }: { onBack: () => void }) {
     const [logs, setLogs] = useState<DebugInfo[]>([]);
+    const [imageLogs, setImageLogs] = useState(loadImageCalls);
+    const [logType, setLogType] = useState<"text" | "image">("text");
+    const [imageNotice, setImageNotice] = useState("");
+    const [checkingImage, setCheckingImage] = useState("");
     const [expandedId, setExpandedId] = useState<string | null>(null);
     // 来源过滤：hiddenSources 里记录被取消勾选的来源；空集 = 全部显示。
     // 选择器收进右上角三点按钮打开的底部弹窗，列表区不再占一块
@@ -699,6 +769,9 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
 
     useEffect(() => {
         setLogs([...getApiLogs()].reverse());
+        const refresh = () => setImageLogs(loadImageCalls());
+        window.addEventListener(IMAGE_CALL_LOG_CHANGED, refresh);
+        return () => window.removeEventListener(IMAGE_CALL_LOG_CHANGED, refresh);
     }, []);
 
     // 从日志里提取所有来源（聊天角色名 / 记忆总结·角色名 等标签）
@@ -743,7 +816,7 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
             title="后台记录"
             onBack={onBack}
             className="absolute inset-0 z-[100]"
-            rightAction={logs.length > 0 ? (
+            rightAction={logType === "text" && logs.length > 0 ? (
                 <button
                     type="button"
                     className="page-back-btn"
@@ -756,7 +829,38 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
             ) : undefined}
         >
             <div className="page-menu">
-                {logs.length === 0 ? (
+                <div className="menu-group">
+                    <button className="menu-item" type="button" aria-pressed={logType === "text"} onClick={() => setLogType("text")}>文字调用</button>
+                    <button className="menu-item" type="button" aria-pressed={logType === "image"} onClick={() => setLogType("image")}>生图调用</button>
+                </div>
+                {logType === "image" ? <>
+                    {imageNotice && <p className="menu-desc" role="status">{imageNotice}</p>}
+                    {imageLogs.length === 0 && <p className="menu-desc">暂无生图记录</p>}
+                    {imageLogs.map(item => <div key={item.id} className="menu-group">
+                        <div className="menu-item"><div className="menu-label-group">
+                            <strong className="menu-label">{IMAGE_CALL_STAGE[item.stage]}</strong>
+                            <small className="menu-desc">{[formatTime(item.at), item.source, item.model, item.mode].filter(Boolean).join(" · ")}</small>
+                            <small className="menu-desc">请求编号 {item.id}</small>
+                        </div></div>
+                        {item.server && <button className="menu-item" type="button" disabled={!!checkingImage} onClick={() => {
+                            setCheckingImage(item.id); setImageNotice("");
+                            void imageCallServerResult(item.id).then(remote => {
+                                if (remote) {
+                                    if (item.stage !== "saved" && item.stage !== "received") markImageCall(item.id, { stage: remote.stage, recoverable: remote.recoverable });
+                                    setImageNotice(IMAGE_CALL_STAGE[remote.stage]);
+                                } else setImageNotice("服务端暂无可查结果。");
+                            }).catch(() => setImageNotice("查询失败，请稍后重试。")).finally(() => setCheckingImage(""));
+                        }}>{checkingImage === item.id ? "正在处理…" : "查询状态"}</button>}
+                        {(item.server || item.recoverable) && <button className="menu-item" type="button" disabled={!!checkingImage} onClick={() => {
+                            setCheckingImage(item.id); setImageNotice("");
+                            void import("@/lib/image-generation-service").then(mod => mod.downloadImageCallResult(item.id))
+                                .then(() => setImageNotice("已取回原图。"))
+                                .catch(error => setImageNotice(error instanceof Error ? error.message : "原图取回失败。"))
+                                .finally(() => setCheckingImage(""));
+                        }}>取回原图</button>}
+                    </div>)}
+                    {!!imageLogs.length && <button type="button" className="menu-item" onClick={clearImageCalls}>清除生图调用记录</button>}
+                </> : logs.length === 0 ? (
                     <div className="ui-empty">
                         <span className="menu-desc">还没有 API 调用记录</span>
                     </div>
@@ -970,6 +1074,21 @@ function InlineMomentsSettings({ onBack }: { onBack: () => void }) {
         <PageShell title="朋友圈互动设置" onBack={onBack} className="absolute inset-0 z-[100]">
             <div className="page-menu profile-settings-menu">
                 <div className="menu-group">
+                    <label className="menu-item"><span className="menu-label">朋友圈生图模式</span>
+                        <select aria-label="朋友圈生图模式" value={config.imageMode}
+                            onChange={event => update({ imageMode: event.target.value === "always" ? "always" : event.target.value === "legacy" ? "legacy" : "scene" })}>
+                            <option value="scene">场景优先</option>
+                            <option value="legacy">角色优先</option>
+                            <option value="always">始终出镜</option>
+                        </select>
+                    </label>
+                    <div className="menu-item menu-desc">{config.imageMode === "always"
+                        ? "角色发帖有配图时，首次生图和重新生成都会附上角色参考图，要求本人露脸。参考图可能增加单次费用。缺图、未启用或使用 NovelAI 时会暂停生图。不会自动重试。"
+                        : config.imageMode === "legacy"
+                            ? "优先让发帖角色入镜，使用已启用的角色参考图。仍允许纯景物照。"
+                            : "保留风景和物件特写。只有明确出镜的人物才使用对应参考图。"}</div>
+                </div>
+                <div className="menu-group">
                     <ProfileSettingsSliderItem
                         icon={Radio}
                         color={CONTENT_APP_ACCENTS.moments}
@@ -1140,7 +1259,7 @@ function InlineMomentsSettings({ onBack }: { onBack: () => void }) {
                     {showAutoPostList && enriched.map(c => (
                         <div key={c.characterId} className="menu-item" style={{ cursor: "default" }}>
                             <div className="chat-contact-avatar" style={{ width: 32, height: 32 }}>
-                                {c.char.avatar ? <img src={c.char.avatar} alt="" /> : <ChatFallbackAvatar />}
+                                {resolveChatCharacterAvatar(c.char) ? <img src={resolveChatCharacterAvatar(c.char)} alt="" /> : <ChatFallbackAvatar />}
                             </div>
                             <div className="menu-label-group">
                                 <span className="menu-label">{c.char.name}</span>
@@ -1180,8 +1299,8 @@ function InlineMomentsSettings({ onBack }: { onBack: () => void }) {
                                     <div className="chat-contact-avatar"
                                         style={selectedIds.has(c.characterId) ? { outline: "3px solid var(--c-success)", outlineOffset: "2px" } : undefined}
                                     >
-                                        {c.char.avatar ? (
-                                            <img src={c.char.avatar} alt="" />
+                                        {resolveChatCharacterAvatar(c.char) ? (
+                                            <img src={resolveChatCharacterAvatar(c.char)} alt="" />
                                         ) : (
                                             <ChatFallbackAvatar />
                                         )}

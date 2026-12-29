@@ -191,7 +191,10 @@ export async function listObjects(
     cache: "no-store",
   }, CONTROL_TIMEOUT_MS, "列举"));
   if (!res.ok) throw new Error(await describeError(res));
-  const rows = (await res.json().catch(() => [])) as Array<Record<string, unknown>>;
+  const rows = (await res.json()) as Array<Record<string, unknown>>;
+  if (!Array.isArray(rows) || rows.some(row => !row || typeof row.name !== "string" || !row.name)) {
+    throw new Error("云端对象列表不完整，已停止操作。");
+  }
   return (Array.isArray(rows) ? rows : []).map(row => ({
     name: String(row.name ?? ""),
     size: Number((row.metadata as Record<string, unknown> | undefined)?.size ?? 0),

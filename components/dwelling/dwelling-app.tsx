@@ -1,11 +1,13 @@
 "use client";
 
+import { ImageFavoriteButton } from "@/components/favorites/image-favorite-button";
 import { useState, useEffect, useCallback, useRef } from "react";
-import { ChevronLeft, RefreshCw, Trash2, Wand2, X } from "lucide-react";
+import { ChevronLeft, Compass, RefreshCw, Trash2, Wand2, X } from "lucide-react";
 import type { Character } from "@/lib/character-types";
 import { loadCharacters } from "@/lib/character-storage";
 import type { DwellingLayout, DwellingRoom, DwellingFurniture, DwellingFurnitureItem } from "@/lib/dwelling-storage";
 import {
+    readDwellingLayoutCache,
     loadDwellingLayout,
     saveDwellingLayout,
     clearDwellingData,
@@ -19,6 +21,8 @@ import { generateDwellingLayout, generateItemHtml, type DwellingRefreshMode } fr
 import { pinyin } from "pinyin-pro";
 import { getDwellingImageAvailability, generateDwellingRoomImage, cancelDwellingRoomImage } from "@/lib/dwelling-image";
 import { deleteMediaRef, loadMediaObjectUrl } from "@/lib/media-cache-storage";
+import { retainImageProducts } from "@/lib/generated-image-products";
+import { useImageRestoreRevision } from "@/components/ui/use-image-restore-revision";
 import { RoomView, type DwellingRoomImageStatus } from "./room-view";
 import { StoryHtmlRenderer } from "@/components/ui/story-html-renderer";
 
@@ -40,6 +44,12 @@ type CharState = {
     imageErrors: Record<string, string>;
     /** 正在生图的 roomId 集合 */
     generatingImageRooms: Set<string>;
+    /** 一键探索：是否进行中 / 总数 / 已处理 / 当前物品名 / 用户已点停止 */
+    batchExploring: boolean;
+    batchTotal: number;
+    batchDone: number;
+    batchCurrent: string | null;
+    batchCancelled: boolean;
 };
 
 type ItemDetail = {
@@ -58,7 +68,7 @@ const charStates = new Map<string, CharState>();
 
 function getCharState(charId: string): CharState {
     let s = charStates.get(charId);
-    if (!s) { s = { layout: null, isGenerating: false, error: null, loaded: false, itemHtmlCache: {}, loadingItemKeys: new Set(), lastItemError: null, imageErrors: {}, generatingImageRooms: new Set() }; charStates.set(charId, s); }
+    if (!s) { s = { layout: null, isGenerating: false, error: null, loaded: false, itemHtmlCache: {}, loadingItemKeys: new Set(), lastItemError: null, imageErrors: {}, generatingImageRooms: new Set(), batchExploring: false, batchTotal: 0, batchDone: 0, batchCurrent: null, batchCancelled: false }; charStates.set(charId, s); }
     return s;
 }
 
@@ -79,6 +89,7 @@ function charChipEn(name: string): string {
 }
 
 export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
+    const restoreRevision = useImageRestoreRevision();
     const [characters, setCharacters] = useState<Character[]>([]);
     const [activeCharId, setActiveCharId] = useState<string | null>(null);
     const [activeRoomIdx, setActiveRoomIdx] = useState(0);
@@ -86,11 +97,18 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
     const rerender = () => forceUpdate(n => n + 1);
     const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
     const [showRefreshConfirm, setShowRefreshConfirm] = useState(false);
+    /** 一键探索确认：count 为本次会探索（= 调用模型）的物品数，0 表示都探索过了 */
+    const [exploreAllConfirm, setExploreAllConfirm] = useState<{ charId: string; count: number } | null>(null);
     const [itemDetail, setItemDetail] = useState<ItemDetail | null>(null);
     const [imageEnabled, setImageEnabled] = useState(true);
     const [imageConfigured, setImageConfigured] = useState(false);
     const activeCharIdRef = useRef<string | null>(null);
     const activeRoomIdxRef = useRef(0);
+    // 一键探索可能跑好几分钟，结束时要读最新的可见状态和回调，不能用发起时的闭包
+    const visibleRef = useRef(visible);
+    visibleRef.current = visible;
+    const onIdleRef = useRef(onIdle);
+    onIdleRef.current = onIdle;
 
     useEffect(() => {
         setImageEnabled(loadDwellingImageEnabled());
@@ -121,20 +139,6 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
         const chars = loadCharacters();
         setCharacters(chars);
         if (chars.length === 1) setActiveCharId(chars[0].id);
-        // Pre-load all characters' cached layouts + item HTML so ✓ shows immediately
-        (async () => {
-            for (const c of chars) {
-                const cs = getCharState(c.id);
-                if (cs.loaded) continue;
-                const cached = await loadDwellingLayout(c.id);
-                cs.loaded = true;
-                if (cached) {
-                    cs.layout = cached.layout;
-                    cs.itemHtmlCache = loadAllItemHtmlForChar(c.id);
-                }
-            }
-            rerender();
-        })();
     }, []);
 
     useEffect(() => {
@@ -146,10 +150,15 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
         (async () => {
             const cached = await loadDwellingLayout(activeCharId);
             if (cancelled) return;
-            cs.loaded = true;
-            if (cached) {
-                cs.layout = cached.layout;
-                cs.itemHtmlCache = loadAllItemHtmlForChar(activeCharId);
+            try {
+                const pages = cached ? await loadAllItemHtmlForChar(activeCharId) : {};
+                if (cancelled) return;
+                cs.itemHtmlCache = pages;
+                cs.layout = cached?.layout ?? null;
+                cs.loaded = true;
+            } catch {
+                if (cancelled) return;
+                cs.error = "物品记录读取失败，请重新打开栖所。";
             }
             rerender();
         })();
@@ -250,6 +259,8 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
         }
 
         if (assetId) {
+            try { await retainImageProducts([{ id: JSON.stringify(["dwelling", charId, roomId, assetId]), source: "dwelling", ownerKey: `single:${charId}`, participantIds: [charId], mediaRef: assetId, title: room.name, description: room.imagePrompt || room.description, roomId, createdAt: new Date().toISOString() }]); }
+            catch { cs.imageErrors[roomId] = "成品索引保存失败，请备份本次图片。"; }
             const old = room.imageAssetId;
             room.imageAssetId = assetId;
             if (old && old !== assetId) void deleteMediaRef(old);
@@ -281,9 +292,7 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
                 if (url) {
                     roomImageUrls.set(ref, url);
                 } else if (cs.layout && cs.layout.rooms.includes(room)) {
-                    // 媒体已丢失：清掉引用，回氛围底并允许重新生成
-                    room.imageAssetId = undefined;
-                    void saveDwellingLayout(activeCharId, cs.layout);
+                    cs.imageErrors[room.id] = "原图尚未恢复，可导入图片专项备份补回，或手动重新生成。";
                 }
                 rerender();
             })();
@@ -293,7 +302,7 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
         if (imageEnabled && imageConfigured && !cs.generatingImageRooms.has(room.id) && !cs.imageErrors[room.id]) {
             void handleGenerateRoomImage(activeCharId, room.id);
         }
-    }, [activeCharId, activeRoomIdx, imageEnabled, imageConfigured, visible, csForImage, roomForImage, handleGenerateRoomImage]);
+    }, [activeCharId, activeRoomIdx, imageEnabled, imageConfigured, visible, csForImage, roomForImage, handleGenerateRoomImage, restoreRevision]);
 
     function openItemDetail(room: DwellingRoom, furniture: DwellingFurniture, item: DwellingFurnitureItem, html: string) {
         setItemDetail({
@@ -334,6 +343,85 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
         rerender();
     }
 
+    // ── 一键探索全部物品 ──
+    // 只处理还没探索过、也不在单独探索中的物品；和单件探索共用 loadingItemKeys，互相不会重复生成。
+    function collectUnexploredItems(cs: CharState) {
+        const entries: { room: DwellingRoom; furniture: DwellingFurniture; item: DwellingFurnitureItem }[] = [];
+        for (const room of cs.layout?.rooms ?? []) {
+            for (const furniture of room.furniture) {
+                for (const item of furniture.items) {
+                    const key = itemKey(room.id, item.id);
+                    if (cs.itemHtmlCache[key] || cs.loadingItemKeys.has(key)) continue;
+                    entries.push({ room, furniture, item });
+                }
+            }
+        }
+        return entries;
+    }
+
+    function requestExploreAll(charId: string) {
+        const cs = getCharState(charId);
+        if (cs.isGenerating || cs.batchExploring || !cs.layout) return;
+        setExploreAllConfirm({ charId, count: collectUnexploredItems(cs).length });
+    }
+
+    async function handleExploreAll(charId: string) {
+        const cs = getCharState(charId);
+        const layout = cs.layout;
+        if (cs.isGenerating || cs.batchExploring || !layout) return;
+        const entries = collectUnexploredItems(cs);
+        if (entries.length === 0) return;
+
+        cs.batchExploring = true;
+        cs.batchTotal = entries.length;
+        cs.batchDone = 0;
+        cs.batchCurrent = null;
+        cs.batchCancelled = false;
+        cs.lastItemError = null;
+        rerender();
+
+        try {
+            for (const { room, furniture, item } of entries) {
+                if (cs.batchCancelled || cs.layout !== layout) break;
+                const key = itemKey(room.id, item.id);
+                // 批量途中用户自己点开过的物品：已有结果或正在生成，直接跳过
+                if (cs.itemHtmlCache[key] || cs.loadingItemKeys.has(key)) {
+                    cs.batchDone += 1;
+                    rerender();
+                    continue;
+                }
+                cs.batchCurrent = item.name;
+                cs.loadingItemKeys.add(key);
+                rerender();
+                const { html, error } = await generateItemHtml(charId, room.name, furniture.label, item.name, item.preview);
+                cs.loadingItemKeys.delete(key);
+                if (html && cs.layout === layout) {
+                    cs.itemHtmlCache[key] = html;
+                    void saveItemHtml(charId, room.id, item.id, html);
+                }
+                cs.batchDone += 1;
+                if (!html) {
+                    // 失败多半是接口或额度问题，继续只会接着失败、白白消耗，直接停下
+                    cs.lastItemError = error || "探索失败";
+                    break;
+                }
+                rerender();
+            }
+        } finally {
+            cs.batchExploring = false;
+            cs.batchCurrent = null;
+            cs.batchCancelled = false;
+            rerender();
+            const busy = [...charStates.values()].some(state => state.isGenerating || state.batchExploring || state.loadingItemKeys.size > 0);
+            if (!visibleRef.current && !busy) onIdleRef.current?.();
+        }
+    }
+
+    function handleStopExploreAll(charId: string) {
+        getCharState(charId).batchCancelled = true;
+        rerender();
+    }
+
     const cs = activeCharId ? getCharState(activeCharId) : null;
     const activeRoom = cs?.layout?.rooms[activeRoomIdx] ?? null;
 
@@ -352,7 +440,7 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
                             <button key={c.id} className="dwelling-char-chip"
                                 data-active={activeCharId === c.id ? "true" : undefined}
                                 onClick={() => { setActiveCharId(c.id); setActiveRoomIdx(0); setItemDetail(null); }}>
-                                <span className="dw-chip-zh">{c.name}{s.isGenerating ? " …" : s.layout ? " ✓" : ""}</span>
+                                <span className="dw-chip-zh">{c.name}{s.isGenerating ? " …" : (s.layout || (!s.loaded && readDwellingLayoutCache(c.id))) ? " ✓" : ""}</span>
                                 {charChipEn(c.name) && <span className="dw-chip-en">{charChipEn(c.name)}</span>}
                             </button>
                         );
@@ -404,13 +492,26 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
                         </button>
                     ))}
                     <div className="dw-tabs-actions">
-                        <button className="dw-tab-action" onClick={() => setShowRefreshConfirm(true)} disabled={cs.isGenerating} title="重新生成">
+                        <button className="dw-tab-action" onClick={() => requestExploreAll(activeCharId!)} disabled={cs.isGenerating || cs.batchExploring} title="一键探索全部物品" aria-label="一键探索全部物品">
+                            <Compass size={13} />
+                        </button>
+                        <button className="dw-tab-action" onClick={() => setShowRefreshConfirm(true)} disabled={cs.isGenerating || cs.batchExploring} title="重新生成">
                             <RefreshCw size={13} />
                         </button>
-                        <button className="dw-tab-action dw-tab-action-danger" onClick={() => setShowDeleteConfirm(true)} disabled={cs.isGenerating} title="删除布局">
+                        <button className="dw-tab-action dw-tab-action-danger" onClick={() => setShowDeleteConfirm(true)} disabled={cs.isGenerating || cs.batchExploring} title="删除布局">
                             <Trash2 size={13} />
                         </button>
                     </div>
+                </div>
+            )}
+
+            {cs?.batchExploring && (
+                <div className="dw-batch-bar" role="status" aria-live="polite">
+                    <span className="dwelling-spinner" style={{ width: 14, height: 14, borderWidth: 2 }} />
+                    <span className="dw-batch-text">
+                        {cs.batchCancelled ? "正在停止…" : `正在探索 ${cs.batchCurrent ?? "…"}`} · {cs.batchDone}/{cs.batchTotal}
+                    </span>
+                    <button className="dw-batch-cancel" onClick={() => handleStopExploreAll(activeCharId!)} disabled={cs.batchCancelled}>停止</button>
                 </div>
             )}
 
@@ -421,6 +522,7 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
                 else if (imageEnabled && assetUrl) imageStatus = "ready";
                 else if (imageEnabled && imageConfigured && cs.imageErrors[activeRoom.id]) imageStatus = "failed";
                 return (
+                    <>{activeRoom.imageAssetId && <ImageFavoriteButton category="dwelling" sourceId={`${activeRoom.id}:${activeRoom.imageAssetId}`} mediaUrl={activeRoom.imageAssetId} title={activeRoom.name} participantIds={activeCharId?[activeCharId]:[]} />}
                     <RoomView
                         room={activeRoom}
                         itemHtmlCache={cs.itemHtmlCache}
@@ -454,7 +556,7 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
                         }}
                         onRetryImage={() => { if (activeCharId) void handleGenerateRoomImage(activeCharId, activeRoom.id); }}
                         onCancelImage={() => { if (activeCharId) cancelDwellingRoomImage(activeCharId, activeRoom.id); }}
-                    />
+                    /></>
                 );
             })()}
             {itemDetail && (
@@ -503,6 +605,36 @@ export function DwellingApp({ onClose, visible, onIdle }: DwellingAppProps) {
                             </button>
                             <button className="dw-confirm-btn dw-confirm-btn-cancel" style={{ marginTop: 4 }} onClick={() => setShowRefreshConfirm(false)}>取消</button>
                         </div>
+                    </div>
+                </div>
+            )}
+
+            {/* 一键探索确认：先说清楚会调用几次模型 */}
+            {exploreAllConfirm && (
+                <div className="dw-confirm-overlay">
+                    <div className="dw-confirm-shade" onClick={() => setExploreAllConfirm(null)} />
+                    <div className="dw-confirm-card">
+                        <div className="dw-confirm-title">一键探索</div>
+                        {exploreAllConfirm.count > 0 ? (
+                            <>
+                                <div className="dw-confirm-msg">
+                                    还有 {exploreAllConfirm.count} 件物品没有探索过<br />
+                                    全部探索会调用 {exploreAllConfirm.count} 次模型<br />
+                                    过程中可以随时停止
+                                </div>
+                                <div className="dw-confirm-actions">
+                                    <button className="dw-confirm-btn dw-confirm-btn-cancel" onClick={() => setExploreAllConfirm(null)}>再想想</button>
+                                    <button className="dw-confirm-btn" onClick={() => { const { charId } = exploreAllConfirm; setExploreAllConfirm(null); void handleExploreAll(charId); }}>开始探索</button>
+                                </div>
+                            </>
+                        ) : (
+                            <>
+                                <div className="dw-confirm-msg">这里的物品都已经探索过了</div>
+                                <div className="dw-confirm-actions">
+                                    <button className="dw-confirm-btn" onClick={() => setExploreAllConfirm(null)}>知道了</button>
+                                </div>
+                            </>
+                        )}
                     </div>
                 </div>
             )}

@@ -1,10 +1,29 @@
 "use client";
 
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { NativeTimelineEntry } from "@/lib/short-term-assembler";
+import { getNativeTimelineEntryKey } from "@/lib/native-timeline-key";
 import { buildTwoLevelMomentThreads } from "@/lib/moments-comment-threading";
 import { findStickerByName } from "@/lib/sticker-data";
 import { getChatImageFromIndexedDB } from "@/lib/chat-asset-storage";
+
+/* ================================================================
+   标签筛选：顶部胶囊按来源收纳过滤
+   ================================================================ */
+
+/** 固定展示常用来源，其余来源归入其他 APP。 */
+export const MEMORY_SOURCE_TAG_ORDER: readonly string[] = ["私聊", "群聊", "查手机", "朋友圈", "剧情", "面对面", "其他APP"];
+
+/** 事件来源 → 筛选标签（其余来源一律归入「其他APP」收纳） */
+export function getMemoryEventSourceTag(evt: NativeTimelineEntry): string {
+    const app = evt.sourceApp;
+    if (app === "chat") return evt.sourceDetail === "group" ? "群聊" : "私聊";
+    if (app === "checkphone") return "查手机";
+    if (app === "moments") return "朋友圈";
+    if (app === "story") return "剧情";
+    if (app === "facing") return "面对面";
+    return "其他APP";
+}
 
 /* ================================================================
    Parsed types — structured data extracted from pre-formatted content
@@ -63,7 +82,7 @@ type ParsedProjection = {
     type: "projection";
     id: string;
     timestamp: string;
-    source: "story" | "vn" | "map" | "game" | "diary" | "xiaohongshu" | "interview_magazine" | "cocreate" | "checkphone" | "custom_app" | "chat_offline";
+    source: "story" | "vn" | "map" | "game" | "diary" | "xiaohongshu" | "interview_magazine" | "cocreate" | "checkphone" | "custom_app" | "chat_offline" | "facing";
     label: string;
     message: string;
 };
@@ -78,6 +97,7 @@ type TimelineCluster = {
     tags: string[];
     excerpts: string[];
     entryCount: number;
+    entryIds: string[];
 };
 
 /* ================================================================
@@ -122,7 +142,7 @@ function parseEntry(evt: NativeTimelineEntry, userName: string): ParsedEntry | n
                 id: evt.id,
                 timestamp: evt.timestamp,
                 sender: m[1],
-                isUser: m[1] === userName,
+                isUser: evt.authorType ? evt.authorType === "user" : m[1] === userName,
                 message: inner ? inner[1] : raw,
                 innerMonologue: inner ? inner[2] : undefined,
             };
@@ -139,10 +159,15 @@ function parseEntry(evt: NativeTimelineEntry, userName: string): ParsedEntry | n
                 timestamp: evt.timestamp,
                 groupName: m[1],
                 sender: m[2],
-                isUser: m[2] === userName,
+                isUser: evt.authorType ? evt.authorType === "user" : m[2] === userName,
                 message: m[3],
             };
         }
+    }
+
+    if (evt.sourceApp === "facing") {
+        return { type: "projection", id: evt.id, timestamp: evt.timestamp, source: "facing",
+            label: "面对面", message: content.replace(/^\[[^\]]+\]\s*/, "") };
     }
 
     // Custom app timeline events.
@@ -171,10 +196,10 @@ function parseEntry(evt: NativeTimelineEntry, userName: string): ParsedEntry | n
         };
     }
 
-    if (evt.sourceApp === "story" || evt.sourceApp === "vn" || evt.sourceApp === "map" || evt.sourceApp === "game" || evt.sourceApp === "xiaohongshu" || evt.sourceApp === "checkphone" || evt.sourceApp === "interview_magazine" || evt.sourceApp === "cocreate" || (evt.sourceApp === "diary" && (evt.sourceDetail === "diary_entry" || evt.sourceDetail === "notewall"))) {
+    if (evt.sourceApp === "story" || evt.sourceApp === "vn" || evt.sourceApp === "map" || evt.sourceApp === "game" || evt.sourceApp === "xiaohongshu" || evt.sourceApp === "checkphone" || evt.sourceApp === "interview_magazine" || evt.sourceApp === "cocreate" || (evt.sourceApp === "diary" && (evt.sourceDetail === "diary_entry" || evt.sourceDetail === "notewall" || evt.sourceDetail === "personal_note_reaction"))) {
         const source = evt.sourceApp as "story" | "vn" | "map" | "game" | "diary" | "xiaohongshu" | "interview_magazine" | "cocreate" | "checkphone";
-        const label = source === "story" ? "剧情" : source === "vn" ? "漫卷" : source === "map" ? "冒险" : source === "game" ? "小游戏" : source === "xiaohongshu" ? "小红书" : source === "checkphone" ? "查手机" : source === "interview_magazine" ? "访谈" : source === "cocreate" ? "共创" : evt.sourceDetail === "diary_entry" ? "日记" : "便签墙";
-        const stripped = content.replace(/^\[(?:事件|剧情|漫卷|梦境|跑团游戏|小游戏|日记|便签墙|小红书|查手机|访谈|共创)(?: [^\]]+)?\]\s*/, "");
+        const label = source === "story" ? "剧情" : source === "vn" ? "漫卷" : source === "map" ? "冒险" : source === "game" ? "小游戏" : source === "xiaohongshu" ? "小红书" : source === "checkphone" ? "查手机" : source === "interview_magazine" ? "访谈" : source === "cocreate" ? "共创" : evt.sourceDetail === "personal_note_reaction" ? "手记偷看" : evt.sourceDetail === "diary_entry" ? "日记" : "便签墙";
+        const stripped = content.replace(/^\[(?:事件|剧情|漫卷|梦境|跑团游戏|小游戏|日记|手记|便签墙|小红书|查手机|访谈|共创)(?: [^\]]+)?\]\s*/, "");
         return {
             type: "projection",
             id: evt.id,
@@ -323,6 +348,7 @@ function buildCluster(entries: ParsedEntry[]): TimelineCluster {
         tags: Array.from(tagSet),
         excerpts,
         entryCount: entries.length,
+        entryIds: entries.map(entry => entry.id),
     };
 }
 
@@ -598,27 +624,50 @@ function ClusterDetail({ cluster }: { cluster: TimelineCluster }) {
 type Props = {
     events: NativeTimelineEntry[];
     userName: string;
+    activeTags?: ReadonlySet<string>;
+    selectionMode?: boolean;
+    selectedEventIds?: ReadonlySet<string>;
+    onToggleCluster?: (eventIds: string[]) => void;
 };
+
+const EMPTY_ACTIVE_TAGS: ReadonlySet<string> = new Set<string>();
 
 // 每批渲染的簇数：全部一次性渲染会在重数据账号上把 DOM 撑爆
 const CLUSTER_PAGE_SIZE = 30;
 
-export function MemoryTimeline({ events, userName }: Props) {
+export function MemoryTimeline({
+    events,
+    userName,
+    activeTags = EMPTY_ACTIVE_TAGS,
+    selectionMode = false,
+    selectedEventIds = EMPTY_ACTIVE_TAGS,
+    onToggleCluster,
+}: Props) {
     const [expandedClusterId, setExpandedClusterId] = useState<string | null>(null);
     const [visibleCount, setVisibleCount] = useState(CLUSTER_PAGE_SIZE);
 
-    const clusters = useMemo(() => {
-        const parsed = events.map(e => parseEntry(e, userName)).filter((e): e is ParsedEntry => e !== null);
-        return clusterByTimeGap(parsed);
-    }, [events, userName]);
+    const filteredEvents = useMemo(() => {
+        if (activeTags.size === 0) return events;
+        return events.filter(evt => activeTags.has(getMemoryEventSourceTag(evt)));
+    }, [events, activeTags]);
 
-    // 切换角色/标签页时回到首屏
+    const clusters = useMemo(() => {
+        const parsed = filteredEvents.map(e => parseEntry({ ...e, id: getNativeTimelineEntryKey(e) }, userName)).filter((e): e is ParsedEntry => e !== null);
+        return clusterByTimeGap(parsed);
+    }, [filteredEvents, userName]);
+
+    // 切换角色/标签页/筛选标签时回到首屏
     useEffect(() => {
         setVisibleCount(CLUSTER_PAGE_SIZE);
         setExpandedClusterId(null);
     }, [events]);
 
-    if (clusters.length === 0) {
+    useEffect(() => {
+        setVisibleCount(CLUSTER_PAGE_SIZE);
+        setExpandedClusterId(null);
+    }, [activeTags]);
+
+    if (events.length === 0) {
         return (
             <p className="text-center ts-14 mt-10 text-secondary">
                 暂无数据。聊天或朋友圈互动后会自动显示。
@@ -628,18 +677,37 @@ export function MemoryTimeline({ events, userName }: Props) {
 
     return (
         <>
+            {clusters.length === 0 ? (
+                <p className="text-center ts-14 mt-10 text-secondary">
+                    当前筛选条件下暂无事件，换个标签试试。
+                </p>
+            ) : (
             <div className="mem-tl mem-tl-cards">
                 {clusters.slice(0, visibleCount).map((cluster) => {
                     const expanded = expandedClusterId === cluster.id;
+                    const selectedCount = cluster.entryIds.filter(id => selectedEventIds.has(id)).length;
+                    const selected = selectedCount === cluster.entryIds.length;
                     return (
                         <div
                             key={cluster.id}
-                            className={`g-card mem-tl-card${expanded ? " is-expanded" : ""}`}
-                            onClick={() => setExpandedClusterId(expanded ? null : cluster.id)}
+                            className={`g-card mem-tl-card${expanded ? " is-expanded" : ""}${selectionMode ? " is-selecting" : ""}${selected ? " is-selected" : ""}`}
+                            onClick={() => {
+                                if (selectionMode) {
+                                    onToggleCluster?.(cluster.entryIds);
+                                    return;
+                                }
+                                setExpandedClusterId(expanded ? null : cluster.id);
+                            }}
                         >
-                            <span className="ts-10 font-bold uppercase tracking-widest" style={{
-                                color: "var(--c-danger)", opacity: 0.6, position: "absolute", right: 12, top: 12
-                            }}>REPORT</span>
+                            {selectionMode ? (
+                                <span className="mem-tl-select-indicator" data-selected={selected ? "" : undefined} aria-hidden="true">
+                                    {selected ? "✓" : ""}
+                                </span>
+                            ) : (
+                                <span className="ts-10 font-bold uppercase tracking-widest" style={{
+                                    color: "var(--c-danger)", opacity: 0.6, position: "absolute", right: 12, top: 12
+                                }}>REPORT</span>
+                            )}
                             <div className="flex justify-between items-center pb-2 mb-2" style={{ borderBottom: "1px dashed var(--c-panel-border)" }}>
                                 <span className="ts-11 text-secondary" style={{ letterSpacing: "1px" }}>[ DATE: {formatClusterDate(cluster)} ]</span>
                             </div>
@@ -666,6 +734,7 @@ export function MemoryTimeline({ events, userName }: Props) {
                     );
                 })}
             </div>
+            )}
             {clusters.length > visibleCount ? (
                 <button
                     type="button"

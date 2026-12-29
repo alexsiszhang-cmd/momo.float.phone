@@ -210,7 +210,7 @@ function createThemeAssetId(type: ThemeAssetType): string {
 async function saveAssetRecord(record: ThemeAssetRecord): Promise<void> {
   const database = await openThemeDb();
   if (!database) {
-    return;
+    throw new Error("无法打开本地图片存储");
   }
 
   try {
@@ -245,10 +245,57 @@ export async function getThemeAssetDataUrl(id: string): Promise<string | null> {
   return record?.dataUrl ?? null;
 }
 
+// Stickers can have hundreds of local images. Share the connection only for
+// this read, with a bounded number of in-flight requests per transaction.
+async function readStickerRecords(ids: string[]): Promise<(ThemeAssetRecord | null)[]> {
+  if (!ids.length) return [];
+  const db = await openThemeDb();
+  const rows: (ThemeAssetRecord | null)[] = [];
+  const batchSize = 64;
+  try {
+    for (let start = 0; start < ids.length; start += batchSize) {
+      const batch = ids.slice(start, start + batchSize);
+      if (db) {
+        try {
+          const tx = db.transaction(THEME_ASSET_STORE, "readonly");
+          const store = tx.objectStore(THEME_ASSET_STORE);
+          // Queue all reads before awaiting, including transaction completion.
+          const [values] = await Promise.all([
+            Promise.all(batch.map(id => runRequest<ThemeAssetRecord | undefined>(store.get(id)))),
+            runTransactionDone(tx),
+          ]);
+          rows.push(...values.map(value => value ?? null));
+          continue;
+        } catch {
+          // A closed connection or aborted transaction should not block chat.
+        }
+      }
+      rows.push(...await Promise.all(batch.map(id => readAssetRecord(id).catch(() => null))));
+    }
+    return rows;
+  } finally {
+    db?.close();
+  }
+}
+
 export async function getThemeAssetMap(ids: string[]): Promise<Record<string, string>> {
+  return resolveAssetMap(ids, false);
+}
+
+export async function getStickerAssetMap(ids: string[]): Promise<Record<string, string>> {
+  return resolveAssetMap(ids, true);
+}
+
+async function resolveAssetMap(ids: string[], stickers: boolean): Promise<Record<string, string>> {
   const map: Record<string, string> = {};
   const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
-  const rows = await Promise.all(uniqueIds.map((id) => readAssetRecord(id)));
+  const storedIds = uniqueIds.filter((id) => !/^(?:https?:|data:|blob:)/i.test(id));
+  uniqueIds.forEach((id) => {
+    if (/^(?:https?:|data:|blob:)/i.test(id)) map[id] = id;
+  });
+  const rows = stickers
+    ? await readStickerRecords(storedIds)
+    : await Promise.all(storedIds.map((id) => readAssetRecord(id)));
   rows.forEach((row) => {
     if (!row) {
       return;
@@ -280,6 +327,7 @@ export async function writeThemeAssetRecords(records: ThemeAssetRecord[]): Promi
 }
 
 export async function deleteThemeAsset(id: string): Promise<void> {
+  if (await (await import("./favorites-storage")).favoriteUsesMedia(id)) return;
   // 本地主题预设只保存资源引用；只要仍有预设使用该资源，就不能物理删除，
   // 否则用户切回预设时会出现壁纸、图标或字体丢失。
   if (themePresetUsesAsset(id)) {
@@ -303,7 +351,8 @@ export async function saveThemeAssetFromBlob(
   type: ThemeAssetType,
   providedId?: string
 ): Promise<string> {
-  const normalized = await normalizeIncomingBlob(blob);
+  // Facing portraits may be APNG or animated WebP. Keep every frame and its alpha channel.
+  const normalized = type === "facing_media" ? blob : await normalizeIncomingBlob(blob);
   const dataUrl = await blobToDataUrl(normalized);
   const mimeType = normalized.type || dataUrlToMimeType(dataUrl);
   const id = providedId ?? createThemeAssetId(type);

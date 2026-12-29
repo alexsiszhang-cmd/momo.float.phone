@@ -14,14 +14,19 @@ import {
     deleteMomentCommentThread,
 } from "@/lib/moments-storage";
 import { loadCharacters } from "@/lib/character-storage";
-import { resolveUserIdentity } from "@/lib/settings-storage";
+import { resolveChatCharacterAvatar } from "@/lib/chat-storage";
+import { loadChatScope, resolveChatAccountUserIdentity } from "@/lib/chat-scope-storage";
 import { buildTwoLevelMomentThreads } from "@/lib/moments-comment-threading";
 import { getChatImageFromIndexedDB } from "@/lib/chat-asset-storage";
 import { splitBilingualText } from "@/lib/bilingual-text";
+import { isMomentEmptyScene } from "@/lib/moment-photo-generation";
 import { retryMomentGeneratedPhoto } from "@/lib/generated-image-retry";
+import { hasCharacterReferenceImage, hasUserReferenceImage } from "@/lib/image-generation-service";
 import { GeneratedImageErrorDialog } from "./generated-image-error-dialog";
-import { Trash2, MoreHorizontal, MapPin, Heart, MessageCircle, Pencil } from "lucide-react";
+import { Bookmark, Trash2, MoreHorizontal, MapPin, Heart, MessageCircle, Pencil, Share2 } from "lucide-react";
 import { ConfirmDialog } from "@/components/ui";
+import { addMomentFavorite } from "@/lib/favorites-storage";
+import { MomentShareDialog } from "./moment-share-dialog";
 
 type Props = {
     post: MomentPost;
@@ -29,6 +34,7 @@ type Props = {
     onRequestDelete?: (postId: string) => void;
     onOpenCommentComposer?: (post: MomentPost) => void;
     onOpenReplyComposer?: (post: MomentPost, comment: MomentComment, replyName: string) => void;
+    onOpenUserProfile?: (post: MomentPost) => void;
 };
 
 const DEFAULT_MOMENT_AVATAR_SRC = "/images/default-moment-avatar.png";
@@ -37,11 +43,17 @@ function MomentDefaultAvatar({ alt = "" }: { alt?: string }) {
     return <img src={DEFAULT_MOMENT_AVATAR_SRC} alt={alt} className="feed-default-avatar w-full h-full object-cover" />;
 }
 
-export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentComposer, onOpenReplyComposer }: Props) {
+export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentComposer, onOpenReplyComposer, onOpenUserProfile }: Props) {
     const [comments, setComments] = useState<MomentComment[]>(() => loadMomentComments(post.id));
     const [showPhotoPromptEditor, setShowPhotoPromptEditor] = useState(false);
     const [photoPromptDraft, setPhotoPromptDraft] = useState("");
+    const [photoNoPeopleDraft, setPhotoNoPeopleDraft] = useState(false);
     const [photoRegenerating, setPhotoRegenerating] = useState(false);
+    const characterId = post.authorType === "character" ? post.authorId : undefined;
+    const [hasRef, setHasRef] = useState(() => hasCharacterReferenceImage(characterId));
+    const [hasUserRef, setHasUserRef] = useState(() => hasUserReferenceImage(characterId, "moments"));
+    const [photoUseReferenceDraft, setPhotoUseReferenceDraft] = useState(post.photoUseReferenceImage === true);
+    const [photoUseUserReferenceDraft, setPhotoUseUserReferenceDraft] = useState(post.photoUseUserReferenceImage === true);
     const [showFallbackPreview, setShowFallbackPreview] = useState(false);
     // photoRetryError 只用于提示词弹窗内的即时校验；生成失败改用一次性弹窗，不再挂红字
     const [photoRetryError, setPhotoRetryError] = useState("");
@@ -53,25 +65,32 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
     const [postContentDraft, setPostContentDraft] = useState("");
     const [postPhotoDescDraft, setPostPhotoDescDraft] = useState("");
     const [postUseReferenceDraft, setPostUseReferenceDraft] = useState(false);
+    const [postUseUserReferenceDraft, setPostUseUserReferenceDraft] = useState(false);
     const [postLocationDraft, setPostLocationDraft] = useState("");
     const [editingComment, setEditingComment] = useState<MomentComment | null>(null);
     const [commentDraft, setCommentDraft] = useState("");
     const [deleteCommentTarget, setDeleteCommentTarget] = useState<MomentComment | null>(null);
+    const [favoriteNotice, setFavoriteNotice] = useState("");
+    const [showShareDialog, setShowShareDialog] = useState(false);
 
     // Resolve asset:// photo URLs from IndexedDB
     const [resolvedPhotoUrl, setResolvedPhotoUrl] = useState<string | null>(null);
     useEffect(() => {
         let cancelled = false;
-        setResolvedPhotoUrl(null);
 
-        if (post.photoUrl?.startsWith("asset://")) {
+        if (!post.photoUrl) {
+            setResolvedPhotoUrl(null);
+            return;
+        }
+
+        if (post.photoUrl.startsWith("asset://")) {
             const assetId = post.photoUrl.slice(8);
             getChatImageFromIndexedDB(assetId).then(url => {
                 if (cancelled) return;
                 setResolvedPhotoUrl(url || null);
             });
         } else {
-            setResolvedPhotoUrl(post.photoUrl || null);
+            setResolvedPhotoUrl(post.photoUrl);
         }
 
         return () => {
@@ -79,26 +98,34 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
         };
     }, [post.photoUrl]);
 
+    // 如果落库状态为 pending 但实际并没有任何异步任务在跑（比如被刷新/大退杀掉了），
+    // 且帖子本身已有正常 photoUrl，将残留的 pending 复位，防止变成僵尸任务。
+    useEffect(() => {
+        if (post.photoUrl && post.photoGenerationStatus === "pending" && !photoRegenerating) {
+            updateMomentPost(post.id, { photoGenerationStatus: "generated" });
+        }
+    }, [post.id, post.photoUrl, post.photoGenerationStatus, photoRegenerating]);
+
     const chars = loadCharacters();
     // 朋友圈中的用户头像与主页、消息列表共用同一份用户资料头像。
-    const userIdentity = resolveUserIdentity();
+    const userIdentity = resolveChatAccountUserIdentity(post.chatAccountId);
 
     const getCharName = (charId: string): string => {
         return chars.find(c => c.id === charId)?.name ?? "未知";
     };
 
     const getCharAvatar = (charId: string): string | null => {
-        return chars.find(c => c.id === charId)?.avatar ?? null;
+        return resolveChatCharacterAvatar(chars.find(c => c.id === charId)) || null;
     };
 
-    const getAuthorName = (authorType: "user" | "character" | "npc", authorId: string, authorName?: string): string => {
+    const getAuthorName = (authorType: "user" | "character" | "npc", authorId: string, authorName?: string, chatAccountId?: string): string => {
         if (authorType === "npc") return authorName!;
-        return authorType === "user" ? (userIdentity?.name ?? "我") : getCharName(authorId);
+        return authorType === "user" ? (resolveChatAccountUserIdentity(chatAccountId)?.name ?? userIdentity?.name ?? "我") : getCharName(authorId);
     };
 
-    const getAuthorAvatar = (authorType: "user" | "character" | "npc", authorId: string): string | null => {
+    const getAuthorAvatar = (authorType: "user" | "character" | "npc", authorId: string, chatAccountId?: string): string | null => {
         if (authorType === "npc") return null;
-        return authorType === "user" ? (userIdentity?.avatarUrl ?? null) : getCharAvatar(authorId);
+        return authorType === "user" ? (resolveChatAccountUserIdentity(chatAccountId)?.avatarUrl ?? userIdentity?.avatarUrl ?? null) : getCharAvatar(authorId);
     };
 
     const authorName = getAuthorName(post.authorType, post.authorId);
@@ -108,12 +135,15 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
     const timeAgo = formatTimeAgo(post.createdAt);
 
     // Like handling
-    const isLikedByUser = post.likes.some(l => l.authorType === "user");
+    const currentChatAccountId = loadChatScope().chatAccountId || undefined;
+    const isLikedByUser = post.likes.some(l => l.authorType === "user" && (l.chatAccountId || undefined) === currentChatAccountId);
     const momentsConfig = loadMomentsConfig();
+    const forceCharacter = !!characterId && momentsConfig.imageMode === "always";
+    const allowEmptyScene = !forceCharacter && momentsConfig.imageMode !== "legacy";
     const defaultTranslationExpanded = momentsConfig.collapseBilingualTranslation === true ? false : true;
 
     const handleLike = () => {
-        toggleMomentLike(post.id, "user", "user");
+        toggleMomentLike(post.id, "user", "user", currentChatAccountId);
         onUpdate();
     };
 
@@ -122,7 +152,7 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
     };
 
     const handleReply = (comment: MomentComment) => {
-        const name = getAuthorName(comment.authorType, comment.authorId, comment.authorName);
+        const name = getAuthorName(comment.authorType, comment.authorId, comment.authorName, comment.chatAccountId);
         onOpenReplyComposer?.(post, comment, name);
     };
 
@@ -148,6 +178,7 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
         setPostContentDraft(post.content);
         setPostPhotoDescDraft(post.photoDescription || "");
         setPostUseReferenceDraft(post.photoUseReferenceImage === true);
+        setPostUseUserReferenceDraft(post.photoUseUserReferenceImage === true);
         setPostLocationDraft(post.location || "");
         setShowPostActions(false);
         setEditingPostOpen(true);
@@ -160,7 +191,8 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
         updateMomentPost(post.id, {
             content,
             photoDescription: photoDescription || undefined,
-            photoUseReferenceImage: photoDescription ? postUseReferenceDraft : false,
+            photoUseReferenceImage: photoDescription ? forceCharacter || postUseReferenceDraft : false,
+            photoUseUserReferenceImage: photoDescription ? postUseUserReferenceDraft : false,
             location: postLocationDraft.trim() || undefined,
         });
         setEditingPostOpen(false);
@@ -233,7 +265,7 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
     }, [post.id]);
 
     // Liked names list
-    const likeNames = post.likes.map(l => getAuthorName(l.authorType, l.authorId, l.authorName));
+    const likeNames = post.likes.map(l => getAuthorName(l.authorType, l.authorId, l.authorName, l.chatAccountId));
     const commentThreads = useMemo(() => buildTwoLevelMomentThreads(comments), [comments]);
     const fallbackPhotoDescription = post.photoDescription && !post.photoUrl
         ? post.photoDescription
@@ -241,32 +273,66 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
     const canRetryPhoto = Boolean(fallbackPhotoDescription);
     const canRegeneratePhoto = Boolean(resolvedPhotoUrl)
         && Boolean(post.photoUrl)
-        && Boolean(post.photoDescription?.trim())
-        && post.photoGenerationStatus !== "pending"
-        && (post.photoGenerationStatus === "generated" || Boolean(post.photoGenerationPrompt));
+        && Boolean(post.photoDescription?.trim());
     const openPhotoPromptEditor = useCallback(() => {
-        setPhotoPromptDraft(post.photoDescription?.trim() || "");
+        const latestHasRef = hasCharacterReferenceImage(characterId);
+        const latestHasUserRef = hasUserReferenceImage(characterId, "moments");
+        setHasRef(latestHasRef);
+        setHasUserRef(latestHasUserRef);
+        const description = post.photoDescription?.trim() || "";
+        const noPeople = allowEmptyScene && (post.photoNoPeople === true || isMomentEmptyScene(description));
+        setPhotoPromptDraft(description);
+        setPhotoNoPeopleDraft(noPeople);
+        setPhotoUseReferenceDraft(!noPeople && latestHasRef && post.photoUseReferenceImage === true);
+        setPhotoUseUserReferenceDraft(!noPeople && latestHasUserRef && post.photoNoPeople !== undefined && post.photoUseUserReferenceImage === true);
         setPhotoRetryError("");
         setShowPhotoPromptEditor(true);
-    }, [post.photoDescription]);
+    }, [characterId, post.photoDescription, post.photoUseReferenceImage, post.photoUseUserReferenceImage, post.photoNoPeople, allowEmptyScene]);
     const handleRegeneratePhotoWithPrompt = useCallback(() => {
         const nextDescription = photoPromptDraft.trim();
         if (!nextDescription) {
             setPhotoRetryError("提示词不能为空");
             return;
         }
+        const latestHasRef = hasCharacterReferenceImage(characterId);
         setShowPhotoPromptEditor(false);
         setPhotoRegenerating(true);
         setPhotoRetryError("");
-        retryMomentGeneratedPhoto(post, nextDescription)
-            .then(() => onUpdate())
+        const latestHasUserRef = hasUserReferenceImage(characterId, "moments");
+        retryMomentGeneratedPhoto(post, nextDescription, latestHasRef && photoUseReferenceDraft, latestHasUserRef && photoUseUserReferenceDraft, photoNoPeopleDraft)
+            .then(async (updated) => {
+                if (updated?.photoUrl?.startsWith("asset://")) {
+                    const assetId = updated.photoUrl.slice(8);
+                    try {
+                        const url = await getChatImageFromIndexedDB(assetId);
+                        if (url) {
+                            const img = new Image();
+                            img.src = url;
+                            if ("decode" in img) await img.decode().catch(() => {});
+                        }
+                    } catch {
+                        // ignore predecode error
+                    }
+                }
+                onUpdate();
+            })
             .catch(error => {
                 setPhotoFailureNotice(error instanceof Error ? error.message : String(error));
             })
             .finally(() => {
                 setPhotoRegenerating(false);
             });
-    }, [onUpdate, photoPromptDraft, post]);
+    }, [characterId, onUpdate, photoPromptDraft, photoUseReferenceDraft, photoUseUserReferenceDraft, photoNoPeopleDraft, post]);
+
+    const favoritePost = useCallback(async (imageOnly = false) => {
+        try {
+            await addMomentFavorite({ post, imageOnly });
+            setFavoriteNotice(imageOnly ? "已收藏图片" : "已收藏动态");
+        } catch (error) {
+            setFavoriteNotice(error instanceof Error ? error.message : "收藏失败");
+        }
+        window.setTimeout(() => setFavoriteNotice(""), 1600);
+    }, [post]);
 
     return (
         <div data-moment-post-id={post.id} className="feed-post relative border-b-[2.5px] border-[var(--c-card-border)] pb-5 mb-5 w-full bg-transparent px-4 pt-2">
@@ -274,6 +340,11 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
             <div className="feed-post-header flex items-center gap-3 mb-3">
                 <div
                     className="feed-post-author-avatar w-[40px] h-[40px] rounded-full shrink-0 bg-[var(--c-input)] overflow-hidden flex items-center justify-center"
+                    role={post.authorType === "user" && onOpenUserProfile ? "button" : undefined}
+                    tabIndex={post.authorType === "user" && onOpenUserProfile ? 0 : undefined}
+                    aria-label={post.authorType === "user" && onOpenUserProfile ? "打开用户个人朋友圈" : undefined}
+                    onClick={() => { if (post.authorType === "user") onOpenUserProfile?.(post); }}
+                    onKeyDown={event => { if (post.authorType === "user" && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); onOpenUserProfile?.(post); } }}
                 >
                     {authorAvatar ? (
                         <img src={authorAvatar} alt="" className="feed-post-author-avatar-image w-full h-full object-cover" />
@@ -299,6 +370,10 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                 </button>
                 {showPostActions && (
                     <div ref={postActionsRef} className="feed-post-action-menu" onClick={event => event.stopPropagation()}>
+                        <button type="button" onClick={() => { setShowPostActions(false); void favoritePost(); }}>
+                            <Bookmark size={14} strokeWidth={1.75} />
+                            <span>收藏动态</span>
+                        </button>
                         <button type="button" onClick={openPostEditor}>
                             <Pencil size={14} strokeWidth={1.75} />
                             <span>编辑动态</span>
@@ -352,9 +427,16 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                         }}
                         onRegenerate={canRegeneratePhoto ? openPhotoPromptEditor : undefined}
                         regenerating={photoRegenerating}
+                        onFavorite={() => favoritePost(true)}
                     />
                 )}
-                {resolvedPhotoUrl && post.photoGenerationStatus === "pending" && (
+                {resolvedPhotoUrl && post.photoDescription && post.photoGenerationStatus === "generated" && (
+                    <p className="ts-12 text-[var(--c-icon)]">
+                        {post.photoGenerationUsedReference === undefined ? "旧图未记录是否发送参考图"
+                            : post.photoGenerationUsedReference ? "本次已发送参考图" : "本次未发送参考图"}
+                    </p>
+                )}
+                {resolvedPhotoUrl && photoRegenerating && (
                     <div className="ts-12 text-[var(--c-icon)] opacity-80">图片重新生成中…</div>
                 )}
                 {fallbackPhotoDescription && (
@@ -378,6 +460,7 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
             {showFallbackPreview && fallbackPhotoDescription && (
                 <MediaPreviewOverlay
                     description={fallbackPhotoDescription}
+                    onFavorite={() => favoritePost(true)}
                     onRegenerate={canRetryPhoto ? () => { setShowFallbackPreview(false); openPhotoPromptEditor(); } : undefined}
                     regenerating={photoRegenerating}
                     onClose={() => setShowFallbackPreview(false)}
@@ -397,6 +480,45 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                                 placeholder="输入图片提示词"
                                 disabled={photoRegenerating}
                             />
+                            {forceCharacter && <div className="chat-generated-image-prompt-empty-hint">始终出镜已开启，重新生成会附上角色参考图，可能增加单次费用。</div>}
+                            {allowEmptyScene && <label className="chat-generated-image-prompt-check">
+                                <input type="checkbox" checked={photoNoPeopleDraft || isMomentEmptyScene(photoPromptDraft)}
+                                    disabled={photoRegenerating || isMomentEmptyScene(photoPromptDraft)}
+                                    onChange={event => {
+                                        setPhotoNoPeopleDraft(event.target.checked);
+                                        if (event.target.checked) {
+                                            setPhotoUseReferenceDraft(false);
+                                            setPhotoUseUserReferenceDraft(false);
+                                        }
+                                    }}/>
+                                <span>无人空景</span>
+                            </label>}
+                            {hasRef ? (
+                                <label className="chat-generated-image-prompt-check">
+                                    <input
+                                        type="checkbox"
+                                        checked={forceCharacter || photoUseReferenceDraft}
+                                        disabled={forceCharacter || photoRegenerating || photoNoPeopleDraft || (allowEmptyScene && isMomentEmptyScene(photoPromptDraft))}
+                                        onChange={e => setPhotoUseReferenceDraft(e.target.checked)}
+                                    />
+                                    <span>使用角色参考图（角色出镜）</span>
+                                </label>
+                            ) : (
+                                <div className="chat-generated-image-prompt-empty-hint">该角色未配置参考图</div>
+                            )}
+                            {hasUserRef ? (
+                                <label className="chat-generated-image-prompt-check">
+                                    <input
+                                        type="checkbox"
+                                        checked={photoUseUserReferenceDraft}
+                                        disabled={photoRegenerating || photoNoPeopleDraft || (allowEmptyScene && isMomentEmptyScene(photoPromptDraft))}
+                                        onChange={e => setPhotoUseUserReferenceDraft(e.target.checked)}
+                                    />
+                                    <span>使用用户参考图（用户出镜）</span>
+                                </label>
+                            ) : (
+                                <div className="chat-generated-image-prompt-empty-hint">当前用户身份未配置参考图</div>
+                            )}
                             {photoRetryError && <div className="feed-post-photo-retry-error">{photoRetryError}</div>}
                         </div>
                         <div className="modal-footer" data-ui="modal-footer">
@@ -449,11 +571,20 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                             <label className="feed-post-edit-check">
                                 <input
                                     type="checkbox"
-                                    checked={postUseReferenceDraft}
-                                    disabled={!postPhotoDescDraft.trim()}
+                                    checked={forceCharacter || postUseReferenceDraft}
+                                    disabled={forceCharacter || !postPhotoDescDraft.trim()}
                                     onChange={e => setPostUseReferenceDraft(e.target.checked)}
                                 />
                                 <span>图片使用角色参考图</span>
+                            </label>
+                            <label className="feed-post-edit-check">
+                                <input
+                                    type="checkbox"
+                                    checked={postUseUserReferenceDraft}
+                                    disabled={!postPhotoDescDraft.trim() || !hasUserReferenceImage(characterId, "moments")}
+                                    onChange={e => setPostUseUserReferenceDraft(e.target.checked)}
+                                />
+                                <span>允许使用用户参考图（由图片描述判断是否出镜）</span>
                             </label>
                             <label className="feed-post-edit-field">
                                 <span>地点</span>
@@ -543,6 +674,11 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                     <button onClick={handleToggleComment} className="feed-post-comment-btn bg-none border-none p-0 cursor-pointer flex items-center transition-transform hover:scale-105 active:scale-95">
                         <MessageCircle size={16} strokeWidth={1.75} className="text-[var(--c-icon)]" />
                     </button>
+                    <button type="button" aria-label="分享朋友圈" title="分享到私聊"
+                        onClick={() => setShowShareDialog(true)}
+                        className="feed-post-share-btn bg-none border-none p-0 cursor-pointer flex items-center transition-transform hover:scale-105 active:scale-95">
+                        <Share2 size={16} strokeWidth={1.75} className="text-[var(--c-icon)]" />
+                    </button>
                     <button onClick={handleDelete} className="feed-post-delete-btn bg-none border-none p-0 cursor-pointer flex items-center transition-transform hover:scale-105 active:scale-95">
                         <Trash2 size={16} strokeWidth={1.75} className="text-[var(--c-icon)]" />
                     </button>
@@ -568,8 +704,8 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                     {comments.length > 0 && (
                         <div className="feed-comments flex flex-col gap-1 w-full mt-1">
                             {commentThreads.map(({ root, replies }) => {
-                                const rootName = getAuthorName(root.authorType, root.authorId, root.authorName);
-                                const rootAvatar = getAuthorAvatar(root.authorType, root.authorId);
+                                const rootName = getAuthorName(root.authorType, root.authorId, root.authorName, root.chatAccountId);
+                                const rootAvatar = getAuthorAvatar(root.authorType, root.authorId, root.chatAccountId);
                                 const rootReplyName = root.replyToAuthorId
                                     ? getAuthorName(root.replyToAuthorType || "character", root.replyToAuthorId, root.replyToAuthorName)
                                     : null;
@@ -654,8 +790,8 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                                         {replies.length > 0 && (
                                             <div className="feed-comment-replies flex flex-col gap-1 w-full mt-1 pl-[40px]">
                                                 {replies.map((reply) => {
-                                                    const replyName = getAuthorName(reply.authorType, reply.authorId, reply.authorName);
-                                                    const replyAvatar = getAuthorAvatar(reply.authorType, reply.authorId);
+                                                    const replyName = getAuthorName(reply.authorType, reply.authorId, reply.authorName, reply.chatAccountId);
+                                                    const replyAvatar = getAuthorAvatar(reply.authorType, reply.authorId, reply.chatAccountId);
                                                     const replyTargetName = reply.replyToAuthorId
                                                         ? getAuthorName(reply.replyToAuthorType || "character", reply.replyToAuthorId, reply.replyToAuthorName)
                                                         : null;
@@ -747,7 +883,13 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                     )}
                 </div>
             )}
-
+            {showShareDialog && <MomentShareDialog postId={post.id}
+                onClose={() => setShowShareDialog(false)} onShared={name => {
+                    setShowShareDialog(false);
+                    setFavoriteNotice(`已分享给 ${name}`);
+                    window.setTimeout(() => setFavoriteNotice(""), 1600);
+                }} />}
+            {favoriteNotice && <div className="feed-favorite-notice" role="status">{favoriteNotice}</div>}
         </div>
     );
 }

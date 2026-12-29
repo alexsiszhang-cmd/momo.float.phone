@@ -3,7 +3,9 @@ import { formatChatTimestamp } from "./llm-prompt-assembler";
 import { kvGet, kvRemove, kvSet, registerDynamicPrefix } from "./kv-db";
 
 const CHAT_OFFLINE_TURNS_PREFIX = "ai_phone_chat_offline_turns:";
+const CHAT_OFFLINE_MIGRATED_SUMMARIES_PREFIX = "ai_phone_chat_offline_migrated_summaries:";
 registerDynamicPrefix(CHAT_OFFLINE_TURNS_PREFIX);
+registerDynamicPrefix(CHAT_OFFLINE_MIGRATED_SUMMARIES_PREFIX);
 
 export type ChatOfflineTurn = {
     id: string;
@@ -38,6 +40,44 @@ export type ParsedOfflineResponse = {
 
 function storageKey(sessionId: string): string {
     return `${CHAT_OFFLINE_TURNS_PREFIX}${sessionId}`;
+}
+
+function migratedSummaryKey(sessionId: string): string {
+    return `${CHAT_OFFLINE_MIGRATED_SUMMARIES_PREFIX}${sessionId}`;
+}
+
+function loadMigratedSummaryEntries(sessionId: string): ChatOfflineProjectionEntry[] {
+    try {
+        const parsed = JSON.parse(kvGet(migratedSummaryKey(sessionId)) || "[]") as unknown;
+        if (!Array.isArray(parsed)) return [];
+        return parsed.filter((item): item is ChatOfflineProjectionEntry => Boolean(
+            item && typeof item === "object"
+            && typeof (item as ChatOfflineProjectionEntry).id === "string"
+            && typeof (item as ChatOfflineProjectionEntry).timestamp === "string"
+            && typeof (item as ChatOfflineProjectionEntry).content === "string",
+        ));
+    } catch {
+        return [];
+    }
+}
+
+/** 清空旧线下正文前，把已有摘要转成独立的短期事件投影。 */
+export function preserveChatOfflineSummaries(sessionId: string): number {
+    const existing = loadMigratedSummaryEntries(sessionId);
+    const known = new Set(existing.map((item) => item.id));
+    const additions = loadChatOfflineTurns(sessionId).flatMap((turn): ChatOfflineProjectionEntry[] => {
+        const summaryText = compactProjectionText(turn.summary, 500);
+        const id = `chat_offline_migrated_${turn.id}`;
+        if (!summaryText || known.has(id)) return [];
+        return [{
+            id,
+            sessionId,
+            timestamp: turn.createdAt,
+            content: `[事件 ${formatChatTimestamp(turn.createdAt)}] ${summaryText}`,
+        }];
+    });
+    if (additions.length) kvSet(migratedSummaryKey(sessionId), JSON.stringify([...existing, ...additions]));
+    return additions.length;
 }
 
 function createTurnId(): string {
@@ -101,7 +141,19 @@ export function appendChatOfflineTurn(input: {
     reasoningText?: string;
     thinkingText?: string;
     thinkingTag?: string;
-}): ChatOfflineTurn {
+}, retry?: { from: number; original: ChatOfflineTurn[] }): ChatOfflineTurn {
+    const turns = loadChatOfflineTurns(input.sessionId);
+    if (retry) {
+        // Only replace the requested suffix after a successful reply, in one write.
+        const changed = turns.length !== retry.original.length || turns.some((turn, index) => {
+            const before = retry.original[index];
+            return (Object.keys(turn) as (keyof ChatOfflineTurn)[]).some(key => turn[key] !== before[key]);
+        });
+        if (changed || !turns[retry.from]) {
+            throw new Error("线下记录已变动，已保留现有记录，请重新选择重试位置。");
+        }
+        turns.length = retry.from;
+    }
     const turn: ChatOfflineTurn = {
         id: createTurnId(),
         sessionId: input.sessionId,
@@ -115,7 +167,7 @@ export function appendChatOfflineTurn(input: {
         thinkingTag: input.thinkingTag,
         createdAt: new Date().toISOString(),
     };
-    saveChatOfflineTurns(input.sessionId, [...loadChatOfflineTurns(input.sessionId), turn]);
+    saveChatOfflineTurns(input.sessionId, [...turns, turn]);
     return turn;
 }
 
@@ -166,16 +218,21 @@ function compactProjectionText(text: string, maxLen: number): string {
 
 export function loadChatOfflineProjectionEntries(
     characterId: string,
-    options?: { afterTimestamp?: string; excludeSessionId?: string },
+    options?: { afterTimestamp?: string; excludeSessionId?: string; chatAccountId?: string | null },
 ): ChatOfflineProjectionEntry[] {
     const sessions = loadChatSessions().filter((session) => {
         if (session.id === options?.excludeSessionId) return false;
+        if (
+            options?.chatAccountId !== undefined
+            && (session.chatAccountId || null) !== options.chatAccountId
+        ) return false;
         if (session.isGroup) return session.participantIds?.includes(characterId);
         return session.contactId === characterId;
     });
 
     const entries: ChatOfflineProjectionEntry[] = [];
     for (const session of sessions) {
+        entries.push(...loadMigratedSummaryEntries(session.id));
         for (const turn of loadChatOfflineTurns(session.id)) {
             if (options?.afterTimestamp && turn.createdAt <= options.afterTimestamp) continue;
             const summaryText = compactProjectionText(turn.summary, 500);

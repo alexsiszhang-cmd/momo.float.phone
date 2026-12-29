@@ -6,11 +6,16 @@ import { ArrowRight } from "lucide-react";
 import { AccountGate } from "@/components/auth/account-gate";
 import { CloudBackupScheduler } from "@/components/cloud-backup-scheduler";
 import { RealityBridgeScheduler } from "@/components/reality-bridge-scheduler";
+import { OccasionScheduler } from "./occasion-scheduler";
 import { MediaMaintenanceScheduler } from "@/components/media-maintenance-scheduler";
 import { DesktopShell } from "./desktop-shell";
 import { OfflinePushRevampAnnouncement } from "./offline-push-revamp-announcement";
+import { UpdateWelcomeAnnouncement } from "./update-welcome-announcement";
+import { BowIntro } from "./bow-intro";
+import { readIntro, type IntroMode } from "@/lib/intro-mode";
 import { SplashAnimation } from "./splash-animation";
 import { MusicProvider } from "@/lib/music-context";
+import { backfillCharacterMomentsCoverMemories } from "@/lib/character-moments-profile";
 import { hydrateKvDb, isKvHydrated } from "@/lib/kv-db";
 import { getThemeAssetMap, readThemeProfile } from "@/lib/theme-storage";
 import { resolveActiveIconSkins, type ThemeProfile } from "@/lib/theme-types";
@@ -227,8 +232,11 @@ async function prepareDesktopThemeForFirstPaint(): Promise<PreparedDesktopTheme>
 }
 
 export function MainApp() {
+  const [welcomeDone,setWelcomeDone] = useState(false);
   const [preparedDesktopTheme, setPreparedDesktopTheme] = useState<PreparedDesktopTheme | null>(null);
   const [hydrated, setHydrated] = useState(false);
+  const [intro,setIntro] = useState<IntroMode>();
+  useEffect(()=>setIntro(readIntro()),[]);
   const [splashDismissed, setSplashDismissed] = useState(false);
   const [kvHydrateFailed, setKvHydrateFailed] = useState(false);
   const [initAttempt, setInitAttempt] = useState(0);
@@ -250,6 +258,9 @@ export function MainApp() {
         return;
       }
       setKvHydrateFailed(false);
+      void backfillCharacterMomentsCoverMemories().catch(error => {
+        console.warn("[MainApp] moments cover memory backfill failed:", error);
+      });
 
       let nextPreparedTheme: PreparedDesktopTheme | null = null;
       try {
@@ -308,19 +319,23 @@ export function MainApp() {
 
   return (
     <AccountGate>
-      {!splashDismissed ? (
+      {!splashDismissed && !(intro==="off" && hydrated) ? (
+        (!intro || intro==="off") ? <main className="app-root" role="status" style={{display:"grid", placeItems:"center", background:"var(--c-bg, #f6f6f6)", color:"var(--c-text)"}}>正在读取本机数据…</main> :
+        intro==="bow" ? <BowIntro ready={hydrated} onEnter={()=>setSplashDismissed(true)}/> :
         <SplashScreen ready={hydrated} onEnter={() => setSplashDismissed(true)} />
       ) : (
         <main className="app-root">
           <MusicProvider>
-            <DesktopShell
+            <div style={{display:"contents"}} inert={!welcomeDone}><DesktopShell
               initialThemeProfile={preparedDesktopTheme?.profile}
               initialThemeAssets={preparedDesktopTheme?.assets}
-            />
-            <OfflinePushRevampAnnouncement />
+            /></div>
+            <UpdateWelcomeAnnouncement onDone={setWelcomeDone}/>
+            {welcomeDone && <OfflinePushRevampAnnouncement />}
             <CloudBackupScheduler />
             <RealityBridgeScheduler />
             <MediaMaintenanceScheduler />
+            <OccasionScheduler />
           </MusicProvider>
         </main>
       )}

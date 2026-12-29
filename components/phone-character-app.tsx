@@ -20,6 +20,7 @@ import { generateBriefPersonaText, isBriefPersonaStale } from "@/lib/brief-perso
 import { generateSupportingCharacters, materializeSupportingCharacter, type GeneratedSupportingCharacter } from "@/lib/npc-generator";
 import {
   addCharacterWorldRelation,
+  addUserIdentityToCharacterWorld,
   createCharacterWorldGroup,
   deleteCharacterWorldGroup,
   deleteCharacterWorldRelation,
@@ -28,6 +29,10 @@ import {
   moveCharacterToWorld,
   renameCharacterWorldGroup,
   updateCharacterWorldDescription,
+  updateCharacterWorldUserNodePosition,
+  CHARACTER_WORLD_USER_NODE_ID,
+  getCharacterWorldUserIdentityId,
+  getCharacterWorldUserNodeId,
   CHARACTER_WORLDS_UPDATED_EVENT,
   DEFAULT_CHARACTER_WORLD_ID,
   type CharacterWorldGroup,
@@ -38,7 +43,7 @@ import { loadMomentsConfig, saveMomentsConfig } from "@/lib/moments-storage";
 import type { CanvasBgItem } from "@/lib/character-types";
 import { PageShell } from "@/components/ui/page-shell";
 import { ConfirmDialog } from "@/components/ui/modal";
-import { AlertCircle, History } from "lucide-react";
+import { AlertCircle, Check, Download, History, Plus, UserPlus, X } from "lucide-react";
 import {
   backupCharacterVersion,
   clearCharacterVersions,
@@ -54,6 +59,21 @@ import { notifyMascotPageContext } from "@/lib/mascot-events";
 import { kvGet, kvSet } from "@/lib/kv-db";
 import { normalizeTimeZone } from "@/lib/character-time";
 import { removeCharacterChatReferences } from "@/lib/character-chat-cleanup";
+import {
+  getCharacterBinding,
+  loadBindingConfig,
+  loadUserIdentities,
+  resolveUserIdentity,
+  saveBindingConfig,
+  saveUserIdentities,
+  setCharacterBinding,
+  USER_IDENTITIES_UPDATED_EVENT,
+} from "@/lib/settings-storage";
+import {
+  createEmptyUserIdentity,
+  UserIdentityEditorSheet,
+  type UserIdentity,
+} from "@/components/settings/user-identity-editor-sheet";
 
 type ViewType = "list" | "detail";
 
@@ -74,6 +94,40 @@ const CHARACTER_AVATAR_COMPRESSION_FALLBACKS = [
   { maxSize: 400, quality: 0.6 },
   { maxSize: 320, quality: 0.56 },
 ] as const;
+
+const POLAROID_RATIOS = [
+  { label: "1:1", className: "ratio-square" },
+  { label: "3:4", className: "ratio-portrait" },
+  { label: "4:3", className: "ratio-landscape" },
+  { label: "16:9", className: "ratio-16-9" },
+  { label: "9:16", className: "ratio-9-16" },
+] as const;
+
+const POLAROID_SIZE_WIDTHS = { small: 110, medium: 130, large: 150 } as const;
+
+function clampCharacterImageValue(value: number, min: number, max: number, fallback: number): number {
+  return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+}
+
+function getCharacterImagePositionLimit(
+  zoom: number,
+  naturalWidth: number,
+  naturalHeight: number,
+  previewWidth: number,
+  previewHeight: number,
+): { x: number; y: number } {
+  if (!naturalWidth || !naturalHeight || !previewWidth || !previewHeight) {
+    return { x: 0, y: 0 };
+  }
+  const coverScale = Math.max(previewWidth / naturalWidth, previewHeight / naturalHeight) * zoom;
+  const renderedWidth = naturalWidth * coverScale;
+  const renderedHeight = naturalHeight * coverScale;
+  return {
+    x: Math.max(0, ((renderedWidth - previewWidth) / 2 / previewWidth) * 100),
+    y: Math.max(0, ((renderedHeight - previewHeight) / 2 / previewHeight) * 100),
+  };
+}
+
 function worldPanKey(worldId: string): string {
   return worldId === DEFAULT_CHARACTER_WORLD_ID ? PAN_STORAGE_BASE_KEY : `${PAN_STORAGE_BASE_KEY}_${worldId}`;
 }
@@ -176,7 +230,13 @@ export function PhoneCharacterApp({ onClose, onNotice }: PhoneCharacterAppProps)
   useEffect(() => {
     const reload = () => setWorldGroups(loadCharacterWorldGroups());
     window.addEventListener(CHARACTER_WORLDS_UPDATED_EVENT, reload);
-    return () => window.removeEventListener(CHARACTER_WORLDS_UPDATED_EVENT, reload);
+    window.addEventListener("settings-bindings-updated", reload);
+    window.addEventListener(USER_IDENTITIES_UPDATED_EVENT, reload);
+    return () => {
+      window.removeEventListener(CHARACTER_WORLDS_UPDATED_EVENT, reload);
+      window.removeEventListener("settings-bindings-updated", reload);
+      window.removeEventListener(USER_IDENTITIES_UPDATED_EVENT, reload);
+    };
   }, []);
   // 记忆的世界可能已被删除 → 回落默认卷宗
   const safeWorldId = worldGroups.some(g => g.id === currentWorldId) ? currentWorldId : DEFAULT_CHARACTER_WORLD_ID;
@@ -472,6 +532,19 @@ function CharListView({
   const fileRef = useRef<HTMLInputElement>(null);
   const [showNpcGen, setShowNpcGen] = useState(false);
   const [activeMoveChar, setActiveMoveChar] = useState<Character | null>(null);
+  const [userIdentities, setUserIdentities] = useState<UserIdentity[]>(() => loadUserIdentities());
+  const [showIdentityActions, setShowIdentityActions] = useState(false);
+  const [showIdentityImport, setShowIdentityImport] = useState(false);
+  const [identityDraft, setIdentityDraft] = useState<UserIdentity | null>(null);
+  const [identityEditorMode, setIdentityEditorMode] = useState<"create" | "edit">("edit");
+  const [bindingIdentityId, setBindingIdentityId] = useState<string | null>(null);
+  const [selectedBindingCharacterIds, setSelectedBindingCharacterIds] = useState<string[]>([]);
+  const [bindingConflictNames, setBindingConflictNames] = useState<string[]>([]);
+  useEffect(() => {
+    const refreshIdentity = () => setUserIdentities(loadUserIdentities());
+    window.addEventListener(USER_IDENTITIES_UPDATED_EVENT, refreshIdentity);
+    return () => window.removeEventListener(USER_IDENTITIES_UPDATED_EVENT, refreshIdentity);
+  }, []);
 
   // ── 世界卷宗：当前世界派生数据 ──
   const currentGroup = worldGroups.find(g => g.id === currentWorldId)
@@ -482,6 +555,23 @@ function CharListView({
   const worldBgItems = (bgItems || []).filter(item => (item.worldId ?? DEFAULT_CHARACTER_WORLD_ID) === currentWorldId);
   const memberCounts = new Map(worldGroups.map(g => [g.id, g.memberIds.length]));
   const nameById = new Map(characters.map(c => [c.id, c.name || "未命名"]));
+  const visibleUserIdentities = (() => {
+    const ids = new Set<string>([
+      ...Object.keys(currentGroup?.userNodes ?? {}),
+      ...(currentGroup?.userIdentityIds ?? []),
+      ...worldCharacters.map(character => resolveUserIdentity(character.id)?.id).filter((id): id is string => Boolean(id)),
+    ]);
+    if (ids.size === 0) {
+      const fallbackId = resolveUserIdentity()?.id;
+      if (fallbackId) ids.add(fallbackId);
+    }
+    return [...ids]
+      .map(id => userIdentities.find(identity => identity.id === id))
+      .filter((identity): identity is UserIdentity => Boolean(identity));
+  })();
+  for (const identity of visibleUserIdentities) {
+    nameById.set(getCharacterWorldUserNodeId(identity.id), identity.name?.trim() || "用户");
+  }
   // 连线与世界观关系同步：同一对角色的多条关系合并为一条线
   const relationLines: CanvasRelationLine[] = (() => {
     const pairs = new Map<string, CanvasRelationLine>();
@@ -653,6 +743,9 @@ function CharListView({
     const points: { x: number; y: number }[] = [];
     for (const c of worldCharacters) {
       if (c.canvasX !== undefined) points.push({ x: c.canvasX, y: c.canvasY || 0 });
+    }
+    for (const node of Object.values(currentGroup?.userNodes ?? {})) {
+      points.push({ x: node.canvasX, y: node.canvasY });
     }
     for (const b of worldBgItems) points.push({ x: b.x, y: b.y });
     let next: { x: number; y: number; zoom: number };
@@ -854,6 +947,86 @@ function CharListView({
     };
   }, []);
 
+  function openCreateIdentity() {
+    setIdentityEditorMode("create");
+    setIdentityDraft(createEmptyUserIdentity());
+    setShowIdentityActions(false);
+    setShowIdentityImport(false);
+  }
+
+  function openEditIdentity(identity: UserIdentity) {
+    setIdentityEditorMode("edit");
+    setIdentityDraft({ ...identity });
+  }
+
+  function persistIdentity(identity: UserIdentity) {
+    const current = loadUserIdentities();
+    const exists = current.some(item => item.id === identity.id);
+    saveUserIdentities(exists
+      ? current.map(item => item.id === identity.id ? identity : item)
+      : [identity, ...current]
+    );
+    setUserIdentities(loadUserIdentities());
+  }
+
+  function finishIdentityEditor() {
+    if (!identityDraft || !currentGroup) return;
+    const saved = { ...identityDraft, name: identityDraft.name.trim() || "未命名身份" };
+    persistIdentity(saved);
+    addUserIdentityToCharacterWorld(currentGroup.id, saved.id);
+    setIdentityDraft(null);
+    if (identityEditorMode === "create") {
+      setBindingIdentityId(saved.id);
+      setSelectedBindingCharacterIds([]);
+    } else {
+      onNotice("用户信息已同步到设置与角色绑定");
+    }
+  }
+
+  function chooseImportedIdentity(identityId: string) {
+    if (!currentGroup) return;
+    addUserIdentityToCharacterWorld(currentGroup.id, identityId);
+    setShowIdentityImport(false);
+    setBindingIdentityId(identityId);
+    setSelectedBindingCharacterIds([]);
+  }
+
+  function applyIdentityBindings(identityId: string, characterIds: string[]) {
+    let config = loadBindingConfig();
+    for (const characterId of characterIds) {
+      const binding = getCharacterBinding(config, characterId);
+      config = setCharacterBinding(config, {
+        ...binding,
+        defaults: { ...binding.defaults, userIdentityId: identityId },
+      });
+    }
+    saveBindingConfig(config);
+    setBindingIdentityId(null);
+    setSelectedBindingCharacterIds([]);
+    setBindingConflictNames([]);
+    const identity = loadUserIdentities().find(item => item.id === identityId);
+    onNotice(characterIds.length > 0
+      ? `已将「${identity?.name || "用户身份"}」绑定到 ${characterIds.length} 个角色`
+      : `已将「${identity?.name || "用户身份"}」加入当前世界`
+    );
+  }
+
+  function requestIdentityBindings() {
+    if (!bindingIdentityId) return;
+    const conflicts = selectedBindingCharacterIds.flatMap(characterId => {
+      const existing = resolveUserIdentity(characterId);
+      const character = characters.find(item => item.id === characterId);
+      return existing && existing.id !== bindingIdentityId && character
+        ? [`${character.name || "未命名角色"}（当前：${existing.name || "未命名身份"}）`]
+        : [];
+    });
+    if (conflicts.length > 0) {
+      setBindingConflictNames(conflicts);
+      return;
+    }
+    applyIdentityBindings(bindingIdentityId, selectedBindingCharacterIds);
+  }
+
 
   // Wheel zoom (desktop) — use native event to allow preventDefault on non-passive listener
   useEffect(() => {
@@ -878,6 +1051,12 @@ function CharListView({
 
   function handleDragEndChar(id: string, newX: number, newY: number) {
     onUpdateChars(characters.map(c => c.id === id ? { ...c, canvasX: newX, canvasY: newY } : c));
+  }
+  function handleDragEndUserNode(id: string, newX: number, newY: number) {
+    if (!currentGroup) return;
+    const identityId = getCharacterWorldUserIdentityId(id);
+    if (!identityId) return;
+    updateCharacterWorldUserNodePosition(currentGroup.id, identityId, newX, newY);
   }
   function handleDragEndBg(id: string, newX: number, newY: number) {
     onUpdateBgItems((bgItems || []).map(b => b.id === id ? { ...b, x: newX, y: newY } : b));
@@ -1064,7 +1243,16 @@ function CharListView({
           </div>
         }
         footer={
-          <div className="char-bottom-bar flex justify-center pb-8">
+          <div className="char-bottom-bar relative flex justify-center pb-8">
+            <button
+              type="button"
+              className="char-identity-add-button"
+              onClick={() => setShowIdentityActions(true)}
+              aria-label="添加用户身份"
+              title="添加用户身份"
+            >
+              <Plus size={20} strokeWidth={2.2} />
+            </button>
             <div className="wt-bottom-pill">
               <button className="wt-bottom-pill-btn" onClick={() => { pendingActionRef.current = 'import'; setShowStylePicker(true); }}>
                 <IconImport />
@@ -1127,7 +1315,7 @@ function CharListView({
             正在从 <strong>{nameById.get(linkFromId) ?? "?"}</strong> 拉线 · 点另一张照片牵上关系，点空白处取消
           </div>
         )}
-        {worldCharacters.length === 0 && worldBgItems.length === 0 ? (
+        {worldCharacters.length === 0 && worldBgItems.length === 0 && visibleUserIdentities.length === 0 ? (
           <div className="char-empty" style={{ zIndex: 100 }}>
             <div className="char-empty-icon">
               <IconCamera size={44} />
@@ -1154,15 +1342,56 @@ function CharListView({
               </DraggableNode>
             ))}
 
+            {visibleUserIdentities.map((identity, index) => {
+              const nodeId = getCharacterWorldUserNodeId(identity.id);
+              const node = currentGroup?.userNodes?.[identity.id] || {
+                canvasX: 70 + index * 150,
+                canvasY: 90 + (index % 2) * 180,
+                canvasRot: -3 + index * 2,
+                canvasZIndex: 180 + index,
+              };
+              const userName = identity.name?.trim() || "用户";
+              return (
+                <DraggableNode
+                  key={`${currentGroup?.id || currentWorldId}-${identity.id}`}
+                  id={nodeId}
+                  x={node.canvasX}
+                  y={node.canvasY}
+                  rot={node.canvasRot}
+                  zIndex={node.canvasZIndex}
+                  onDragEnd={handleDragEndUserNode}
+                  onClick={isEditing ? undefined : () => openEditIdentity(identity)}
+                  onEditTap={handleCharEditTap}
+                  className={`char-polaroid char-polaroid-board-item char-user-identity-card ratio-portrait ${linkFromId === nodeId ? "wt-link-source" : ""}`}
+                  w={122}
+                  isEditing={isEditing}
+                  use2dTransform
+                  onDragActiveChange={setIsAnyDragging}
+                  onOverTrashChange={setOverTrashBin}
+                  zoom={pan.zoom}
+                  pinchRef={pinchRef}
+                >
+                  <div className="char-polaroid-tape-base char-polaroid-tape-red" style={{ top: -10, width: 46, transform: "translateX(-50%) rotate(-3deg)" }} />
+                  <div className="char-user-identity-badge">USER</div>
+                  <div className="char-polaroid-img-wrapper">
+                    {identity.avatarUrl ? <img src={identity.avatarUrl} alt={userName} className="char-polaroid-img" draggable={false} /> : <CharAvatarFallback name={userName} size="100%" />}
+                  </div>
+                  <div className="char-polaroid-text">{userName}</div>
+                  <div className="char-user-identity-summary">{identity.occupation || identity.bio || "当前用户身份"}</div>
+                </DraggableNode>
+              );
+            })}
+
             {worldCharacters.map((char, idx) => {
               if (char.canvasX === undefined) return null;
               const hash = char.id.charCodeAt(0) + idx * 17;
               const styleIdx = char.polaroidStyle ?? (hash % 5);
 
-              const sizeMod = (hash % 5);
-              const w = 110 + sizeMod * 10;
-              const ratioClassArray = ["ratio-square", "ratio-portrait", "ratio-landscape", "ratio-16-9", "ratio-9-16"];
-              const ratioClass = ratioClassArray[styleIdx % ratioClassArray.length];
+              const sizeMode = char.polaroidSize ?? "random";
+              const w = sizeMode === "random"
+                ? 110 + (hash % 5) * 10
+                : POLAROID_SIZE_WIDTHS[sizeMode];
+              const ratioClass = POLAROID_RATIOS[styleIdx % POLAROID_RATIOS.length].className;
 
               const tapeStyles = ["char-polaroid-tape-white", "char-polaroid-tape-red", "char-polaroid-tape-black"];
               const tapeMod = char.polaroidStyle !== undefined ? styleIdx % tapeStyles.length : hash % 3;
@@ -1196,7 +1425,16 @@ function CharListView({
                     </div>
                   )}
                   <div className="char-polaroid-img-wrapper" style={{ boxShadow: "inset 0 0 10px rgba(0,0,0,0.1)" }}>
-                    {char.avatar ? <img src={char.avatar} alt={char.name} className="char-polaroid-img" draggable={false} /> : <CharAvatarFallback name={char.name} size="100%" />}
+                    {char.avatar ? <img
+                      src={char.avatar}
+                      alt={char.name}
+                      className="char-polaroid-img"
+                      draggable={false}
+                      style={{
+                        objectPosition: `${100 - (char.polaroidImageX ?? 50)}% ${100 - (char.polaroidImageY ?? 50)}%`,
+                        transform: `scale(${char.polaroidImageZoom ?? 1})`,
+                      }}
+                    /> : <CharAvatarFallback name={char.name} size="100%" />}
                     <button
                       className="char-polaroid-menu-btn absolute top-1 right-1 w-6 h-6 bg-black/20 text-white rounded-full flex items-center justify-center cursor-pointer hover:bg-black/40 transition-colors z-10"
                       onClick={(e) => { e.stopPropagation(); setActiveMoveChar(char); }}
@@ -1213,8 +1451,21 @@ function CharListView({
             {/* 把拉线放在所有卡片的最后渲染，并设置超高 zIndex，使其盖在所有照片之上 */}
             <svg className="absolute top-0 left-0 w-[10000px] h-[10000px] pointer-events-none overflow-visible" style={{ zIndex: 99999 }}>
               {relationLines.map(line => {
-                const a = worldCharacters.find(c => c.id === line.aId);
-                const b = worldCharacters.find(c => c.id === line.bId);
+                const resolveCanvasNode = (id: string) => {
+                  const identityId = getCharacterWorldUserIdentityId(id);
+                  if (identityId) {
+                    const node = currentGroup?.userNodes?.[identityId];
+                    return node ? { id, canvasX: node.canvasX, canvasY: node.canvasY } : undefined;
+                  }
+                  if (id === CHARACTER_WORLD_USER_NODE_ID) {
+                    const fallback = visibleUserIdentities[0];
+                    const node = fallback ? currentGroup?.userNodes?.[fallback.id] : undefined;
+                    return node ? { id, canvasX: node.canvasX, canvasY: node.canvasY } : undefined;
+                  }
+                  return worldCharacters.find(c => c.id === id);
+                };
+                const a = resolveCanvasNode(line.aId);
+                const b = resolveCanvasNode(line.bId);
                 if (!a || !b || a.canvasX === undefined || a.canvasY === undefined || b.canvasX === undefined || b.canvasY === undefined) return null;
                 const x1 = a.canvasX + 60, y1 = a.canvasY + 60;
                 const x2 = b.canvasX + 60, y2 = b.canvasY + 60;
@@ -1589,6 +1840,156 @@ function CharListView({
         </div>
       )}
 
+      {showIdentityActions && (
+        <div className="modal-overlay modal-overlay-bottom" data-ui="modal" onPointerDown={() => setShowIdentityActions(false)}>
+          <div className="modal-sheet" data-ui="modal-sheet" onPointerDown={(event) => event.stopPropagation()}>
+            <div className="modal-header" data-ui="modal-header">
+              <button type="button" className="modal-header-btn modal-header-btn-muted" onClick={() => setShowIdentityActions(false)} aria-label="关闭">
+                <X size={18} />
+              </button>
+              <span className="modal-header-title">添加用户身份</span>
+              <span className="w-9" />
+            </div>
+            <div className="modal-body flex flex-col gap-3 pb-8" data-ui="modal-body">
+              <button type="button" className="flex w-full items-center gap-3 rounded-2xl border border-[var(--c-card-border)] bg-[var(--c-input)] p-3 text-left" onClick={openCreateIdentity}>
+                <span className="ui-icon-circle shrink-0"><UserPlus size={20} /></span>
+                <span className="min-w-0 flex-1">
+                  <span className="menu-label block">创建新用户信息</span>
+                  <span className="menu-desc block">填写头像与身份资料，完成后选择要绑定的角色</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                className="flex w-full items-center gap-3 rounded-2xl border border-[var(--c-card-border)] bg-[var(--c-input)] p-3 text-left"
+                onClick={() => { setShowIdentityActions(false); setShowIdentityImport(true); }}
+              >
+                <span className="ui-icon-circle shrink-0"><Download size={20} /></span>
+                <span className="min-w-0 flex-1">
+                  <span className="menu-label block">从设置已有用户信息导入</span>
+                  <span className="menu-desc block">加入当前世界，角色绑定可以跳过</span>
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showIdentityImport && (
+        <div className="modal-overlay modal-overlay-bottom" data-ui="modal" onPointerDown={() => setShowIdentityImport(false)}>
+          <div className="modal-sheet" data-ui="modal-sheet" onPointerDown={(event) => event.stopPropagation()}>
+            <div className="modal-header" data-ui="modal-header">
+              <button type="button" className="modal-header-btn modal-header-btn-muted" onClick={() => setShowIdentityImport(false)} aria-label="取消">
+                <X size={18} />
+              </button>
+              <span className="modal-header-title">导入已有用户信息</span>
+              <span className="w-9" />
+            </div>
+            <div className="modal-body hide-scrollbar flex flex-col gap-2 pb-8" data-ui="modal-body">
+              {userIdentities.length === 0 ? (
+                <div className="ui-empty py-10">
+                  <span className="menu-label">设置中还没有用户信息</span>
+                  <button type="button" className="ui-btn ui-btn-primary" onClick={openCreateIdentity}>直接创建</button>
+                </div>
+              ) : userIdentities.map(identity => (
+                <button key={identity.id} type="button" className="flex w-full items-center gap-3 rounded-2xl border border-[var(--c-card-border)] bg-[var(--c-input)] p-3 text-left" onClick={() => chooseImportedIdentity(identity.id)}>
+                  {identity.avatarUrl ? (
+                    <img src={identity.avatarUrl} alt="" className="h-11 w-11 shrink-0 rounded-full object-cover" />
+                  ) : (
+                    <span className="ui-icon-circle h-11 w-11 shrink-0">{(identity.name || "用")[0]}</span>
+                  )}
+                  <span className="min-w-0 flex-1">
+                    <span className="menu-label block truncate">{identity.name || "未命名身份"}</span>
+                    <span className="menu-desc block truncate">{identity.occupation || identity.bio || "未填写身份信息"}</span>
+                  </span>
+                  <Plus size={18} className="shrink-0 text-[var(--c-icon)]" />
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {identityDraft && (
+        <UserIdentityEditorSheet
+          identity={identityDraft}
+          title={identityEditorMode === "create" ? "创建用户信息" : "编辑用户信息"}
+          onChange={(updates) => setIdentityDraft(current => current ? { ...current, ...updates } : current)}
+          onCancel={() => setIdentityDraft(null)}
+          onConfirm={finishIdentityEditor}
+        />
+      )}
+
+      {bindingIdentityId && (() => {
+        const identity = userIdentities.find(item => item.id === bindingIdentityId)
+          || loadUserIdentities().find(item => item.id === bindingIdentityId);
+        return (
+          <div className="modal-overlay modal-overlay-bottom" data-ui="modal">
+            <div className="modal-sheet" data-ui="modal-sheet">
+              <div className="modal-header" data-ui="modal-header">
+                <button type="button" className="modal-header-btn modal-header-btn-muted" onClick={() => { setBindingIdentityId(null); setSelectedBindingCharacterIds([]); }} aria-label="暂不绑定">
+                  <X size={18} />
+                </button>
+                <span className="modal-header-title">选择绑定角色</span>
+                <button type="button" className="modal-header-btn modal-header-btn-action" onClick={requestIdentityBindings} aria-label="完成绑定">
+                  <Check size={18} />
+                </button>
+              </div>
+              <div className="modal-body hide-scrollbar flex flex-col gap-3 pb-8" data-ui="modal-body">
+                <div className="rounded-2xl bg-[var(--c-input)] p-3">
+                  <div className="menu-label">{identity?.name || "用户身份"}</div>
+                  <div className="menu-desc mt-1">选择要绑定的已有角色；不选择可直接完成。身份已经加入当前世界，并同步到设置。</div>
+                </div>
+                {characters.length === 0 ? (
+                  <div className="ui-empty py-8"><span className="menu-desc">暂无可绑定角色</span></div>
+                ) : characters.map(character => {
+                  const selected = selectedBindingCharacterIds.includes(character.id);
+                  const existing = resolveUserIdentity(character.id);
+                  return (
+                    <button
+                      key={character.id}
+                      type="button"
+                      className="flex w-full items-center gap-3 rounded-2xl border border-[var(--c-card-border)] bg-[var(--c-input)] p-3 text-left"
+                      onClick={() => setSelectedBindingCharacterIds(current => selected
+                        ? current.filter(id => id !== character.id)
+                        : [...current, character.id]
+                      )}
+                    >
+                      {character.avatar ? (
+                        <img src={character.avatar} alt="" className="h-11 w-11 shrink-0 rounded-full object-cover" />
+                      ) : (
+                        <span className="ui-icon-circle h-11 w-11 shrink-0">{(character.name || "角")[0]}</span>
+                      )}
+                      <span className="min-w-0 flex-1">
+                        <span className="menu-label block truncate">{character.name || "未命名角色"}</span>
+                        <span className="menu-desc block truncate">当前身份：{existing?.name || "未绑定"}</span>
+                      </span>
+                      <span className={`grid h-6 w-6 shrink-0 place-items-center rounded-full border ${selected ? "border-black bg-black text-white" : "border-[var(--c-card-border)] text-transparent"}`}>
+                        <Check size={14} />
+                      </span>
+                    </button>
+                  );
+                })}
+                <button type="button" className="ui-btn ui-btn-primary w-full" onClick={requestIdentityBindings}>
+                  {selectedBindingCharacterIds.length > 0 ? `绑定 ${selectedBindingCharacterIds.length} 个角色` : "暂不绑定，完成"}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {bindingIdentityId && bindingConflictNames.length > 0 && (
+        <ConfirmDialog
+          title="替换已有角色绑定？"
+          message={`以下角色已经绑定其他用户身份：${bindingConflictNames.join("、")}。继续后将统一替换为新选择的身份。`}
+          icon={AlertCircle}
+          confirmLabel="确认替换"
+          cancelLabel="返回选择"
+          onConfirm={() => applyIdentityBindings(bindingIdentityId, selectedBindingCharacterIds)}
+          onCancel={() => setBindingConflictNames([])}
+        />
+      )}
+
       {/* 转移世界 Modal */}
       {activeMoveChar && (
         <div className="modal-overlay" data-ui="modal" onPointerDown={() => setActiveMoveChar(null)}>
@@ -1657,6 +2058,9 @@ function DraggableNode({
   const dragStart = useRef({ cx: 0, cy: 0, startX: 0, startY: 0, moved: false });
 
   useEffect(() => { setPos({ x, y }); }, [x, y]);
+  useEffect(() => {
+    dragStart.current.moved = false;
+  }, [isEditing]);
 
   function handlePointerDown(e: React.PointerEvent) {
     if (pinchRef?.current) return;
@@ -1838,10 +2242,45 @@ function CharArchiveView({
   const [showTimeZonePicker, setShowTimeZonePicker] = useState(false);
   const [timeZoneSearch, setTimeZoneSearch] = useState(char.timeZone || "");
   const [avatar, setAvatar] = useState<string | null>(char.avatar || null);
+  const [polaroidStyle, setPolaroidStyle] = useState(char.polaroidStyle ?? 0);
+  const [polaroidSize, setPolaroidSize] = useState<Character["polaroidSize"]>(char.polaroidSize ?? "random");
+  const [polaroidImageX, setPolaroidImageX] = useState(char.polaroidImageX ?? 50);
+  const [polaroidImageY, setPolaroidImageY] = useState(char.polaroidImageY ?? 50);
+  const [polaroidImageZoom, setPolaroidImageZoom] = useState(char.polaroidImageZoom ?? 1);
+  const previewPointers = useRef(new Map<number, { x: number; y: number }>());
+  const previewGesture = useRef<{ distance: number; zoom: number } | null>(null);
+  const previewImageState = useRef({ x: polaroidImageX, y: polaroidImageY, zoom: polaroidImageZoom });
+  const previewRef = useRef<HTMLDivElement>(null);
+  const previewImageRef = useRef<HTMLImageElement>(null);
+  const [previewImageNaturalSize, setPreviewImageNaturalSize] = useState({ width: 0, height: 0 });
   const [showUrlInput, setShowUrlInput] = useState(false);
   const [urlInput, setUrlInput] = useState("");
   const [avatarBusy, setAvatarBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+
+  // Ctrl+滚轮缩放：React 把 wheel 注册成被动监听，onWheel 里 preventDefault 不生效，
+  // 页面会跟着一起缩放。这里挂原生非被动监听。
+  useEffect(() => {
+    const element = previewRef.current;
+    if (!element) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+      const zoom = clampCharacterImageValue(previewImageState.current.zoom - e.deltaY * 0.005, 1, 3, 1);
+      previewImageState.current.zoom = zoom;
+      setPolaroidImageZoom(zoom);
+    };
+    element.addEventListener("wheel", onWheel, { passive: false });
+    return () => element.removeEventListener("wheel", onWheel);
+  }, [isEditing]);
+
+  useLayoutEffect(() => {
+    setPreviewImageNaturalSize({ width: 0, height: 0 });
+    const image = previewImageRef.current;
+    if (avatar && image?.complete && image.naturalWidth > 0 && image.naturalHeight > 0) {
+      setPreviewImageNaturalSize({ width: image.naturalWidth, height: image.naturalHeight });
+    }
+  }, [isEditing, avatar, polaroidStyle]);
 
   // Send mascot page context (on mount + field changes)
   useEffect(() => {
@@ -1891,6 +2330,11 @@ function CharArchiveView({
     if (briefPersona !== (char.briefPersona || "")) return true;
     if (timeZone !== (char.timeZone || "")) return true;
     if (avatar !== (char.avatar || null)) return true;
+    if (polaroidStyle !== (char.polaroidStyle ?? 0)) return true;
+    if (polaroidSize !== (char.polaroidSize ?? "random")) return true;
+    if (polaroidImageX !== (char.polaroidImageX ?? 50)) return true;
+    if (polaroidImageY !== (char.polaroidImageY ?? 50)) return true;
+    if (polaroidImageZoom !== (char.polaroidImageZoom ?? 1)) return true;
     const origTags = char.tags || [];
     if (tags.length !== origTags.length || tags.some((t, i) => t !== origTags[i])) return true;
     return false;
@@ -1916,6 +2360,16 @@ function CharArchiveView({
       setShowTimeZonePicker(false);
       setTags(char.tags || []);
       setAvatar(char.avatar || null);
+      setPolaroidStyle(char.polaroidStyle ?? 0);
+      setPolaroidSize(char.polaroidSize ?? "random");
+      setPolaroidImageX(char.polaroidImageX ?? 50);
+      setPolaroidImageY(char.polaroidImageY ?? 50);
+      setPolaroidImageZoom(char.polaroidImageZoom ?? 1);
+      previewImageState.current = {
+        x: char.polaroidImageX ?? 50,
+        y: char.polaroidImageY ?? 50,
+        zoom: char.polaroidImageZoom ?? 1,
+      };
     }
   }, [isEditing, char]);
 
@@ -1970,7 +2424,12 @@ function CharArchiveView({
           : undefined,
         timeZone: normalizedTimeZone,
         tags,
-        avatar: avatar ?? null
+        avatar: avatar ?? null,
+        polaroidStyle,
+        polaroidSize,
+        polaroidImageX: clampCharacterImageValue(polaroidImageX, 0, 100, 50),
+        polaroidImageY: clampCharacterImageValue(polaroidImageY, 0, 100, 50),
+        polaroidImageZoom: clampCharacterImageValue(polaroidImageZoom, 1, 3, 1),
       }, createVersion);
     }
   }
@@ -2047,6 +2506,65 @@ function CharArchiveView({
     setTimeZone("");
     setTimeZoneSearch("");
     setShowTimeZonePicker(false);
+  }
+
+  function handlePreviewPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    previewPointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (previewPointers.current.size === 2) {
+      const [first, second] = Array.from(previewPointers.current.values());
+      previewGesture.current = {
+        distance: Math.hypot(second.x - first.x, second.y - first.y),
+        zoom: previewImageState.current.zoom,
+      };
+    }
+  }
+
+  function handlePreviewPointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    if (!previewPointers.current.has(e.pointerId)) return;
+    e.preventDefault();
+    const previous = previewPointers.current.get(e.pointerId);
+    previewPointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const points = Array.from(previewPointers.current.values());
+    if (points.length >= 2 && previewGesture.current) {
+      const distance = Math.hypot(points[1].x - points[0].x, points[1].y - points[0].y);
+      if (previewGesture.current.distance > 0) {
+        const zoom = clampCharacterImageValue(
+          previewGesture.current.zoom * distance / previewGesture.current.distance,
+          1,
+          3,
+          1,
+        );
+        previewImageState.current.zoom = zoom;
+        setPolaroidImageZoom(zoom);
+      }
+      return;
+    }
+    if (points.length === 1 && previous) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const dx = e.clientX - previous.x;
+      const dy = e.clientY - previous.y;
+      const previewRect = previewRef.current?.getBoundingClientRect();
+      const limit = getCharacterImagePositionLimit(
+        previewImageState.current.zoom,
+        previewImageNaturalSize.width,
+        previewImageNaturalSize.height,
+        previewRect?.width || 0,
+        previewRect?.height || 0,
+      );
+      const x = clampCharacterImageValue(previewImageState.current.x + (dx / rect.width) * 100, 50 - limit.x, 50 + limit.x, 50);
+      const y = clampCharacterImageValue(previewImageState.current.y + (dy / rect.height) * 100, 50 - limit.y, 50 + limit.y, 50);
+      previewImageState.current.x = x;
+      previewImageState.current.y = y;
+      setPolaroidImageX(x);
+      setPolaroidImageY(y);
+    }
+  }
+
+  function handlePreviewPointerUp(e: React.PointerEvent<HTMLDivElement>) {
+    previewPointers.current.delete(e.pointerId);
+    previewGesture.current = null;
   }
 
   const archiveFrame = (
@@ -2216,6 +2734,83 @@ function CharArchiveView({
             )}
           </div>
         </div>
+
+        {isEditing && (
+          <div className="char-wall-settings">
+            <div className="char-wall-settings-options">
+              <div>
+                <div className="char-wall-settings-label">PHOTO WALL RATIO</div>
+                <div className="char-wall-settings-row">
+                  {POLAROID_RATIOS.map((ratio, index) => (
+                    <button
+                      key={ratio.label}
+                      type="button"
+                      className={`char-wall-option ${polaroidStyle === index ? "is-active" : ""}`}
+                      onClick={() => setPolaroidStyle(index)}
+                    >
+                      {ratio.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <div className="char-wall-settings-label">CARD SIZE</div>
+                <div className="char-wall-settings-row">
+                  {([
+                    ["random", "随机"],
+                    ["small", "小"],
+                    ["medium", "中"],
+                    ["large", "大"],
+                  ] as const).map(([value, label]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      className={`char-wall-option ${polaroidSize === value ? "is-active" : ""}`}
+                      onClick={() => setPolaroidSize(value)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+            <div
+              ref={previewRef}
+              className={`char-wall-preview ${POLAROID_RATIOS[polaroidStyle % POLAROID_RATIOS.length].className}`}
+              onPointerDown={handlePreviewPointerDown}
+              onPointerMove={handlePreviewPointerMove}
+              onPointerUp={handlePreviewPointerUp}
+              onPointerCancel={handlePreviewPointerUp}
+              aria-label="照片墙头像取景预览，可拖动或双指缩放"
+            >
+              {avatar ? (
+                <img
+                  ref={previewImageRef}
+                  key={`${char.id}-${avatar}-${polaroidStyle}`}
+                  src={avatar}
+                  alt="照片墙头像预览"
+                  draggable={false}
+                  onLoad={(event) => {
+                    setPreviewImageNaturalSize({
+                      width: event.currentTarget.naturalWidth,
+                      height: event.currentTarget.naturalHeight,
+                    });
+                  }}
+                  style={{
+                    position: "static",
+                    width: "100%",
+                    height: "100%",
+                    objectFit: "cover",
+                    objectPosition: `${100 - polaroidImageX}% ${100 - polaroidImageY}%`,
+                    transform: `scale(${polaroidImageZoom})`,
+                  }}
+                />
+              ) : (
+                <CharAvatarFallback name={name || char.name} size="100%" />
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Persona Section (Full Width) */}
         <div className="char-archive-text-section border-b-0">
@@ -2458,7 +3053,10 @@ function CharArchiveView({
                           type="button"
                           className="flex-1 rounded-lg bg-[var(--c-text)] px-3 py-2 ts-12 font-semibold text-[var(--c-page-body-bg)] disabled:opacity-40"
                           disabled={getCharacterCurrentVersion(char.id) === version.version}
-                          onClick={() => setRestoreTarget(version)}
+                          onClick={() => {
+                            setShowVersions(false);
+                            setRestoreTarget(version);
+                          }}
                         >
                           切换到 V{version.version}
                         </button>

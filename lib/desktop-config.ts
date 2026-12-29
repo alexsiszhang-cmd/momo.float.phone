@@ -2,6 +2,7 @@ import type { CustomAppIconId } from "@/lib/custom-app-types";
 
 export type IconId =
   | "chat"
+  | "favorites"
   | "diary"
   | "music"
   | "reading"
@@ -16,6 +17,7 @@ export type IconId =
   | "calendar"
   | "interview_magazine"
   | "vnmode"
+  | "facing"
   | "mapmode"
   | "vnplay"
   | "vnchapters"
@@ -43,7 +45,17 @@ export function createFolderIconId(): FolderIconId {
   return `folder:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export type DesktopIconId = IconId | CustomAppIconId | FolderIconId;
+export type MixSessionIconId = `mix_session:${string}`;
+
+export function toMixSessionIconId(sessionId: string): MixSessionIconId {
+  return `mix_session:${sessionId}`;
+}
+
+export function mixSessionIdFromIconId(id: string): string | null {
+  return id.startsWith("mix_session:") ? id.slice("mix_session:".length) || null : null;
+}
+
+export type DesktopIconId = IconId | CustomAppIconId | FolderIconId | MixSessionIconId;
 
 export type IconPosition = { id: DesktopIconId; row: number; col: number };
 
@@ -55,7 +67,7 @@ export type IconMeta = {
   path?: string;
 };
 
-export const PAGE_1_DEFAULT: IconId[] = ["chat", "diary", "music", "calendar", "checkphone", "shopping", "reading", "interview_magazine"];
+export const PAGE_1_DEFAULT: IconId[] = ["chat", "favorites", "diary", "music", "calendar", "checkphone", "shopping", "reading", "interview_magazine"];
 
 export const PAGE_2_DEFAULT: IconId[] = [
   "cocreate",
@@ -65,6 +77,7 @@ export const PAGE_2_DEFAULT: IconId[] = [
   "dwelling",
   "story",
   "vnmode",
+  "facing",
   "mapmode"
 ];
 
@@ -75,6 +88,7 @@ export const DOCK_DEFAULT: IconId[] = ["settings", "theme", "resources", "charac
 
 export const ICONS: Record<IconId, IconMeta> = {
   chat: { id: "chat", label: "\u804a\u5929", tone: "var(--c-icon-green)", placeholder: false },
+  favorites: { id: "favorites", label: "收藏", tone: "var(--c-icon-amber)", placeholder: false },
   diary: { id: "diary", label: "手记", tone: "var(--c-icon-violet)", placeholder: false },
   music: { id: "music", label: "\u97F3\u4E50", tone: "var(--c-icon-coral)", placeholder: false },
   reading: { id: "reading", label: "\u9605\u8BFB", tone: "var(--c-icon-amber)", placeholder: false },
@@ -98,6 +112,7 @@ export const ICONS: Record<IconId, IconMeta> = {
   shopping: { id: "shopping", label: "\u8D2D\u7269", tone: "var(--c-icon-amber)", placeholder: false },
   calendar: { id: "calendar", label: "\u65E5\u5386", tone: "var(--c-icon-rose)", placeholder: true },
   interview_magazine: { id: "interview_magazine", label: "在场", tone: "var(--c-icon-lilac)", placeholder: false },
+  facing: { id: "facing", label: "面对面", tone: "var(--c-icon-lilac)", placeholder: false },
   vnmode: { id: "vnmode", label: "漫卷", tone: "var(--c-icon-rose)", placeholder: false },
   mapmode: { id: "mapmode", label: "冒险", tone: "var(--c-icon-amber)", placeholder: false },
   vnplay: { id: "vnplay", label: "漫卷播放", tone: "var(--c-icon-rose)", placeholder: true },

@@ -1,8 +1,11 @@
 // lib/chat-engine.ts
 
+import { awareness } from "./calendar-occasions";
+import { applyCalendarReply, calendarDate, calendarStream, calendarWritePrompt, loadMemoryCalendar, splitCalendarReply } from "./memory-calendar";
 import { createSseJsonParser } from "./sse-json";
 import { maybeAppendShortcutCapability } from "./offline-shortcut-capability";
 import { loadCharacters } from "./character-storage";
+import { videoCallActionInstruction } from "./call-action-text";
 import { buildScreenEffectPromptHint } from "./chat-screen-effects";
 import { emitChatPluginEvent, runChatPluginTransform } from "./chat-plugin-hooks";
 import { buildChatPluginPromptFragments } from "./chat-plugin-storage";
@@ -22,9 +25,11 @@ import {
     createResponseBatchId,
     createToolExecutionId,
     isSessionStreamingEnabled,
+    resolveMeetingInviteCardConfig,
 } from "./chat-storage";
 import { extractTextToolDirectiveText, stripTextToolDirectives } from "./text-tool-protocol";
 import { applyWithProtectedAvatarDecisionMarkers, findUserAvatarChangeIntent } from "./chat-avatar-intent";
+import { coverRequestPrompt, extractCoverAction, findCoverRequest, protectCoverActions, stripCoverActions, type CoverAction, type CoverRequest } from "./chat-moments-cover-intent";
 import type { ApiConfig, PresetConfig, Prompt, PromptOrderEntry, RegexConfig } from "./settings-types";
 import type { CustomAppPromptProfile } from "./custom-app-types";
 import {
@@ -36,6 +41,8 @@ import {
     loadRegexes,
     resolveUserIdentity,
 } from "./settings-storage";
+import { resolveChatAccountUserIdentity } from "./chat-scope-storage";
+import { buildChineseThinkingPrompt, resolveChineseThinkingPrompt, withChineseThinkingPrompt } from "./chinese-thinking-prompt";
 import { assemblePromptPayload, applyOutputRegex, type LLMMessage, type LLMContentPart } from "./llm-prompt-assembler";
 import { MacroEngine, postProcessTrim } from "./macro-engine";
 import { getStatusRegionConfig, resolveStatusRegionSection, resolveStatusRegionExampleLine, resolveStatusRegionComposition, resolveStatusRegionFullExample } from "./chat-status-region";
@@ -61,7 +68,7 @@ import { loadMemoryConfig, incrementEventCounter } from "./memory-storage";
 import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memory-service";
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { maybeRunSummarization } from "./memory-summarizer";
-import { prepareShortTermContext } from "./short-term-assembler";
+import { loadNativeTimelineAsync, prepareShortTermContext } from "./short-term-assembler";
 import { parseActionTags, dispatchActions } from "./action-parser";
 import { findEnabledToolForSchema, getEnabledTools, type EnabledTool } from "./tool-storage";
 import { formatToolsForPrompt, formatToolSchema } from "./tool-prompt";
@@ -73,7 +80,7 @@ import { loadAllTracks } from "./music-storage";
 import { getActiveAppTags } from "./content-tag-utils";
 import { isNeteaseConfigured, getUserPlaylists, getPlaylistTracks, checkLoginStatus, loadMusicApiConfig } from "./music-service";
 import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt } from "./calendar-storage";
-import { getWeekStartIso } from "./calendar-utils";
+import { formatIsoDate, getWeekStartIso } from "./calendar-utils";
 import { buildCharacterTimeContext } from "./character-time";
 import { getPromptTimestampOptionsForTimeContext } from "./prompt-time";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
@@ -364,6 +371,7 @@ type ChatPromptBuildOptions = {
     activateAllWorldBooks?: boolean;
     toolsAllowed?: boolean;
     forceEnableTools?: boolean;
+    allowMomentsCoverChange?: boolean;
 };
 
 function matchesPromptProfileRef(prompt: { identifier: string; name?: string }, refs: Set<string>): boolean {
@@ -483,6 +491,21 @@ function isToolFlowHistoryMessage(message: ChatMessage): boolean {
         || message.mediaType === "memory_write_request";
 }
 
+/** history 末尾是拉黑/解除拉黑短期记忆事件 → 允许角色基于该事件作出反应。 */
+function isBlacklistEventHistoryMessage(message: ChatMessage): boolean {
+    return message.role === "system"
+        && (message.mediaData?.blacklistEvent === "block" || message.mediaData?.blacklistEvent === "unblock");
+}
+
+/** history 末尾是一起听相关系统通知或卡片 → 允许角色针对新开启的一起听事件作出自然反应，不被续写提示压制。 */
+function isListeningEventHistoryMessage(message: ChatMessage): boolean {
+    if (message.mediaType === "listening_invite") return true;
+    if (message.role === "system" && typeof message.content === "string" && message.content.includes("一起听")) {
+        return true;
+    }
+    return false;
+}
+
 /** 日志分流：工坊（appId === "qa"）经聊天引擎发出的调用（答疑 Agent 原生工具循环）归工坊环，
  *  其余归底层调用日志环。channel 不能硬编码——工坊的 Agent 循环复用 sendLLMToolStreamRequest，
  *  旧逻辑靠 characterName === "工坊" 分流，改成显式字段后必须从 appId 派生，否则工坊记录漏进主环。 */
@@ -511,8 +534,25 @@ export function appendEmptyGenerateGuardMessage(
     // 末尾是工具流程消息（tool_result / tool_notice / memory_write_request）→ 本次请求是
     // 同一次生成在工具循环中的延续，续写提示反而会干扰模型基于工具结果作答（提示词里
     // 明确禁止引用工具结果），同样不追加。
-    const lastHistoryMessage = history[history.length - 1];
+    // 私聊能力说明和指令重试只用于本次请求。判断空生成时跳过末尾的这些
+    // 临时说明，保留实际发给模型的内容，以及静默、拉黑等真实事件的判断。
+    let lastIndex = history.length - 1;
+    while (lastIndex >= 0) {
+        const item = history[lastIndex];
+        if (item.role !== "system" || !/^_(?:forced_story_capability|instruction_retry)_\d+$/.test(item.id)) break;
+        lastIndex--;
+    }
+    const lastHistoryMessage = history[lastIndex];
     if (lastHistoryMessage && (isRealUserHistoryMessage(lastHistoryMessage) || isToolFlowHistoryMessage(lastHistoryMessage))) {
+        return;
+    }
+    // 仿真拉黑事件豁免：末尾是拉黑/解除拉黑事件时，角色必须对此作出反应——
+    // 续写压制提示里的「禁止引用或复述系统消息」会把这次知情反应整个压掉
+    if (lastHistoryMessage && isBlacklistEventHistoryMessage(lastHistoryMessage)) {
+        return;
+    }
+    // 一起听开启/邀请事件豁免：末尾刚发起或开始一起听，角色应能自然对这首歌或共同聆听作出表达
+    if (lastHistoryMessage && isListeningEventHistoryMessage(lastHistoryMessage)) {
         return;
     }
 
@@ -721,6 +761,7 @@ async function readSseStream(
     providerKind: ChatCompletionStreamResult["providerKind"],
     callbacks?: ChatCompletionStreamCallbacks,
     stripTimestamps = true,
+    signal?: AbortSignal,
 ): Promise<{ content: string; rawResponse: string }> {
     if (!response.body) throw new ChatEngineError("流式响应没有 body。");
     const reader = response.body.getReader();
@@ -737,7 +778,16 @@ async function readSseStream(
 
     // 容错解析：中转把长 JSON 行切开时做碎片重组，不再静默丢增量（见 sse-json.ts）
     const sseParser = createSseJsonParser();
+    // Buffered SSE can deliver thousands of deltas in one task. Awaiting
+    // resolved callbacks alone never gives touch events or paint a turn.
+    let sliceStart = performance.now();
+    let processed = 0;
     const handleParsed = async (parsed: unknown) => {
+        if (++processed % 32 === 0 && performance.now() - sliceStart >= 6) {
+            await new Promise<void>(resolve => setTimeout(resolve, 0));
+            throwIfAborted(signal);
+            sliceStart = performance.now();
+        }
         const parts = parseProviderStreamDelta(providerKind, parsed);
         if (parts.reasoning) {
             await callbacks?.onReasoningDelta?.(parts.reasoning);
@@ -837,11 +887,15 @@ export async function sendLLMStreamRequest(
                 await (pluginCallbacks ?? callbacks)?.onReasoningDelta?.(text);
             },
         };
-        const { content: streamedContent, rawResponse } = await readSseStream(response, request.providerKind, streamLogCallbacks, !options?.skipTimestampStrip);
+        const { content: streamedContent, rawResponse } = await readSseStream(response, request.providerKind, streamLogCallbacks, !options?.skipTimestampStrip, llmAbort.signal);
         if (!streamedContent.trim()) {
             throw new ChatEngineError("流式响应没有解析到文本增量。");
         }
         let rawOutput = options?.skipTimestampStrip ? streamedContent.trim() : stripHallucinatedTimestamps(streamedContent.trim());
+        // 与 sendLLMRequest 一致：调用方要求时把思维链拼成 <think> 块放在正文前（剧情模式用）
+        if (options?.includeReasoning && streamedReasoning) {
+            rawOutput = `<think>\n${streamedReasoning}\n</think>\n\n${rawOutput}`;
+        }
         rawOutput = await applyChatPluginLlmResponse(rawOutput, pluginPurpose, options?.debugSessionId);
 
         // Store API log entry — mirror sendLLMRequest so streaming calls also show up
@@ -865,7 +919,7 @@ export async function sendLLMStreamRequest(
                 appTags: options?.appTags,
                 followUpCount: options?.followUpCount,
             });
-            rawOutput = applyWithProtectedAvatarDecisionMarkers(
+            rawOutput = applyProtectedChatActions(
                 rawOutput,
                 protectedText => applyOutputRegex(protectedText, regexes, { macroEngine, activeTags }),
             );
@@ -882,6 +936,47 @@ export async function sendLLMStreamRequest(
     } finally {
         clearTimeout(llmTimeout);
         detachExternalAbort();
+    }
+}
+
+/**
+ * 和 sendLLMRequest 同签名、同返回（一次拿到全文），但传输优先走流式。
+ * iOS Safari 对迟迟收不到任何响应数据的请求约 60 秒就判超时，非流式的长生成（剧情等）在 iPhone 上会必挂；
+ * 流式一开始就陆续有数据，不会被判空闲。界面不变，仍是收齐后整段显示。
+ * 什么都没收到就失败（接口或中转不支持 SSE 等）时退回 sendLLMRequest 重试一次；
+ * 已经收到正文或思考内容后再断开，或调用方主动中止，按原样抛出（避免同一次长生成计费两次）。
+ */
+export async function sendLLMRequestPreferStream(
+    config: ApiConfig,
+    preset: PresetConfig | null,
+    messages: LLMMessage[],
+    regexes: RegexConfig[],
+    meta?: { characterName?: string; userName?: string },
+    options?: Parameters<typeof sendLLMRequest>[5],
+): Promise<string> {
+    let received = false;
+    let reasoning = "";
+    try {
+        const result = await sendLLMStreamRequest(config, preset, messages, regexes, meta, {
+            skipOutputRegex: options?.skipOutputRegex,
+            includeReasoning: options?.includeReasoning,
+            appId: options?.appId,
+            appTags: options?.appTags,
+            followUpCount: options?.followUpCount,
+            debugSessionId: options?.debugSessionId,
+            signal: options?.signal,
+        }, {
+            onDelta: () => { received = true; },
+            onReasoningDelta: (text: string) => { received = true; reasoning += text; },
+        });
+        if (reasoning) {
+            try { options?.onReasoning?.(reasoning); } catch { /* 捕获回调异常，不影响主流程 */ }
+        }
+        return result.content;
+    } catch (error) {
+        if (received || options?.signal?.aborted) throw error;
+        console.warn("[ChatEngine] 流式请求没有收到内容，退回非流式重试：", error);
+        return sendLLMRequest(config, preset, messages, regexes, meta, options);
     }
 }
 
@@ -1006,7 +1101,7 @@ export async function sendLLMRequest(
             appTags: options?.appTags,
             followUpCount: options?.followUpCount,
         });
-        return applyWithProtectedAvatarDecisionMarkers(
+        return applyProtectedChatActions(
             rawOutput,
             protectedText => applyOutputRegex(protectedText, regexes, { macroEngine, activeTags }),
         );
@@ -1324,7 +1419,7 @@ export async function sendLLMToolRequest(
                 appTags: options?.appTags,
                 followUpCount: options?.followUpCount,
             });
-            rawOutput = applyWithProtectedAvatarDecisionMarkers(
+            rawOutput = applyProtectedChatActions(
                 rawOutput,
                 protectedText => applyOutputRegex(protectedText, regexes, { macroEngine, activeTags }),
             );
@@ -1460,7 +1555,19 @@ export type ChatCompletionPart = {
 
 export type ChatCompletionResult = {
     parts: ChatCompletionPart[];
+    coverChange?: { request: CoverRequest; action: CoverAction };
 };
+
+function applyProtectedChatActions(text: string, transform: (text: string) => string): string {
+    return applyWithProtectedAvatarDecisionMarkers(text, value => protectCoverActions(value, transform));
+}
+
+function resolveCoverChange(request: CoverRequest | undefined, text: string): ChatCompletionResult["coverChange"] {
+    if (request?.kind === "use_image" && request.imageId) return { request, action: { kind: "use_image" } };
+    if (request?.kind !== "generate") return;
+    const action = extractCoverAction(stripStateAndInnerForPrompt(text));
+    if (action?.kind === "generate") return { request, action };
+}
 
 /** Extract combined clean text from a ChatCompletionResult (for callers that need a plain string). */
 export function flattenCompletionResult(result: ChatCompletionResult): string {
@@ -1774,6 +1881,19 @@ export function nativeChatToolCallToTextCall(call: LlmToolCall, bundle: NativeCh
  * Shared prompt builder — used by both generateChatCompletion and previewPromptPayload.
  * Single source of truth for chat prompt assembly.
  */
+function appendChatCalendar(llmMessages:LLMMessage[],session:ChatSession,history:ChatMessage[],characterId:string,identityId:string|undefined,options?:ChatPromptBuildOptions) {
+    const requestAppTags=mergeAppTags(options?.appTags,options?.promptProfile?.appTags,options?.appId??"chat");
+    const calendarInput = [...history].reverse().find(message => message.role === "user" && message.sessionId === session.id);
+    const calendarScope = { characterId: characterId, identityId };
+    const calendarDay = calendarDate(calendarInput?.createdAt ?? "", formatIsoDate(new Date()));
+    const calendarPrompt = !session.isGroup && (options?.appId ?? "chat") === "chat" && !requestAppTags?.includes("offline")
+        ? calendarWritePrompt(loadMemoryCalendar(calendarScope), "chat", calendarInput?.content ?? "", calendarDay) : "";
+    const holiday=!session.isGroup&&(options?.appId??"chat")==="chat"&&awareness(calendarScope,formatIsoDate(new Date()));
+    if(holiday)llmMessages.push({role:"system",content:holiday,_debugMeta:{marker:"calendar_occasion"}});
+    if (calendarPrompt) llmMessages.push({ role: "system", content: calendarPrompt, _debugMeta:{marker:"calendar_write"} });
+    return {calendarInput,calendarScope,calendarDay,calendarPrompt};
+}
+
 export async function buildChatPromptMessages(
     session: ChatSession,
     history: ChatMessage[],
@@ -1786,7 +1906,11 @@ export async function buildChatPromptMessages(
     regexes: RegexConfig[];
     userIdentity: ReturnType<typeof resolveUserIdentity>;
     toolsEnabled: boolean;
+    coverRequest?: CoverRequest;
 }> {
+    // 设置页可能在聊天室仍挂载时更新会话对象。每次组装提示词都重新读取落库状态，
+    // 避免拉黑/解除拉黑刚切换后仍使用进入聊天室时的旧 session 快照。
+    session = loadChatSessions().find(item => item.id === session.id) ?? session;
     const chars = loadCharacters();
     const character = chars.find(c => c.id === session.contactId);
     if (!character) throw new ChatEngineError(`Character not found: ${session.contactId}`);
@@ -1810,6 +1934,10 @@ export async function buildChatPromptMessages(
     if (preset && promptProfile) {
         preset = applyCustomPromptProfileToPreset(preset, promptProfile);
     }
+    const chineseThinking = resolveChineseThinkingPrompt(session, loadChatAppSettings());
+    const chineseThinkingEnabled = chineseThinking.enabled
+        && resolvedAppId === "chat" && !options?.appTags?.includes("offline") && !promptProfile;
+    preset = withChineseThinkingPrompt(preset, chineseThinkingEnabled);
 
     const allWorldBooks = loadWorldBooks();
     const extraWorldBookIds = options?.extraWorldBookIds ?? [];
@@ -1823,7 +1951,9 @@ export async function buildChatPromptMessages(
         ? []
         : (activeSlot.regexIds || []).map(id => allRegexes.find(r => r.id === id)).filter(Boolean) as typeof allRegexes;
 
-    const userIdentity = resolveUserIdentity(character.id, resolvedAppId);
+    const userIdentity = resolvedAppId === "chat"
+        ? resolveChatAccountUserIdentity(session.chatAccountId, character.id, resolvedAppId)
+        : resolveUserIdentity(character.id, resolvedAppId);
     const attachedImages = config.enableImageRecognition === true ? options?.attachedImages : undefined;
     const historyForPrompt: ChatMessage[] = attachedImages?.length
         ? [
@@ -1853,11 +1983,23 @@ export async function buildChatPromptMessages(
     const toolsEnabled = enabledTools.length > 0
         && (options?.forceEnableTools === true || presetIncludesToolsMacro(preset, resolvedAppId, effectiveAppTags));
     const usesNativeActions = Boolean(toolsEnabled && nativeToolProtocolForConfig(config));
+    const timeline = await loadNativeTimelineAsync(character.id, {
+        appId: resolvedAppId as import("./settings-types").ContentAppId,
+        userName: userIdentity?.name,
+        excludeOfflineSessionId: options?.excludeOfflineSessionId,
+        excludeChatSessionId: isOfflineMode ? undefined : session.id,
+        promptTimestampOptions,
+    });
     const { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(character.id, resolvedAppId, {
+        timeline,
+        calendarIdentityId: userIdentity?.id ?? null,
         history: historyForPrompt,
         includeDirectChatEntries: isOfflineMode,
         includeNativeToolHistory: usesNativeActions,
         excludeOfflineSessionId: options?.excludeOfflineSessionId,
+        chatAccountId: session.chatAccountId || null,
+        excludeChatSessionId: isOfflineMode ? undefined : session.id,
+        userName: userIdentity?.name,
         promptTimestampOptions,
     });
     const promptHistory = applyVisionImagePromptLimit(
@@ -1948,21 +2090,57 @@ export async function buildChatPromptMessages(
         offlineSummaryTag: preset?.story_summary_tag?.trim() || "summary",
         nativeToolHistory: usesNativeActions,
     });
-    const avatarChangeIntent = !session.isGroup
-        ? findUserAvatarChangeIntent(historyForPrompt, session.id, character.id)
+    if (chineseThinkingEnabled) {
+        llmMessages.push({ role: "system", content: buildChineseThinkingPrompt(
+            userIdentity?.name || "你", preset?.online_thinking_tag?.trim() || "thinking", [character.name],
+            chineseThinking.length,
+        ) });
+    }
+    const avatarChangeIntent = !session.isGroup && !session.isBlacklisted && !isOfflineMode && resolvedAppId === "chat" && !promptProfile
+        ? findUserAvatarChangeIntent(history, session.id, character.id)
         : null;
+    // 当前状态用一条直白提示兜底；具体拉黑/解除事件已写入私聊短期记忆。
+    if (!session.isGroup && session.isBlacklisted) {
+        llmMessages.push({
+            role: "system",
+            content: `当前会话状态：${character.name}已被${userIdentity?.name || "用户"}拉黑，${character.name}知道自己发出的消息会被拒收。`,
+        });
+    }
+    if (!session.isGroup && !isOfflineMode && resolvedAppId === "chat") {
+        const meetingInviteConfig = resolveMeetingInviteCardConfig(loadChatAppSettings());
+        llmMessages.push({
+            role: "system",
+            content: [
+                meetingInviteConfig.contract.trim() || "你可以根据当前对话语境，自主决定是否邀请用户线下见面。不要机械邀请，也不要频繁使用。",
+                "只有当你确实想见面时，才把契约要求的字段完整输出，并用 [邀请见面] 与 [/邀请见面] 包住整个字段区块。",
+                "字段内容会被界面按用户自定义 HTML 渲染成邀请卡片；包裹标签和字段不会显示成普通聊天文字。不要解释标签，每轮最多输出一张邀请卡片。",
+            ].join("\n"),
+        });
+        llmMessages.push({
+            role: "system",
+            content: [
+                `私聊备注信息：用户给你的备注是“${session.alias?.trim() || character.name}”；你给用户的备注是“${session.characterRemarkForUser?.trim() || "尚未设置"}”。`,
+                "用户询问备注时，请按当前信息自然回答。用户要求你更改你给TA的备注时，请结合人设与最近聊天决定新备注，并在自然回复末尾另起一行输出控制标记：[给用户备注:新备注]。",
+                "新备注不超过20个字；控制标记不会展示给用户。不要用这个标记改动用户给你的备注。",
+            ].join("\n"),
+        });
+    }
     if (avatarChangeIntent) {
         llmMessages.push({
             role: "system",
             content: [
-                "用户在本轮发送了图片，并表达或暗示希望你把它换成自己的头像。",
+                "用户发送过一张可用的图片，并表达或暗示希望你把它换成自己的头像。",
                 "请结合你的人设与关系自主决定是否更换，不要机械接受。",
                 "如果愿意采用，必须在本次自然回复的末尾输出且只输出一次控制标记：[接受头像推荐]。",
                 "如果不愿采用，必须在回复末尾输出：[拒绝头像推荐]。",
-                "控制标记不会展示给用户；不要解释标记，也不要把它写进代码块。",
+                "控制标记不会展示给用户；不要解释标记，也不要把它写进代码块。用自然语言表达选择，头像由应用保存。",
             ].join("\n"),
         });
     }
+    const coverRequest = options?.allowMomentsCoverChange && !session.isGroup && !session.isBlacklisted
+        && !isOfflineMode && resolvedAppId === "chat" && !promptProfile && !options.followUpCount
+        ? findCoverRequest(history, session.id) : undefined;
+    if (coverRequest) llmMessages.push({ role: "system", content: coverRequestPrompt(coverRequest) });
     if (promptProfile?.output === "plain_text") {
         llmMessages.push({
             role: "system",
@@ -1974,9 +2152,12 @@ export async function buildChatPromptMessages(
             content: "本次自定义 APP AI 任务只输出严格 JSON。不要输出 Markdown 代码块、解释文字或聊天富媒体指令。",
         });
     }
+    if (!isOfflineMode && effectiveAppTags?.includes("video")) {
+        llmMessages.push({ role: "system", content: videoCallActionInstruction(session.videoCallActions === true) });
+    }
     appendEmptyGenerateGuardMessage(llmMessages, config, historyForPrompt);
 
-    return { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled };
+    return { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled, coverRequest };
 }
 
 export type ChatCompletionCallbacks = {
@@ -2135,9 +2316,12 @@ async function generateNativeChatCompletion(
         options?: ChatPromptBuildOptions & { signal?: AbortSignal };
         callbacks?: ChatCompletionCallbacks;
         bailoutRef: ReplyBailoutRef;
+        coverRequest?: CoverRequest;
+        processCalendar: (raw: string) => string;
+        calendarPrompt: boolean;
     },
 ): Promise<ChatCompletionResult> {
-    const { session, llmMessages, character, config, preset, regexes, userIdentity, options, callbacks, bailoutRef } = params;
+    const { session, llmMessages, character, config, preset, regexes, userIdentity, options, callbacks, bailoutRef, coverRequest, processCalendar, calendarPrompt } = params;
     const enabledTools = getEnabledTools(options?.appId ?? "chat");
     const requestAppTags = mergeAppTags(options?.appTags, options?.promptProfile?.appTags, options?.appId ?? "chat");
     const persistedSession = loadChatSessions().find(item => item.id === session.id);
@@ -2152,6 +2336,7 @@ async function generateNativeChatCompletion(
     let nativeBundle = buildNativeChatTools(enabledTools, expandedSourceIds, nativeToolBuildOptions);
     const requestMessages: LlmRequestMessage[] = toLlmRequestMessages(llmMessages);
     const parts: ChatCompletionPart[] = [];
+    let coverChange: ChatCompletionResult["coverChange"];
     const meta = { characterName: character.name, userName: userIdentity?.name };
     const actionContext = { characterId: session.contactId, sessionId: session.id, sourceEngine: "chat" as const, signal: options?.signal };
     const expandableSourceKeys = new Set(enabledTools.filter(tool => !isNativeSingleTool(tool)).map(nativeToolSourceKey));
@@ -2179,7 +2364,7 @@ async function generateNativeChatCompletion(
                         signal: options?.signal,
                     },
                     {
-                        onDelta: (text) => callbacks?.onStreamDelta?.(text),
+                        onDelta: calendarPrompt ? calendarStream(text => callbacks?.onStreamDelta?.(text)) : callbacks?.onStreamDelta,
                         // 流式下 onReasoningDelta 收到的是单段增量：本地累积后再喂 onReasoning，
                         // 保证下游拿到的是完整思维链（与整段请求的 onReasoning 语义一致）。
                         // 预设开启「线上标签解析」时不透传原生思维链（改由下方标签提取）
@@ -2216,7 +2401,7 @@ async function generateNativeChatCompletion(
         throwIfAborted(options?.signal);
 
         // 线上思维链标签解析：开启时从正文提取 <tag> 思维链（覆盖原生），并剥离标签后再做后续解析
-        let displayContent = result.content;
+        let displayContent = processCalendar(result.content);
         if (onlineThinkingEnabled) {
             const tagThinking = extractThinkingTag(displayContent, onlineThinkingTag);
             if (tagThinking) callbacks?.onReasoning?.(tagThinking);
@@ -2230,29 +2415,31 @@ async function generateNativeChatCompletion(
             throwIfAborted(options?.signal);
             dispatchActions(actions, actionContext).catch(err => console.warn("[ChatEngine] Action dispatch failed:", err));
         }
-        const assistantForToolContext = stripStateAndInnerForPrompt(displayContent);
+        const visibleText = stripCoverActions(afterActionStrip);
+        const assistantForToolContext = stripStateAndInnerForPrompt(stripCoverActions(displayContent));
 
         if (result.toolCalls.length === 0) {
             throwIfAborted(options?.signal);
             // 无工具调用的最终轮：把解析到的思维链先交给回调（先于 onTextPart，与非原生路径一致）
             // 标签解析开启时已在上方用标签思维链覆盖，此处不再重复喂原生
             if (result.reasoning && !onlineThinkingEnabled) callbacks?.onReasoning?.(result.reasoning);
-            await callbacks?.onTextPart?.(afterActionStrip);
-            parts.push({ text: afterActionStrip });
+            coverChange = resolveCoverChange(coverRequest, afterActionStrip);
+            await callbacks?.onTextPart?.(visibleText);
+            parts.push({ text: visibleText });
             if (bailoutRef.shortcutHandles.length > 0) bailoutRef.shortcutCompleted = true;
             break;
         }
 
         throwIfAborted(options?.signal);
         await callbacks?.onNativeToolAssistantTurn?.({
-            content: afterActionStrip,
-            rawContent: displayContent,
+            content: visibleText,
+            rawContent: stripCoverActions(displayContent),
             reasoning: onlineThinkingEnabled ? (extractThinkingTag(result.content, onlineThinkingTag) || undefined) : result.reasoning,
             openRouterReasoningDetails: onlineThinkingEnabled ? undefined : result.openRouterReasoningDetails,
             toolCalls: result.toolCalls,
         });
-        if (afterActionStrip) {
-            parts.push({ text: afterActionStrip });
+        if (visibleText) {
+            parts.push({ text: visibleText });
         }
 
         const loaderCalls = result.toolCalls
@@ -2451,7 +2638,7 @@ async function generateNativeChatCompletion(
         }
     }
 
-    return { parts };
+    return { parts, coverChange };
 }
 
 type ReplyBailoutRef = {
@@ -2541,7 +2728,7 @@ async function generateChatCompletionCore(
     callbacks: ChatCompletionCallbacks | undefined,
     bailoutRef: ReplyBailoutRef,
 ): Promise<ChatCompletionResult> {
-    const { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled } = await buildChatPromptMessages(session, history, options);
+    const { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled, coverRequest } = await buildChatPromptMessages(session, history, options);
     const requestAppTags = mergeAppTags(options?.appTags, options?.promptProfile?.appTags, options?.appId ?? "chat");
 
     // 追问有自己的排期时兜底（followup:key），这里只为普通回复生成挂单。
@@ -2567,7 +2754,8 @@ async function generateChatCompletionCore(
         // 900KB 上限（app/api/push/jobs/route.ts），一撞就是整条兜底挂不上、
         // 静默丢掉离线回复——为了第二轮续跑赔掉第一轮，不划算。冷场重连与定时
         // 唤醒是低频任务，那两条照常挂续跑。
-        const bailoutMessages = [...llmMessages];
+        const localPrompt = coverRequest && coverRequestPrompt(coverRequest);
+        const bailoutMessages = llmMessages.filter(message => message.content !== localPrompt);
         // 这条路径不挂续跑（见上），所以也不能向角色承诺第二轮
         maybeAppendShortcutCapability(bailoutMessages, { continuationAvailable: false });
         void import("./push-bailout-client").then(async mod => {
@@ -2588,6 +2776,14 @@ async function generateChatCompletionCore(
         }).catch(() => undefined);
     }
 
+    const {calendarInput,calendarScope,calendarDay,calendarPrompt} = appendChatCalendar(llmMessages, session, history, character.id, userIdentity?.id, options);
+    const processCalendar = (raw: string) => {
+        const reply = splitCalendarReply(raw);
+        if (calendarPrompt && calendarInput && reply.actions.length) {
+            void applyCalendarReply(calendarScope, "chat", calendarInput.id, calendarInput.content, calendarDay, reply.actions).catch(console.warn);
+        }
+        return reply.text;
+    };
     if (toolsEnabled && nativeToolProtocolForConfig(config) && getEnabledTools(options?.appId ?? "chat").length > 0) {
         return generateNativeChatCompletion({
             session,
@@ -2600,11 +2796,15 @@ async function generateChatCompletionCore(
             options,
             callbacks,
             bailoutRef,
+            coverRequest,
+            processCalendar,
+            calendarPrompt: Boolean(calendarPrompt),
         });
     }
 
     // ── Tool calling loop with real-time callbacks ──
     const parts: ChatCompletionPart[] = [];
+    let coverChange: ChatCompletionResult["coverChange"];
     const meta = { characterName: character.name, userName: userIdentity?.name };
     const actionContext = { characterId: session.contactId, sessionId: session.id, sourceEngine: "chat" as const, signal: options?.signal };
 
@@ -2628,7 +2828,7 @@ async function generateChatCompletionCore(
                     debugSessionId: session.id,
                     signal: options?.signal,
                 }, {
-                    onDelta: (text) => callbacks?.onStreamDelta?.(text),
+                    onDelta: calendarPrompt ? calendarStream(text => callbacks?.onStreamDelta?.(text)) : callbacks?.onStreamDelta,
                     // 流式下 onReasoningDelta 是单段增量：累积后再喂 onReasoning（保持整段请求语义）
                     // 预设开启「线上标签解析」时不透传原生思维链（改由下方标签提取）
                     onReasoningDelta: onlineThinking.enabled ? undefined : (text) => { streamReasoning += text; callbacks?.onReasoning?.(streamReasoning); },
@@ -2667,7 +2867,7 @@ async function generateChatCompletionCore(
             filteredOutput = stripOnlineThinkingTag(filteredOutput, onlineThinking.tag);
         }
         // 剔除预设配置的文本片段（<思考结束> 等残留标签），不进入消息/提示词
-        filteredOutput = stripPresetTexts(filteredOutput, preset);
+        filteredOutput = stripPresetTexts(processCalendar(filteredOutput), preset);
 
         // Parse actions (朋友圈 etc) — strip from display text but keep tool tags
         const { cleanText: afterActionStrip, actions } = parseActionTags(filteredOutput);
@@ -2679,13 +2879,15 @@ async function generateChatCompletionCore(
         // Check for [获取指令:xxx] and [执行动作:xxx({...})]
         const toolFetches = toolsEnabled ? parseToolFetches(afterActionStrip) : [];
         const { toolCalls } = toolsEnabled ? parseToolCalls(afterActionStrip) : { toolCalls: [] };
-        const assistantForToolContext = stripStateAndInnerForPrompt(filteredOutput);
+        const visibleText = stripCoverActions(afterActionStrip);
+        const assistantForToolContext = stripStateAndInnerForPrompt(stripCoverActions(filteredOutput));
 
         // No tool activity — final round
         if (toolFetches.length === 0 && toolCalls.length === 0) {
             throwIfAborted(options?.signal);
-            await callbacks?.onTextPart?.(afterActionStrip);
-            parts.push({ text: afterActionStrip });
+            coverChange = resolveCoverChange(coverRequest, afterActionStrip);
+            await callbacks?.onTextPart?.(visibleText);
+            parts.push({ text: visibleText });
             if (bailoutRef.shortcutHandles.length > 0) bailoutRef.shortcutCompleted = true;
             break;
         }
@@ -2695,14 +2897,14 @@ async function generateChatCompletionCore(
         throwIfAborted(options?.signal);
         const responseBatchId = createResponseBatchId();
         const toolDirectiveText = extractTextToolDirectiveText(afterActionStrip);
-        await callbacks?.onTextPart?.(afterActionStrip, undefined, {
+        await callbacks?.onTextPart?.(visibleText, undefined, {
             responseBatchId,
-            rawResponseText: afterActionStrip,
+            rawResponseText: visibleText,
         });
         if (toolDirectiveText) {
             callbacks?.onToolAssistantTurn?.(toolDirectiveText, { responseBatchId });
         }
-        parts.push({ text: filteredOutput });
+        parts.push({ text: stripCoverActions(filteredOutput) });
 
         // Helper: find insert index for injecting after history
         const findInsertIdx = () => {
@@ -2855,7 +3057,7 @@ async function generateChatCompletionCore(
                             debugSessionId: session.id,
                             signal: options?.signal,
                         }, {
-                            onDelta: (text) => callbacks?.onStreamDelta?.(text),
+                            onDelta: calendarPrompt ? calendarStream(text => callbacks?.onStreamDelta?.(text)) : callbacks?.onStreamDelta,
                             // 流式下 onReasoningDelta 是单段增量：累积后再喂 onReasoning（保持整段请求语义）。
                             // 预设开启「线上标签解析」时不透传原生思维链（改由下方标签提取）
                             onReasoningDelta: onlineThinking.enabled ? undefined : (text) => { streamReasoning += text; callbacks?.onReasoning?.(streamReasoning); },
@@ -2879,9 +3081,11 @@ async function generateChatCompletionCore(
                         finalOutput = stripOnlineThinkingTag(finalOutput, onlineThinking.tag);
                     }
                     // 剔除预设配置的文本片段（<思考结束> 等残留标签）
-                    finalOutput = stripPresetTexts(finalOutput, preset);
-                    await callbacks?.onTextPart?.(finalOutput);
-                    parts.push({ text: finalOutput });
+                    finalOutput = stripPresetTexts(processCalendar(finalOutput), preset);
+                    coverChange = resolveCoverChange(coverRequest, finalOutput);
+                    const visibleText = stripCoverActions(finalOutput);
+                    await callbacks?.onTextPart?.(visibleText);
+                    parts.push({ text: visibleText });
                     if (bailoutRef.shortcutHandles.length > 0) bailoutRef.shortcutCompleted = true;
                 } catch (err) {
                     throwIfAborted(options?.signal);
@@ -2904,7 +3108,7 @@ async function generateChatCompletionCore(
         }
     })();
 
-    return { parts };
+    return { parts, coverChange };
 }
 
 /**
@@ -2963,7 +3167,8 @@ export async function previewPromptPayload(
     }
 
     // Use the SAME shared builder as generateChatCompletion
-    const { llmMessages, character, config, preset } = await buildChatPromptMessages(session, effectiveHistory, options);
+    const { llmMessages, character, config, preset, userIdentity } = await buildChatPromptMessages(session, effectiveHistory, options);
+    appendChatCalendar(llmMessages,session,effectiveHistory,character.id,userIdentity?.id,options);
 
     const apiMessages = previewMessagesForApi(config, preset, llmMessages);
 
@@ -3025,6 +3230,7 @@ export async function previewPromptRequestSnapshot(
     }
 
     const { llmMessages, character, config, preset, userIdentity, toolsEnabled } = await buildChatPromptMessages(session, effectiveHistory, options);
+    appendChatCalendar(llmMessages,session,effectiveHistory,character.id,userIdentity?.id,options);
     const requestMessages = toLlmRequestMessages(llmMessages);
     const enabledTools = toolsEnabled ? getEnabledTools(options?.appId ?? "chat") : [];
     const meta = { characterName: character.name, userName: userIdentity?.name };

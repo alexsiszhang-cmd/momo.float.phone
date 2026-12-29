@@ -13,6 +13,7 @@ import {
     loadChatContacts,
     type ChatMessage,
     loadChatMessages,
+    loadChatSessions,
 } from "./chat-storage";
 import { loadCharacters } from "./character-storage";
 import { kvGet, kvRemove, kvSet } from "./kv-db";
@@ -505,14 +506,42 @@ function scheduleSync(delayMs: number): void {
     }, delayMs);
 }
 
+// Unknown/merged sessions still need a full refresh. Ordinary chat events only
+// affect the selected screen chat or a rule that uses a reply snapshot.
+function scheduleChatSync(event: Event): void {
+    const detail = (event as CustomEvent<{
+        sessionId?: string; message?: ChatMessage; messages?: ChatMessage[];
+    }>).detail;
+    const ids = new Set<string>();
+    if (detail?.sessionId) ids.add(detail.sessionId);
+    if (detail?.message?.sessionId) ids.add(detail.message.sessionId);
+    if (Array.isArray(detail?.messages)) {
+        for (const message of detail.messages) if (message?.sessionId) ids.add(message.sessionId);
+    }
+    if (!ids.size) return scheduleSync(3_000);
+    const screen = loadScreenChatSettings();
+    const bridge = loadBridgeSettings();
+    if (!screen.enabled && !bridge.enabled) return;
+    const sessions = loadChatSessions().filter(session => ids.has(session.id));
+    if (sessions.length !== ids.size) return scheduleSync(3_000);
+    const affects = (characterId: string) => sessions.some(session =>
+        session.contactId === characterId || session.participantIds?.includes(characterId));
+    if (screen.enabled && screen.characterId && affects(screen.characterId)) return scheduleSync(3_000);
+    if (bridge.enabled && loadBridgeRules().some(rule => {
+        const chat = rule.actions?.chat;
+        return rule.enabled && chat?.requestReply && affects(chat.characterId);
+    })) scheduleSync(3_000);
+}
+
+let installed = false;
 /** 安装同步钩子：规则变更 / 切后台 / 启动后一次。 */
 export function installBridgeServerSync(): void {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || installed) return;
+    installed = true;
     window.addEventListener("reality-bridge-rules-updated", () => scheduleSync(3_000));
-    // 唯一聊天窗口一有新增/删除/外部合并就刷新基础快照，云端始终接着本地最新上下文。
-    window.addEventListener(CHAT_MESSAGE_PUSHED_EVENT, () => scheduleSync(3_000));
-    window.addEventListener(CHAT_MESSAGES_DELETED_EVENT, () => scheduleSync(3_000));
-    window.addEventListener("chat-messages-updated", () => scheduleSync(3_000));
+    window.addEventListener(CHAT_MESSAGE_PUSHED_EVENT, scheduleChatSync);
+    window.addEventListener(CHAT_MESSAGES_DELETED_EVENT, scheduleChatSync);
+    window.addEventListener("chat-messages-updated", scheduleChatSync);
     document.addEventListener("visibilitychange", () => {
         if (document.hidden) void runSync();
     });

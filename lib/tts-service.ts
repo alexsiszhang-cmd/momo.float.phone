@@ -12,10 +12,16 @@ export type VoiceApiConfigResolved = VoiceApiConfig;
 export function resolveVoiceConfig(characterId: string, appId?: ContentAppId): VoiceApiConfig | null {
     const bindings = loadBindingConfig();
     const slot = resolveBinding(bindings, characterId, appId ?? "chat");
-    if (!slot.voiceConfigId) return null;
-
     const configs = loadVoiceConfigs();
-    return configs.find(c => c.id === slot.voiceConfigId) || null;
+    if (slot.voiceConfigId) {
+        const bound = configs.find(c => c.id === slot.voiceConfigId);
+        return bound?.enableTTS === false ? null : bound || null;
+    }
+
+    // 只有一个启用的方案时自动兜底，避免“设置页试听成功、聊天却提示未绑定”。
+    // 多个方案仍要求用户显式绑定，防止角色误用其他人的音色。
+    const enabledConfigs = configs.filter(config => config.enableTTS !== false);
+    return enabledConfigs.length === 1 ? enabledConfigs[0] : null;
 }
 
 /**
@@ -25,6 +31,7 @@ export function resolveVoiceConfig(characterId: string, appId?: ContentAppId): V
  * Supported providers:
  * - Minimax: REST API → hex-encoded mp3
  * - OpenAI: REST API → binary audio blob
+ * - FishAudio / ElevenLabs: proxied REST API → binary audio blob
  */
 export async function synthesizeSpeech(
     text: string,
@@ -43,7 +50,34 @@ export async function synthesizeSpeech(
         return synthesizeOpenAI(text, voiceConfig);
     }
 
+    if (provider === "FishAudio" || provider === "ElevenLabs") {
+        return synthesizeExternalVoice(text, voiceConfig);
+    }
+
     return null;
+}
+
+async function synthesizeExternalVoice(text: string, config: VoiceApiConfig): Promise<Blob | null> {
+    if (!config.apiKey) throw new Error(`${config.provider} API Key 未配置`);
+    if (!config.defaultVoice.trim()) throw new Error(`${config.provider} Voice ID 未配置`);
+    const response = await fetchWithTimeout("/api/voice/synthesize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            provider: config.provider,
+            apiKey: config.apiKey,
+            text,
+            voiceId: config.defaultVoice,
+            model: config.model,
+            speechSpeed: config.speechSpeed,
+        }),
+    });
+    if (!response.ok) {
+        const data = await response.json().catch(() => ({})) as { message?: string; error?: string };
+        throw new Error(data.message || data.error || `${config.provider} API 请求失败 (${response.status})`);
+    }
+    const blob = await response.blob();
+    return new Blob([await blob.arrayBuffer()], { type: response.headers.get("content-type") || "audio/mpeg" });
 }
 
 // A stalled TTS request (TCP connected but no response — cold start, rate-limit
@@ -253,18 +287,22 @@ function getSharedAudio(): HTMLAudioElement {
 }
 
 function silentWavUrl(): string {
-    // A few ms of 8-bit mono PCM silence — a valid source so play() actually
+    // A few ms of 16-bit mono PCM silence — a valid source so play() actually
     // starts (and thus unlocks the element) on iOS.
-    const numSamples = 16;
-    const buffer = new ArrayBuffer(44 + numSamples);
+    // 采样率用 48kHz 而不是 8kHz：iOS 的系统音频会话采样率会跟着刚播放的媒体走，
+    // 解锁音若是 8kHz，紧接着播的 TTS 会被压到 4kHz 以下而发闷（与保活音同理）。
+    const sampleRate = 48000;
+    const numSamples = 96; // 2ms
+    const dataSize = numSamples * 2;
+    const buffer = new ArrayBuffer(44 + dataSize);
     const view = new DataView(buffer);
     const writeStr = (off: number, s: string) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
-    writeStr(0, "RIFF"); view.setUint32(4, 36 + numSamples, true); writeStr(8, "WAVE");
+    writeStr(0, "RIFF"); view.setUint32(4, 36 + dataSize, true); writeStr(8, "WAVE");
     writeStr(12, "fmt "); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
-    view.setUint16(22, 1, true); view.setUint32(24, 8000, true); view.setUint32(28, 8000, true);
-    view.setUint16(32, 1, true); view.setUint16(34, 8, true);
-    writeStr(36, "data"); view.setUint32(40, numSamples, true);
-    for (let i = 0; i < numSamples; i++) view.setUint8(44 + i, 128); // 8-bit silence = 128
+    view.setUint16(22, 1, true); view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+    writeStr(36, "data"); view.setUint32(40, dataSize, true);
+    // 16-bit PCM 静音为 0，ArrayBuffer 默认全 0，无需再写
     return URL.createObjectURL(new Blob([buffer], { type: "audio/wav" }));
 }
 

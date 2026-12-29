@@ -1,12 +1,24 @@
 "use client";
+import { startActivity } from "@/lib/runtime-activity";
+import { watchStoryScroll } from "@/lib/story-reader-scroll";
+import { scheduleStreamPreview } from "@/lib/stream-preview-scheduler";
+import { createPreview, StreamPreview } from "../stream-preview-boundary";
 
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+
+import { ShownImage } from "@/components/ui/shown-image";
+import { storeShownImage, formatStoryImageInput } from "@/lib/shown-image";
+import { stripStoryIllustrationBlock } from "@/lib/story-illustration";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import {
+  BookmarkIcon,
   BookOpenIcon,
+  CheckIcon,
   PaintBrushIcon,
   PaperAirplaneIcon,
+  PlusIcon,
   StopIcon,
+  TrashIcon,
   XMarkIcon,
 } from "@heroicons/react/24/solid";
 
@@ -44,10 +56,16 @@ function MiniPhoneIcon({ size = 18 }: { size?: number }) {
     </svg>
   );
 }
-import CSSSchemeBar from "@/components/ui/css-scheme-picker";
+import { StoryAppearanceEditor } from "./story-appearance-editor";
+import { useStoryInputDraft } from "./use-story-input-draft";
+import { useStoryIllustrations } from "./use-story-illustrations";
+import { StoryIllustrationView } from "./story-illustration-view";
+import { StoryAppearanceVariables } from "./story-appearance-variables";
+import { isStoryReadingPanelVisible, storyStageAppearanceClass, storyChromeAttributes, storyMessageAppearanceAttributes, type StoryAppearancePrefs } from "@/lib/story-appearance";
 import { Avatar } from "@/components/ui/primitives";
 import { StoryHtmlRenderer, type StoryVoiceSegment } from "@/components/ui/story-html-renderer";
-import { StorySettingsPage } from "@/components/story/story-settings-page";
+import { StoryPaginationManager } from "@/components/story/story-pagination-manager";
+import { StorySettingsPage, STORY_DEFAULT_STATUS_RENDER, STORY_DEFAULT_THEATER_RENDER } from "@/components/story/story-settings-page";
 import { loadCharacters } from "@/lib/character-storage";
 import { maybeRunSummarization } from "@/lib/memory-summarizer";
 import { incrementEventCounter } from "@/lib/memory-storage";
@@ -59,26 +77,69 @@ import {
 } from "@/lib/story-engine";
 import {
   createOrGetStorySession,
+  createStorySessionWithOpeningMemory,
+  createStoryGroup,
+  deleteStoryGroup,
+  deleteStorySessions,
+  deleteStorySessionsPersisted,
+  getStorySessionOwnerKey,
   hydrateStoryStorage,
+  loadStoryGroups,
+  getStoryGroupsRaw,
+  loadStoryGlobalSettings,
   loadStoryMessages,
+  mergeStoryBranchesIntoMain,
   loadStorySessions,
+  loadStorySessionsForOwner,
+  loadStorySchemeRepository,
+  nextStoryRound,
   pushStoryMessage,
+  saveInterruptedStoryReply,
+  resolveActiveQuickInputScheme,
+  saveStorySchemeRepository,
+  saveStoryGlobalSettings,
+  STORY_DEFAULT_QUICK_INPUT_OPTIONS,
+  STORY_SCHEME_REPO_EVENT,
+  STORY_GLOBAL_SETTINGS_EVENT,
   deleteStoryMessage,
   deleteStoryMessagesFrom,
   editStoryMessage,
+  saveStoryReplyVersion,
+  selectStoryReplyVersion,
   type StoryMessage,
+  type StorySchemeRepository,
   type StorySession,
   updateStorySession,
+  updateStoryGroup,
   type StoryCharacterSettings,
+  type StoryGlobalSettings,
+  type StoryGroup,
+  type StoryOwnerType,
 } from "@/lib/story-storage";
 import { createOrGetSession, hydrateChatStorage, loadChatMessages, loadChatSessions, markChatSessionRead, pushChatMessage } from "@/lib/chat-storage";
 import { flattenCompletionResult, generateChatCompletion } from "@/lib/chat-engine";
+import { cancelBackgroundGeneration } from "@/lib/follow-up-service";
+import { generateGroupChatCompletion } from "@/lib/group-chat-engine";
 import { parseAIResponse } from "@/lib/rich-message-parser";
 import { SessionCustomCSS } from "@/components/ui/session-custom-css";
-import { STORY_CSS_EXAMPLE } from "@/lib/css-examples";
+import { MomentsFeed } from "@/components/chat/moments-feed";
+import { PhoneChatApp } from "@/components/chat/phone-chat-app";
+import { useMascotScene } from "@/components/mascot/use-mascot-scene";
+import { StoryFloatingPhoneButton } from "./story-floating-phone-button";
+import { StoryFloatingPhoneWindow } from "./story-floating-phone-window";
+import { useOverlayViewport } from "@/components/use-overlay-viewport";
+import { GiftPickerModal } from "@/components/chat/gift-picker-modal";
+import { TransferTargetModal } from "@/components/chat/transfer-target-modal";
+import { LocationInputModal, PhotoInputModal, RedPacketModal, VoiceRecordModal } from "@/components/chat/rich-input-modals";
 import { applyEditOutputRegex } from "@/lib/llm-prompt-assembler";
 import { MacroEngine } from "@/lib/macro-engine";
 import { kvGet, kvSet, registerKvMigration } from "@/lib/kv-db";
+import { downloadFile } from "@/lib/download-utils";
+import { loadDeliveredShoppingGifts, type ShoppingGiftCandidate } from "@/lib/shopping-gift-utils";
+import { payWithWalletBalance } from "@/lib/wallet-storage";
+import { addStoryFavorite } from "@/lib/favorites-storage";
+import type { ChatMessage, ChatSession } from "@/lib/chat-storage";
+import type { MomentPost } from "@/lib/moments-types";
 import {
   playAudioBlobViaMediaElement,
   resolveVoiceConfig,
@@ -91,6 +152,9 @@ type StoryAppProps = {
 };
 
 type StoryGenerationRun = {
+  finishActivity: ReturnType<typeof startActivity>;
+  retryTarget?: string;
+  submitted?: { messageId: string; text: string };
   runId: string;
   controller: AbortController;
 };
@@ -99,9 +163,50 @@ const activeStoryGenerationRuns = new Map<string, StoryGenerationRun>();
 const storyVoiceCache = new Map<string, Blob>();
 const STORY_VOICE_CACHE_LIMIT = 24;
 const STORY_ACTIVE_CHARACTER_KEY = "story-last-active-character-id";
+const STORY_ACTIVE_TARGET_KEY = "story-last-active-target-v1";
+const STORY_ACTIVE_PAGE_MAP_KEY = "story-active-page-map-v1";
 const DEFAULT_AUTO_READING_SPEED = 36;
 
 registerKvMigration(STORY_ACTIVE_CHARACTER_KEY);
+registerKvMigration(STORY_ACTIVE_TARGET_KEY);
+registerKvMigration(STORY_ACTIVE_PAGE_MAP_KEY);
+
+type StoryActiveTarget = { ownerType: StoryOwnerType; ownerId: string };
+type FloatingPhoneTab = "chat" | "moments";
+type FloatingRichKind = "voice" | "image" | "transfer_target" | "transfer" | "location" | "gift" | null;
+
+function escapeStoryTraceHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (char) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    "\"": "&quot;",
+    "'": "&#39;",
+  })[char] || char);
+}
+
+function loadStoryActivePageMap(): Record<string, string> {
+  try {
+    const parsed = JSON.parse(kvGet(STORY_ACTIVE_PAGE_MAP_KEY) || "{}");
+    return parsed && typeof parsed === "object" ? parsed as Record<string, string> : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveStoryActivePage(ownerKey: string, sessionId: string): void {
+  kvSet(STORY_ACTIVE_PAGE_MAP_KEY, JSON.stringify({ ...loadStoryActivePageMap(), [ownerKey]: sessionId }));
+}
+
+function loadStoryActiveTarget(): StoryActiveTarget | null {
+  try {
+    const parsed = JSON.parse(kvGet(STORY_ACTIVE_TARGET_KEY) || "null") as StoryActiveTarget | null;
+    if (!parsed || (parsed.ownerType !== "single" && parsed.ownerType !== "group") || !parsed.ownerId) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
 function cacheStoryVoice(key: string, blob: Blob) {
   if (storyVoiceCache.has(key)) storyVoiceCache.delete(key);
@@ -115,9 +220,10 @@ function cacheStoryVoice(key: string, blob: Blob) {
 
 function createStoryGenerationRun(sessionId: string): StoryGenerationRun {
   activeStoryGenerationRuns.get(sessionId)?.controller.abort();
-  const run = {
+  const controller = new AbortController();
+  const run:StoryGenerationRun = {
     runId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-    controller: new AbortController(),
+    controller, finishActivity: startActivity("story",controller.signal),
   };
   activeStoryGenerationRuns.set(sessionId, run);
   return run;
@@ -131,6 +237,7 @@ function isStoryGenerationRunActive(sessionId: string, runId: string): boolean {
 function finishStoryGenerationRun(sessionId: string, runId: string): boolean {
   const run = activeStoryGenerationRuns.get(sessionId);
   if (!run || run.runId !== runId) return false;
+  run.finishActivity();
   activeStoryGenerationRuns.delete(sessionId);
   return true;
 }
@@ -141,6 +248,17 @@ function cancelStoryGenerationRun(sessionId: string): boolean {
   run.controller.abort();
   activeStoryGenerationRuns.delete(sessionId);
   return true;
+}
+
+function waitForStoryGenerationPaint(): Promise<void> {
+  return new Promise((resolve) => {
+    // A background tab can suspend animation frames.
+    const fallback = window.setTimeout(() => { window.cancelAnimationFrame(frame); resolve(); }, 80);
+    const frame = window.requestAnimationFrame(() => {
+      window.clearTimeout(fallback);
+      window.setTimeout(resolve, 0);
+    });
+  });
 }
 
 function isAbortLikeError(error: unknown): boolean {
@@ -156,15 +274,6 @@ function formatStoryTime(iso: string): string {
   return `${date.getMonth() + 1}月${date.getDate()}日 ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-const CSS_EXAMPLE = STORY_CSS_EXAMPLE;
-const STORY_THEMES = [
-  { id: "paper", color: "#94a3b8", name: "纸白" },
-  { id: "warm", color: "#b89870", name: "手账" },
-  { id: "night", color: "#3a4560", name: "夜读" },
-  { id: "ink", color: "#1a1a1a", name: "水墨" },
-  { id: "rose", color: "#d4889a", name: "玫瑰" },
-  { id: "sage", color: "#7a9a6a", name: "青苔" },
-] as const;
 
 function getStoryPreview(messages: StoryMessage[]): string {
   const last = messages[messages.length - 1];
@@ -183,16 +292,20 @@ function resizeStoryComposerTextarea(el: HTMLTextAreaElement) {
 type StoryComposerAppendRequest = {
   id: number;
   text: string;
+  sessionId: string;
 };
 
 const STORY_GENERATION_STATUS = ["整理场景", "续写剧情", "打磨对白", "写入故事"];
 const STORY_INITIAL_LOAD = 10;
 const STORY_LOAD_MORE_COUNT = 10;
+const STORY_WINDOW = 40;
 
 function StoryGeneratingIndicator({
   characterName,
   avatar,
+  appearancePrefs,
 }: {
+  appearancePrefs: StoryAppearancePrefs;
   characterName: string;
   avatar?: string;
 }) {
@@ -207,10 +320,10 @@ function StoryGeneratingIndicator({
   }, []);
 
   return (
-    <article className="story-row" data-role="assistant">
+    <article className="story-row" data-role="assistant" {...storyMessageAppearanceAttributes(appearancePrefs, "assistant")}>
       <div className="story-msg-head">
         <div className="story-avatar-wrap">
-          <Avatar src={avatar || undefined} name={characterName} size="md" />
+          <Avatar cssSized src={avatar || undefined} name={characterName} size="md" />
         </div>
         <div className="story-msg-meta">
           <span className="story-msg-name">{characterName}</span>
@@ -231,9 +344,18 @@ function StoryGeneratingIndicator({
   );
 }
 
+function StoryShortcutSwitch({ label, checked, disabled, onToggle }: {
+  label: string; checked: boolean; disabled?: boolean; onToggle: () => void;
+}) {
+  return <button type="button" className="story-shortcut-switch" role="switch" aria-label={label}
+    aria-checked={checked} disabled={disabled} onClick={onToggle}><span>{label}</span><i aria-hidden="true" /></button>;
+}
+
 const StoryComposer = memo(function StoryComposer({
+  sessionId,
   isGenerating,
   appendRequest,
+  onAppendConsumed,
   voiceEnabled,
   voicePlaying,
   voiceProgress,
@@ -247,13 +369,19 @@ const StoryComposer = memo(function StoryComposer({
   onCurrentReadControl,
   onStop,
   onPlayNext,
+  quickInputEnabled,
+  quickInputOptions,
+  quickInputCursor,
+  shortcuts,
 }: {
+  sessionId: string;
   isGenerating: boolean;
   appendRequest: StoryComposerAppendRequest | null;
+  onAppendConsumed: (id: number) => void;
   voiceEnabled: boolean;
   voicePlaying: boolean;
   voiceProgress: { current: number; total: number };
-  onSend: (text: string) => void;
+  onSend: (text: string, photo: File | undefined, onRecorded: () => void) => void;
   onContinue: () => void;
   autoReadingEnabled: boolean;
   autoReading: boolean;
@@ -261,45 +389,139 @@ const StoryComposer = memo(function StoryComposer({
   canAutoRead: boolean;
   onToggleAutoReading: () => void;
   onCurrentReadControl: () => void;
-  onStop: () => void;
+  onStop: () => string | undefined;
   onPlayNext: () => void;
+  quickInputEnabled: boolean;
+  quickInputOptions: string[];
+  quickInputCursor: "left" | "middle" | "right";
+  shortcuts: {
+    streaming: boolean; timeAware: boolean;
+    onStreaming: () => void; onTimeAware: () => void; onCatalog: () => void;
+    statusId: string; theaterId: string;
+    toggleStatus: () => void; toggleTheater: () => void;
+    status: StorySchemeRepository["statusSchemes"]; theater: StorySchemeRepository["theaterSchemes"];
+    onStatus: (id: string) => void; onTheater: (id: string) => void;
+    onResize: (height: number) => void;
+  };
 }) {
-  const [draft, setDraft] = useState("");
+  const { draft, setDraft, flush } = useStoryInputDraft(sessionId);
+  const [quickPanelOpen, setQuickPanelOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [photo, setPhoto] = useState<File>();
+  const photoPicker = useRef<HTMLInputElement>(null);
+
+  const shortcutsRef = useRef<HTMLDivElement>(null);
+  const { onResize } = shortcuts;
+  useLayoutEffect(() => {
+    const node = shortcutsRef.current;
+    if (!shortcutsOpen || !node) return;
+    const measure = () => onResize(node.offsetHeight);
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(node);
+    return () => { observer?.disconnect(); onResize(0); };
+  }, [shortcutsOpen, onResize]);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const lastAppendIdRef = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (textareaRef.current) resizeStoryComposerTextarea(textareaRef.current);
+  }, []);
+  // 记录输入框最近一次选区/光标：点快捷选项时按钮会抢走焦点，
+  // 这时 selectionStart 已经不可靠，用这个 ref 兜底
+  const lastSelectionRef = useRef<{ start: number; end: number } | null>(null);
+
+  const rememberSelection = (el: HTMLTextAreaElement) => {
+    lastSelectionRef.current = { start: el.selectionStart, end: el.selectionEnd };
+  };
+
+  const insertQuickOption = (option: string) => {
+    const sel = lastSelectionRef.current;
+    const start = Math.min(sel ? sel.start : draft.length, draft.length);
+    const end = Math.max(start, Math.min(sel ? sel.end : draft.length, draft.length));
+    const nextDraft = draft.slice(0, start) + option + draft.slice(end);
+    // 光标落点：左边=插入内容之前；中间=成对符号正中（单字符视作末尾）；右边=插入内容之后
+    const caretOffset = quickInputCursor === "left"
+      ? 0
+      : quickInputCursor === "right"
+        ? option.length
+        : Math.ceil(option.length / 2);
+    const caret = start + caretOffset;
+    setDraft(nextDraft);
+    lastSelectionRef.current = { start: caret, end: caret };
+    requestAnimationFrame(() => {
+      const textarea = textareaRef.current;
+      if (!textarea) return;
+      resizeStoryComposerTextarea(textarea);
+      textarea.focus({ preventScroll: true });
+      textarea.setSelectionRange(caret, caret);
+    });
+  };
 
   useEffect(() => {
-    if (!appendRequest || appendRequest.id === lastAppendIdRef.current) return;
+    if (!appendRequest || appendRequest.sessionId !== sessionId || appendRequest.id === lastAppendIdRef.current) return;
     lastAppendIdRef.current = appendRequest.id;
     setDraft(prev => prev + appendRequest.text);
+    onAppendConsumed(appendRequest.id);
     requestAnimationFrame(() => {
       const textarea = textareaRef.current;
       if (!textarea) return;
       resizeStoryComposerTextarea(textarea);
       textarea.focus();
     });
-  }, [appendRequest]);
+  }, [appendRequest, onAppendConsumed, sessionId, setDraft]);
 
   const submit = () => {
     if (isGenerating) {
-      onStop();
+      const missing = onStop();
+      if (missing) {
+        setDraft(current => current === missing ? current : current ? missing + "\n" + current : missing);
+        flush();
+        requestAnimationFrame(() => {
+          if (textareaRef.current) resizeStoryComposerTextarea(textareaRef.current);
+        });
+      }
       return;
     }
-    const text = draft.trim();
-    if (!text) return;
-    setDraft("");
-    requestAnimationFrame(() => {
-      const textarea = textareaRef.current;
-      if (textarea) resizeStoryComposerTextarea(textarea);
+    if (!draft.trim() && !photo) return;
+    // Keep the draft while the image is being stored. An early stop or rejected
+    // send must leave the composer intact, including edits made in the meantime.
+    flush();
+    onSend(draft, photo, () => {
+      setDraft(current => current === draft ? "" : current);
+      setPhoto(current => current === photo ? undefined : current);
+      requestAnimationFrame(() => {
+        if (textareaRef.current) resizeStoryComposerTextarea(textareaRef.current);
+      });
     });
-    onSend(text);
   };
 
   return (
-    <div className="story-composer">
+    <div className="story-composer" data-quick-input={quickInputEnabled ? "true" : undefined}>
+      {photo && <div className="story-composer-photo"><ShownImage file={photo} alt="剧情参考图预览" /><small className="story-reference-image-hint">可作为衣服、食物、物件或环境参考，具体用途由本轮文字和剧情决定。</small><button type="button" aria-label="移除图片"
+        onClick={() => setPhoto(undefined)}><XMarkIcon width={15} height={15} /></button></div>}
+      <input hidden ref={photoPicker} type="file" accept="image/*" onChange={event => {
+        const file = event.currentTarget.files?.[0];
+        event.currentTarget.value = "";
+        if (file) { setPhoto(file); setShortcutsOpen(false); }
+      }} />
+      {quickInputEnabled && quickPanelOpen && quickInputOptions.length > 0 ? (
+        <div className="story-quick-panel" role="toolbar" aria-label="快捷输入面板">
+          {quickInputOptions.map((option, index) => (
+            <button
+              key={`${index}-${option}`}
+              type="button"
+              className="story-quick-chip"
+              onClick={() => insertQuickOption(option)}
+            >
+              {option}
+            </button>
+          ))}
+        </div>
+      ) : null}
       <button
         type="button"
         className="story-sequence-play"
+        data-story-action="voice"
         data-enabled={voiceEnabled ? "true" : undefined}
         data-playing={voicePlaying ? "true" : undefined}
         onClick={onPlayNext}
@@ -315,16 +537,31 @@ const StoryComposer = memo(function StoryComposer({
       <button
         type="button"
         className="story-continue-btn"
+        data-story-action="continue"
         onClick={onContinue}
         disabled={isGenerating}
       >
         续写
       </button>
+      {quickInputEnabled ? (
+        <button
+          type="button"
+          className="story-quick-input-btn"
+          data-story-action="quick-input"
+          data-open={quickPanelOpen ? "true" : undefined}
+          onClick={() => setQuickPanelOpen((open) => !open)}
+          aria-expanded={quickPanelOpen}
+          aria-label={quickPanelOpen ? "收起快捷输入面板" : "展开快捷输入面板"}
+        >
+          输入
+        </button>
+      ) : null}
       {autoReadingEnabled ? (
         <>
           <button
             type="button"
             className="story-auto-read-btn"
+            data-story-action="auto-read"
             data-reading={autoReading ? "true" : undefined}
             onClick={onToggleAutoReading}
             disabled={!autoReading && !canAutoRead}
@@ -335,6 +572,7 @@ const StoryComposer = memo(function StoryComposer({
           <button
             type="button"
             className="story-current-read-btn"
+            data-story-action="current-read"
             data-expanded={currentReadExpanded ? "true" : undefined}
             onClick={onCurrentReadControl}
             disabled={!canAutoRead}
@@ -346,13 +584,21 @@ const StoryComposer = memo(function StoryComposer({
           </button>
         </>
       ) : null}
+      <button type="button" className="story-composer-plus" data-story-action="shortcuts" aria-label="剧情快捷操作"
+        aria-expanded={shortcutsOpen} onClick={() => setShortcutsOpen(open => !open)}>
+        <PlusIcon width={18} height={18} aria-hidden="true" />
+      </button>
       <textarea
         ref={textareaRef}
         rows={1}
         value={draft}
-        onFocus={(event) => resizeStoryComposerTextarea(event.currentTarget)}
+        onFocus={(event) => { resizeStoryComposerTextarea(event.currentTarget); rememberSelection(event.currentTarget); }}
+        onBlur={flush}
+        onSelect={(event) => rememberSelection(event.currentTarget)}
+        onKeyUp={(event) => rememberSelection(event.currentTarget)}
         onChange={(event) => {
           setDraft(event.target.value);
+          rememberSelection(event.currentTarget);
           resizeStoryComposerTextarea(event.currentTarget);
         }}
         onKeyDown={(event) => {
@@ -365,13 +611,28 @@ const StoryComposer = memo(function StoryComposer({
       />
       <button
         className={`story-send-btn${isGenerating ? " is-generating" : ""}`}
+        data-story-action="send" data-state={isGenerating ? "generating" : "idle"}
         onClick={submit}
         aria-label={isGenerating ? "停止剧情生成" : "发送剧情输入"}
         title={isGenerating ? "停止剧情生成" : "发送剧情输入"}
-        disabled={!isGenerating && !draft.trim()}
+        disabled={!isGenerating && !draft.trim() && !photo}
       >
         {isGenerating ? <StopIcon width={17} height={17} /> : <PaperAirplaneIcon width={17} height={17} className="story-send-icon" />}
       </button>
+      {shortcutsOpen && <div className="story-composer-shortcuts" ref={shortcutsRef} role="group" aria-label="剧情快捷操作">
+        <StoryShortcutSwitch label="通用流式输出" checked={shortcuts.streaming} onToggle={shortcuts.onStreaming} />
+        <StoryShortcutSwitch label="时间感知" checked={shortcuts.timeAware} onToggle={shortcuts.onTimeAware} />
+        <StoryShortcutSwitch label="状态栏" checked={!!shortcuts.statusId} disabled={!shortcuts.status.length && !shortcuts.statusId} onToggle={shortcuts.toggleStatus} />
+        <StoryShortcutSwitch label="小剧场" checked={!!shortcuts.theaterId} disabled={!shortcuts.theater.length && !shortcuts.theaterId} onToggle={shortcuts.toggleTheater} />
+        <button type="button" title="可参考衣服、食物、物件或环境；用途由本轮文字与剧情决定" onClick={() => photoPicker.current?.click()}>添加剧情参考图</button>
+        <button type="button" onClick={() => { setShortcutsOpen(false); shortcuts.onCatalog(); }}>剧情目录</button>
+        {!!shortcuts.statusId && <label>状态栏方案<select value={shortcuts.statusId} onChange={event => shortcuts.onStatus(event.target.value)}>
+          {shortcuts.status.map(scheme => <option key={scheme.id} value={scheme.id}>{scheme.name}</option>)}
+        </select></label>}
+        {!!shortcuts.theaterId && <label>小剧场方案<select value={shortcuts.theaterId} onChange={event => shortcuts.onTheater(event.target.value)}>
+          {shortcuts.theater.map(scheme => <option key={scheme.id} value={scheme.id}>{scheme.name}</option>)}
+        </select></label>}
+      </div>}
     </div>
   );
 });
@@ -379,31 +640,57 @@ const StoryComposer = memo(function StoryComposer({
 export function StoryApp({ onClose }: StoryAppProps) {
   const [ready, setReady] = useState(false);
   const [, setStorageVersion] = useState(0);
+  // 公用方案仓库版本：仓库内容变化（设置页/小卷工具写入）时刷新方案相关 UI
+  const [schemeRepoVersion, setSchemeRepoVersion] = useState(0);
+  const [storyGlobalSettings, setStoryGlobalSettings] = useState<StoryGlobalSettings>({ interruptProactiveDuringStory: false, streamingEnabled: false, timeAware: true });
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [composerCatalogOpen, setComposerCatalogOpen] = useState(false);
+  const [composerShortcutHeight, setComposerShortcutHeight] = useState(0);
   const [floatingPhoneOpen, setFloatingPhoneOpen] = useState(false);
+  const [floatingPhoneTab, setFloatingPhoneTab] = useState<FloatingPhoneTab>("chat");
+  const [floatingPlusOpen, setFloatingPlusOpen] = useState(false);
+  const [floatingRichKind, setFloatingRichKind] = useState<FloatingRichKind>(null);
+  const [floatingTransferTargetId, setFloatingTransferTargetId] = useState("");
+  const [isolatedMomentDraft, setIsolatedMomentDraft] = useState("");
+  const [isolatedMomentComposerOpen, setIsolatedMomentComposerOpen] = useState(false);
+  const [floatingGroupSessionId, setFloatingGroupSessionId] = useState("");
   const [floatingChatDraft, setFloatingChatDraft] = useState("");
   const [floatingChatGenerating, setFloatingChatGenerating] = useState(false);
   const [floatingChatVersion, setFloatingChatVersion] = useState(0);
   const [activeCharacterId, setActiveCharacterId] = useState<string>("");
+  const [activeGroupId, setActiveGroupId] = useState<string>("");
   const [activeSessionId, setActiveSessionId] = useState<string>("");
   const [messages, setMessages] = useState<StoryMessage[]>([]);
+  const [pastEndId, setPastEndId] = useState<string | null>(null);
   const [visibleMessageCount, setVisibleMessageCount] = useState(STORY_INITIAL_LOAD);
   const [composerAppendRequest, setComposerAppendRequest] = useState<StoryComposerAppendRequest | null>(null);
-  const [customCssDraft, setCustomCssDraft] = useState("");
   const [foldTagsDraft, setFoldTagsDraft] = useState("");
   const [contextExcludedTagsDraft, setContextExcludedTagsDraft] = useState("");
   // 生成状态按会话记录：避免在 A 会话生成时切到 B 会话也显示"正在生成"
   const [generatingSessionIds, setGeneratingSessionIds] = useState<ReadonlySet<string>>(() => new Set());
+  const streamStore = useMemo(()=>createPreview<Record<string,string>>({}), []);
+  const paintedPrefixRef = useRef(new Map<string, string>());
+  const streamAccumulatorRef = useRef(new Map<string, string>());
+  const streamPaintCancelRef = useRef(new Map<string, () => void>());
   // 抽屉滑动手势用 ref 而不是 state：手指按住时 touchmove 每帧都在触发，
   // 逐帧 setState 会让整个剧情页以事件频率重渲染（iOS 上拉到顶/底按住不动时
   // 表现为持续的重排/闪烁）
   const dragStartXRef = useRef<number | null>(null);
   const dragDeltaXRef = useRef(0);
   const [activeMessageId, setActiveMessageId] = useState<string | null>(null);
+  const [storyMultiSelect, setStoryMultiSelect] = useState(false);
+  const [selectedStoryMessageIds, setSelectedStoryMessageIds] = useState<Set<string>>(() => new Set());
+  const [instructionRetryTargetId, setInstructionRetryTargetId] = useState<string | null>(null);
+  const [instructionRetryDraft, setInstructionRetryDraft] = useState("");
   const [contextMenuPoint, setContextMenuPoint] = useState<{ x: number; y: number } | null>(null);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [editingContent, setEditingContent] = useState("");
   const [cssModalOpen, setCssModalOpen] = useState(false);
+  const [quickStoryOpen, setQuickStoryOpen] = useState(false);
+  const [quickStoryIndependent, setQuickStoryIndependent] = useState(false);
+  const [quickStoryOpeningMemory, setQuickStoryOpeningMemory] = useState(false);
+  const [quickStoryCreating, setQuickStoryCreating] = useState(false);
+  const [quickStoryError, setQuickStoryError] = useState("");
   const [playingVoiceSegmentId, setPlayingVoiceSegmentId] = useState<string | null>(null);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const [voiceSequenceProgress, setVoiceSequenceProgress] = useState({ current: 0, total: 0 });
@@ -411,11 +698,22 @@ export function StoryApp({ onClose }: StoryAppProps) {
   const [currentReadExpanded, setCurrentReadExpanded] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const shellInnerRef = useRef<HTMLDivElement | null>(null);
-  const mountedRef = useRef(true);
   const activeSessionIdRef = useRef("");
+  const storyIllustrations = useStoryIllustrations(sessionId => {
+    if (activeSessionIdRef.current === sessionId) setMessages(loadStoryMessages(sessionId));
+  });
+  const mountedRef = useRef(true);
   const cacheRefreshKeyRef = useRef<string | null>(null);
   const composerAppendIdRef = useRef(0);
-  const loadMoreRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  const loadMoreRestoreRef = useRef<{ anchor: HTMLElement; top: number } | null>(null);
+  const jumpToLatestRef = useRef(false);
+  // ── 设置页往返的滚动位置恢复 ──
+  // 设置页会整体卸载 story-stage（提前 return 渲染设置页），返回后是全新 DOM，
+  // scrollTop 归零表现为"一进设置再回来就跳回顶部"。这里在 onScroll 里持续记录
+  // 位置，返回时写回；设置期间切换角色或消息数量变化则放弃恢复、贴到底部。
+  const stageScrollMemoRef = useRef(0);
+  const settingsOpenSnapshotRef = useRef<{ sessionId: string; messageCount: number } | null>(null);
+  const messagesLengthRef = useRef(0);
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressTriggeredRef = useRef(false);
   const startPosRef = useRef<{ x: number; y: number } | null>(null);
@@ -424,23 +722,64 @@ export function StoryApp({ onClose }: StoryAppProps) {
   const voiceNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceSequenceIndexRef = useRef(0);
   const miniPhoneScrollRef = useRef<HTMLDivElement | null>(null);
+  const autoStartedSessionIdsRef = useRef(new Set<string>());
 
   const characters = useMemo(() => loadCharacters(), []);
   const userIdentity = useMemo(
-    () => resolveUserIdentity(activeCharacterId, "story") ?? resolveUserIdentity(activeCharacterId) ?? resolveUserIdentity(),
-    [activeCharacterId]
+    () => {const session=loadStorySessions().find(item=>item.id===activeSessionId);return session?.facingIdentity!==undefined?session.facingIdentity:resolveUserIdentity(activeCharacterId, "story") ?? resolveUserIdentity(activeCharacterId) ?? resolveUserIdentity();},
+    [activeCharacterId, activeSessionId]
   );
   const currentCharacter = useMemo(
     () => characters.find((character) => character.id === activeCharacterId) || null,
     [characters, activeCharacterId]
   );
   const sessions = loadStorySessions();
+  // Keep the active group stable so unrelated renders do not reload floating chat history.
+  const groupsRaw = getStoryGroupsRaw();
+  const storyGroups: StoryGroup[] = useMemo(() => loadStoryGroups(groupsRaw), [groupsRaw]);
+  const activeGroup = storyGroups.find((group) => group.id === activeGroupId) || null;
+  const activeGroupCharacters = activeGroup
+    ? activeGroup.characterIds.map((id) => characters.find((character) => character.id === id)).filter(Boolean) as typeof characters
+    : [];
+  const activeOwnerType: StoryOwnerType = activeGroup ? "group" : "single";
+  const activeOwnerId = activeGroup?.id || activeCharacterId;
+  const ownerSessions = activeOwnerId ? loadStorySessionsForOwner(activeOwnerType, activeOwnerId, sessions) : [];
+  const ownerMainSession = ownerSessions.find((session) => (session.branchId || "main") === "main") || ownerSessions[0] || null;
   const currentSession = useMemo(
     () => sessions.find((session) => session.id === activeSessionId) || null,
     [sessions, activeSessionId]
   );
+  const independentFloatingShell = currentSession?.independentStory === true;
+  const storyDisplayName = activeGroup?.name || currentCharacter?.name || "剧情";
+  useMascotScene("story", currentSession ? `剧情 · ${storyDisplayName}` : "剧情", {
+    sessionId: currentSession?.id || "",
+    characterId: currentCharacter?.id || "",
+  });
+  const storyAvatar = ownerMainSession?.storyAvatar || currentCharacter?.avatar || "";
   const uiPrefs = currentSession?.uiPrefs || {};
+  // Preview geometry stays inside the editor so canceling cannot shift the reading position.
+  const readingPanelVisible = isStoryReadingPanelVisible(uiPrefs);
+  const customFontSource = uiPrefs.customFontDataUrl || uiPrefs.customFontUrl || "";
+  const storyShellStyle = { ...(customFontSource
+    ? { "--story-font": '"StoryCustomFont", "Noto Serif SC", "Songti SC", serif' } : {}) } as CSSProperties;
+  const customFontFace = customFontSource
+    ? `@font-face{font-family:"StoryCustomFont";src:url(${JSON.stringify(customFontSource)});font-display:swap;}`
+    : "";
   const storySettings: StoryCharacterSettings = currentSession?.settings || {};
+  // 方案定义统一来自公用仓库（所有角色共享），角色设置里只有“启用哪一个”
+  const schemeRepo: StorySchemeRepository = useMemo(
+    () => loadStorySchemeRepository(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [schemeRepoVersion, ready],
+  );
+  const activeStatusScheme = schemeRepo.statusSchemes.find((item) => item.id === storySettings.activeStatusSchemeId)
+    ?? storySettings.statusSchemes?.find((item) => item.id === storySettings.activeStatusSchemeId);
+  const activeTheaterScheme = schemeRepo.theaterSchemes.find((item) => item.id === storySettings.activeTheaterSchemeId)
+    ?? storySettings.theaterSchemes?.find((item) => item.id === storySettings.activeTheaterSchemeId);
+  const activeStatusRenderHtml = activeStatusScheme?.renderHtml
+    ?? (["status-default", "status-html"].includes(activeStatusScheme?.id || "") ? STORY_DEFAULT_STATUS_RENDER : "");
+  const activeTheaterRenderHtml = activeTheaterScheme?.renderHtml
+    ?? (["theater-default", "theater-furry"].includes(activeTheaterScheme?.id || "") ? STORY_DEFAULT_THEATER_RENDER : "");
   const boundPreset = useMemo(() => {
     if (!activeCharacterId) return null;
     const slot = resolveBinding(loadBindingConfig(), activeCharacterId, "story");
@@ -448,10 +787,18 @@ export function StoryApp({ onClose }: StoryAppProps) {
       || loadPresets().find((item) => item.builtIn)
       || null;
   }, [activeCharacterId]);
+  const floatingGroupChatCandidates = useMemo(() => activeGroup && !independentFloatingShell
+    ? loadChatSessions().filter((item) => item.isGroup)
+    : [], [activeGroup, floatingChatVersion, independentFloatingShell]);
   const floatingChatSession = useMemo(() => {
-    if (!activeCharacterId) return null;
+    if (!activeCharacterId || independentFloatingShell) return null;
+    if (activeGroup) {
+      const selected = floatingGroupChatCandidates.find((item) => item.id === floatingGroupSessionId);
+      if (selected) return selected;
+      return floatingGroupChatCandidates.find((item) => activeGroup.characterIds.every((id) => item.participantIds?.includes(id))) || floatingGroupChatCandidates[0] || null;
+    }
     return loadChatSessions().find((item) => item.contactId === activeCharacterId && !item.isGroup) || null;
-  }, [activeCharacterId, floatingChatVersion]);
+  }, [activeCharacterId, activeGroup, floatingChatVersion, floatingGroupChatCandidates, floatingGroupSessionId, independentFloatingShell]);
   const floatingChatMessages = useMemo(() => floatingChatSession
     ? loadChatMessages(floatingChatSession.id).filter((item) => item.role === "user" || item.role === "assistant").slice(-30)
     : [], [floatingChatSession, floatingChatVersion]);
@@ -460,9 +807,26 @@ export function StoryApp({ onClose }: StoryAppProps) {
     const text = message.content.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
     return `${new Date(message.createdAt).toLocaleString()} ${name}：${text}`;
   }).join("\n"), [currentCharacter?.name, floatingChatMessages, userIdentity?.name]);
+  const floatingGiftCandidates = useMemo(
+    () => loadDeliveredShoppingGifts({ includeSent: independentFloatingShell }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [floatingChatVersion, independentFloatingShell, floatingPhoneOpen],
+  );
+
+  const activeStoryParticipantKey = (currentSession?.participantIds?.length
+    ? currentSession.participantIds
+    : activeGroup?.characterIds?.length
+      ? activeGroup.characterIds
+      : [activeCharacterId]
+  ).filter(Boolean).slice().sort().join("|");
   const isGenerating = Boolean(activeSessionId) && generatingSessionIds.has(activeSessionId);
   const latestAssistantMessageId = useMemo(
     () => [...messages].reverse().find((message) => message.role === "assistant")?.id || "",
+    [messages],
+  );
+  const isolatedPhoneTraces = useMemo(
+    () => messages.filter((message) => message.role === "system"
+      && /^【剧情(?:小手机|朋友圈)/.test(message.rawContent)).slice(-20),
     [messages],
   );
 
@@ -475,6 +839,52 @@ export function StoryApp({ onClose }: StoryAppProps) {
     });
   }, []);
 
+  const manualScrollRef = useRef(false);
+  const queueStoryPaint = useCallback((sessionId: string) => {
+    if (manualScrollRef.current && sessionId === activeSessionIdRef.current) return;
+    if (streamPaintCancelRef.current.has(sessionId)) return;
+    const cancel = scheduleStreamPreview(() => {
+      streamPaintCancelRef.current.delete(sessionId);
+      if (manualScrollRef.current && sessionId === activeSessionIdRef.current) return;
+      const raw = streamAccumulatorRef.current.get(sessionId);
+      if (!raw) return;
+      // Re-scan only an undecided tag suffix during ordinary prose. Once an
+      // illustration starts, use the canonical filter for the rest of this turn.
+      const prefix = paintedPrefixRef.current.get(sessionId) ?? "";
+      const tail = raw.slice(prefix.length);
+      const nextText = prefix + stripStoryIllustrationBlock(tail);
+      if (!/<story_illustration\b/i.test(tail)) paintedPrefixRef.current.set(sessionId, nextText);
+      const current = streamStore.read();
+      if (current[sessionId] !== nextText) streamStore.publish({ ...current, [sessionId]: nextText });
+    });
+    streamPaintCancelRef.current.set(sessionId, cancel);
+  }, [streamStore]);
+
+  const appendStoryStreamDelta = useCallback((sessionId: string, delta: string) => {
+    streamAccumulatorRef.current.set(sessionId, (streamAccumulatorRef.current.get(sessionId) || "") + delta);
+    queueStoryPaint(sessionId);
+  }, [queueStoryPaint]);
+
+  const clearStoryStream = useCallback((sessionId: string) => {
+    streamPaintCancelRef.current.get(sessionId)?.();
+    streamPaintCancelRef.current.delete(sessionId);
+    streamAccumulatorRef.current.delete(sessionId);
+    paintedPrefixRef.current.delete(sessionId);
+    const next = {...streamStore.read()};
+    delete next[sessionId];
+    streamStore.publish(next);
+  }, [streamStore]);
+
+  useEffect(() => {
+    if (independentFloatingShell || !activeGroup) {
+      setFloatingGroupSessionId("");
+      return;
+    }
+    if (floatingGroupSessionId && floatingGroupChatCandidates.some((item) => item.id === floatingGroupSessionId)) return;
+    const matching = floatingGroupChatCandidates.find((item) => activeGroup.characterIds.every((id) => item.participantIds?.includes(id)));
+    setFloatingGroupSessionId(matching?.id || floatingGroupChatCandidates[0]?.id || "");
+  }, [activeGroup?.id, floatingGroupChatCandidates, floatingGroupSessionId, independentFloatingShell]);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -482,6 +892,8 @@ export function StoryApp({ onClose }: StoryAppProps) {
       voiceRequestIdRef.current += 1;
       voicePlaybackRef.current?.abort();
       if (voiceNoticeTimerRef.current) clearTimeout(voiceNoticeTimerRef.current);
+      for (const cancel of streamPaintCancelRef.current.values()) cancel();
+      streamPaintCancelRef.current.clear();
       if (activeSessionIdRef.current) {
         cancelStoryGenerationRun(activeSessionIdRef.current);
       }
@@ -504,9 +916,37 @@ export function StoryApp({ onClose }: StoryAppProps) {
     node.scrollTop = node.scrollHeight;
   }, [floatingChatGenerating, floatingChatVersion, floatingPhoneOpen]);
 
+  const floatingPhoneViewportStyle = useOverlayViewport(shellInnerRef, floatingPhoneOpen);
+
+  function activateStorySession(session: StorySession) {
+    cancelStoryMultiSelect();
+    setActiveSessionId(session.id);
+    activeSessionIdRef.current = session.id;
+    loadMoreRestoreRef.current = null;
+    jumpToLatestRef.current = false;
+    setPastEndId(null);
+    setVisibleMessageCount(STORY_INITIAL_LOAD);
+    setMessages(loadStoryMessages(session.id));
+    setFoldTagsDraft(session.foldTags ?? "think,thinking,story_status,story_theater");
+    setContextExcludedTagsDraft(session.contextExcludedTags ?? "think,thinking,story_theater");
+    const ownerKey = getStorySessionOwnerKey(session);
+    saveStoryActivePage(ownerKey, session.id);
+    kvSet(STORY_ACTIVE_TARGET_KEY, JSON.stringify({ ownerType: session.ownerType || "single", ownerId: session.ownerId || session.characterId }));
+    kvSet(STORY_ACTIVE_CHARACTER_KEY, session.characterId);
+    setStorageVersion((value) => value + 1);
+  }
+
+  function resolveOwnerSession(ownerType: StoryOwnerType, ownerId: string, primaryCharacterId: string, participantIds?: string[]): StorySession {
+    const main = createOrGetStorySession(primaryCharacterId, { ownerType, ownerId, participantIds, branchId: "main" });
+    const rememberedId = loadStoryActivePageMap()[`${ownerType}:${ownerId}`];
+    return loadStorySessionsForOwner(ownerType, ownerId).find((session) => session.id === rememberedId) || main;
+  }
+
   useEffect(() => {
     hydrateStoryStorage().then(() => {
       const availableCharacters = loadCharacters();
+      const groups = loadStoryGroups();
+      const rememberedTarget = loadStoryActiveTarget();
       const rememberedCharacterId = kvGet(STORY_ACTIVE_CHARACTER_KEY) || "";
       const recentCharacterId = loadStorySessions()[0]?.characterId || "";
       const initialChar = availableCharacters.some((item) => item.id === rememberedCharacterId)
@@ -514,35 +954,50 @@ export function StoryApp({ onClose }: StoryAppProps) {
         : availableCharacters.some((item) => item.id === recentCharacterId)
           ? recentCharacterId
           : availableCharacters[0]?.id || "";
-      if (initialChar) {
-        const session = createOrGetStorySession(initialChar);
+      const rememberedGroup = rememberedTarget?.ownerType === "group"
+        ? groups.find((group) => group.id === rememberedTarget.ownerId)
+        : null;
+      const groupPrimary = rememberedGroup?.characterIds.find((id) => availableCharacters.some((character) => character.id === id));
+      if (rememberedGroup && groupPrimary) {
+        setActiveGroupId(rememberedGroup.id);
+        setActiveCharacterId(groupPrimary);
+        activateStorySession(resolveOwnerSession("group", rememberedGroup.id, groupPrimary, rememberedGroup.characterIds));
+      } else if (initialChar) {
+        setActiveGroupId("");
         setActiveCharacterId(initialChar);
-        setActiveSessionId(session.id);
-        activeSessionIdRef.current = session.id; // 同步更新，堵住生成完成回调的守卫空窗
-        setVisibleMessageCount(STORY_INITIAL_LOAD);
-        setMessages(loadStoryMessages(session.id));
-        setCustomCssDraft(session.customCSS || "");
-        setFoldTagsDraft(session.foldTags ?? "think,thinking,story_status,story_theater");
-        setContextExcludedTagsDraft(session.contextExcludedTags ?? "think,thinking,story_theater");
-        setStorageVersion((value) => value + 1);
+        activateStorySession(resolveOwnerSession("single", initialChar, initialChar, [initialChar]));
       }
+      setStoryGlobalSettings(loadStoryGlobalSettings());
       setReady(true);
     });
   }, []);
 
   useEffect(() => {
-    if (!activeCharacterId) return;
-    kvSet(STORY_ACTIVE_CHARACTER_KEY, activeCharacterId);
-    const session = createOrGetStorySession(activeCharacterId);
-    setActiveSessionId(session.id);
-    activeSessionIdRef.current = session.id; // 同步更新，堵住生成完成回调的守卫空窗
-    setVisibleMessageCount(STORY_INITIAL_LOAD);
-    setMessages(loadStoryMessages(session.id));
-    setCustomCssDraft(session.customCSS || "");
-    setFoldTagsDraft(session.foldTags ?? "think,thinking,story_status,story_theater");
-    setContextExcludedTagsDraft(session.contextExcludedTags ?? "think,thinking,story_theater");
-    setStorageVersion((value) => value + 1);
-  }, [activeCharacterId]);
+    const syncGlobalSettings = () => setStoryGlobalSettings(loadStoryGlobalSettings());
+    window.addEventListener(STORY_GLOBAL_SETTINGS_EVENT, syncGlobalSettings);
+    return () => window.removeEventListener(STORY_GLOBAL_SETTINGS_EVENT, syncGlobalSettings);
+  }, []);
+
+  useEffect(() => {
+    if (!ready || !storyGlobalSettings.interruptProactiveDuringStory || !activeStoryParticipantKey) return;
+    const participantIds = new Set(activeStoryParticipantKey.split("|").filter(Boolean));
+    const shouldInterrupt = (session: ChatSession) => session.isGroup
+      ? Boolean(session.participantIds?.some((id) => participantIds.has(id)))
+      : participantIds.has(session.contactId);
+    const interruptSession = (sessionId: string) => {
+      const session = loadChatSessions().find((item) => item.id === sessionId);
+      if (session && shouldInterrupt(session)) cancelBackgroundGeneration(sessionId);
+    };
+
+    // 开关刚开启或切换见面对象时，也要截断已经在途的主动请求。
+    loadChatSessions().filter(shouldInterrupt).forEach((session) => cancelBackgroundGeneration(session.id));
+    const handleBackgroundStart = (event: Event) => {
+      const sessionId = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
+      if (sessionId) interruptSession(sessionId);
+    };
+    window.addEventListener("followup-started", handleBackgroundStart);
+    return () => window.removeEventListener("followup-started", handleBackgroundStart);
+  }, [activeStoryParticipantKey, ready, storyGlobalSettings.interruptProactiveDuringStory]);
 
   useEffect(() => {
     setAutoReading(false);
@@ -554,12 +1009,34 @@ export function StoryApp({ onClose }: StoryAppProps) {
     const onCSSUpdate = (e: Event) => {
       const detail = (e as CustomEvent).detail;
       if (detail?.sessionId === activeSessionId) {
-        setCustomCssDraft(detail.css || "");
+        setStorageVersion(value => value + 1);
       }
     };
     window.addEventListener("story-session-css-updated", onCSSUpdate);
     return () => window.removeEventListener("story-session-css-updated", onCSSUpdate);
   }, [activeSessionId]);
+
+  // Listen for story tail scheme updates from 小卷 (剧情方案套件)
+  useEffect(() => {
+    const onSettingsUpdate = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (detail?.sessionId && detail.sessionId === activeSessionIdRef.current) {
+        setStorageVersion((value) => value + 1);
+      }
+    };
+    window.addEventListener("story-session-settings-updated", onSettingsUpdate);
+    return () => window.removeEventListener("story-session-settings-updated", onSettingsUpdate);
+  }, []);
+
+  // 公用方案仓库变化（设置页保存/小卷工具写入/迁移）时刷新方案相关 UI
+  useEffect(() => {
+    const onRepoUpdate = () => {
+      setSchemeRepoVersion((value) => value + 1);
+      setStorageVersion((value) => value + 1);
+    };
+    window.addEventListener(STORY_SCHEME_REPO_EVENT, onRepoUpdate);
+    return () => window.removeEventListener(STORY_SCHEME_REPO_EVENT, onRepoUpdate);
+  }, []);
 
   const autoBottomLockRef = useRef(true);
   const foldToggleSuppressUntilRef = useRef(0);
@@ -575,7 +1052,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
   // 高度自适应改由纯 CSS 镜像（.story-grow-wrap::after）完成，打字零 JS 干预。
   const editingDraftRef = useRef("");
   const scrollStoryToBottom = useCallback(() => {
-    if (editingMessageIdRef.current) return; // 段落编辑期间任何路径都不允许自动贴底
+    if (manualScrollRef.current || editingMessageIdRef.current) return;
     const node = scrollRef.current;
     if (!node) return;
     // 已经贴底（或 iOS 橡皮筋回弹超出底部）时不再强写 scrollTop：
@@ -585,13 +1062,29 @@ export function StoryApp({ onClose }: StoryAppProps) {
     const prevBehavior = node.style.scrollBehavior;
     node.style.scrollBehavior = "auto";
     node.scrollTop = node.scrollHeight;
-    requestAnimationFrame(() => {
-      node.scrollTop = node.scrollHeight;
-      requestAnimationFrame(() => {
-        node.style.scrollBehavior = prevBehavior;
-      });
-    });
+    node.style.scrollBehavior = prevBehavior;
   }, []);
+
+  useLayoutEffect(() => {
+    const node = scrollRef.current;
+    if (!node || !activeSessionId) return;
+    const flush = () => {
+      if (streamAccumulatorRef.current.has(activeSessionId)) queueStoryPaint(activeSessionId);
+    };
+    flush();
+    const cleanup = watchStoryScroll(node, () => {
+      manualScrollRef.current = true;
+      setAutoReading(false);
+    }, () => {
+      manualScrollRef.current = false;
+      flush();
+      if (autoBottomLockRef.current) scrollStoryToBottom();
+    });
+    return () => {
+      manualScrollRef.current = false;
+      cleanup();
+    };
+  }, [activeSessionId, settingsOpen, queueStoryPaint, scrollStoryToBottom]);
 
   // Keep the reader at the latest story entry on entry/session switch/message append.
   const prevMsgCountRef = useRef(0);
@@ -600,19 +1093,26 @@ export function StoryApp({ onClose }: StoryAppProps) {
     const node = scrollRef.current;
     if (!node) return;
     const sessionChanged = prevScrollSessionRef.current !== activeSessionId;
-    const shouldStickToBottom = sessionChanged || messages.length > prevMsgCountRef.current || prevMsgCountRef.current === 0;
+    const previousCount = prevMsgCountRef.current;
+    const added = messages.length - previousCount;
     prevScrollSessionRef.current = activeSessionId;
     prevMsgCountRef.current = messages.length;
-    if (!shouldStickToBottom) return;
-
+    if (loadMoreRestoreRef.current || (!sessionChanged && added <= 0)) return;
+    if (!sessionChanged && (pastEndId || manualScrollRef.current || !autoBottomLockRef.current)) {
+      // While reading above the tail, don't evict the first visible paragraph
+      // when the reply replaces the generating bubble. Keeping scrollTop alone
+      // would still advance the text by one row without browser scroll anchoring.
+      if (!pastEndId) {
+        if (visibleMessageCount + added > STORY_WINDOW && previousCount > 0) {
+          setPastEndId(messages[previousCount - 1]?.id ?? null);
+        } else {
+          setVisibleMessageCount(count => Math.max(count, Math.min(previousCount, count) + added));
+        }
+      }
+      return;
+    }
     autoBottomLockRef.current = true;
     scrollStoryToBottom();
-    const timers = [80, 300, 800, 1600].map((delay) => (
-      setTimeout(() => {
-        if (autoBottomLockRef.current) scrollStoryToBottom();
-      }, delay)
-    ));
-    return () => timers.forEach(clearTimeout);
   }, [messages.length, activeSessionId, scrollStoryToBottom]);
 
   useEffect(() => {
@@ -623,16 +1123,16 @@ export function StoryApp({ onClose }: StoryAppProps) {
     const observer = new ResizeObserver(() => {
       if (performance.now() < foldToggleSuppressUntilRef.current) return;
       if (editingMessageIdRef.current) return; // 编辑中不自动贴底
-      if (!autoBottomLockRef.current) return;
+      if (manualScrollRef.current || !autoBottomLockRef.current) return;
       cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(scrollStoryToBottom);
+      frame = requestAnimationFrame(()=>{ if (autoBottomLockRef.current && !editingMessageIdRef.current) scrollStoryToBottom(); });
     });
     observer.observe(inner);
     return () => {
       cancelAnimationFrame(frame);
       observer.disconnect();
     };
-  }, [activeSessionId, scrollStoryToBottom]);
+  }, [activeSessionId, scrollStoryToBottom, settingsOpen]);
 
   useEffect(() => {
     const node = scrollRef.current;
@@ -647,30 +1147,51 @@ export function StoryApp({ onClose }: StoryAppProps) {
     };
     node.addEventListener("toggle", handleToggle, true);
     return () => node.removeEventListener("toggle", handleToggle, true);
-  }, [activeSessionId]);
+  }, [activeSessionId, settingsOpen]);
 
   const currentPreview = useMemo(() => getStoryPreview(messages), [messages]);
-  const visibleMessages = useMemo(() => {
-    return messages.slice(-visibleMessageCount);
-  }, [messages, visibleMessageCount]);
-  const hasMoreMessages = visibleMessages.length < messages.length;
+  // Older pages keep a stable end anchor while a reply lands. Requests and
+  // multi-select still see the complete branch, only mounted rows are bounded.
+  const pageEnd = useMemo(() => {
+    const index = pastEndId ? messages.findIndex(m => m.id === pastEndId) : -1;
+    return index < 0 ? messages.length : index + 1;
+  }, [messages, pastEndId]);
+  const pageStart = Math.max(0, pageEnd - visibleMessageCount);
+  const visibleMessages = useMemo(() => messages.slice(pageStart, pageEnd), [messages, pageStart, pageEnd]);
+  const hasMoreMessages = pageStart > 0;
+  const hasNewerMessages = pageEnd < messages.length;
+  useLayoutEffect(() => {
+    if (!hasNewerMessages && pastEndId) setPastEndId(null);
+  }, [hasNewerMessages, pastEndId]);
 
-  const startAutoReading = useCallback((from: "latest" | "current") => {
+  const startAutoReading = useCallback(function readFrom(from: "latest" | "current", jumped = false) {
     const node = scrollRef.current;
     if (!node || messages.length === 0) return;
     autoBottomLockRef.current = false;
 
+    if (from === "latest" && hasNewerMessages && !jumped) {
+      setPastEndId(null);
+      requestAnimationFrame(() => {
+        if (scrollRef.current === node) readFrom("latest", true);
+      });
+      return;
+    }
     if (from === "latest" && latestAssistantMessageId) {
       const escapedId = typeof CSS !== "undefined" && typeof CSS.escape === "function"
         ? CSS.escape(latestAssistantMessageId)
         : latestAssistantMessageId.replace(/["\\]/g, "\\$&");
       const latest = node.querySelector<HTMLElement>(`[data-story-message-id="${escapedId}"]`);
-      latest?.scrollIntoView({ block: "center", behavior: "auto" });
+      if (latest) {
+        const nodeRect = node.getBoundingClientRect();
+        const latestRect = latest.getBoundingClientRect();
+        const target = node.scrollTop + latestRect.top - nodeRect.top - node.clientHeight / 2;
+        node.scrollTop = Math.max(0, Math.min(node.scrollHeight - node.clientHeight, Math.round(target)));
+      }
     }
 
     setCurrentReadExpanded(false);
     requestAnimationFrame(() => setAutoReading(true));
-  }, [latestAssistantMessageId, messages.length]);
+  }, [latestAssistantMessageId, messages.length, hasNewerMessages]);
 
   useEffect(() => {
     if (!autoReading) return;
@@ -681,51 +1202,156 @@ export function StoryApp({ onClose }: StoryAppProps) {
     }
 
     const speed = Math.max(12, Math.min(120, uiPrefs.autoReadingSpeed ?? DEFAULT_AUTO_READING_SPEED));
+    const previousScrollBehavior = node.style.getPropertyValue("scroll-behavior");
+    const previousScrollBehaviorPriority = node.style.getPropertyPriority("scroll-behavior");
+    // iOS PWA 会让 CSS smooth scrolling 和逐帧 scrollTop 互相抢位置。
+    node.style.setProperty("scroll-behavior", "auto", "important");
     let frame = 0;
     let previousTime = performance.now();
+    // Safari 会把不足 1px 的 scrollTop 写入取整；单独累计目标位置后再写整数，
+    // 慢速（默认每帧约 0.6px）也能稳定前进。
+    let desiredScrollTop = node.scrollTop;
     const tick = (time: number) => {
       const maxScrollTop = Math.max(0, node.scrollHeight - node.clientHeight);
-      if (node.scrollTop >= maxScrollTop - 1) {
+      if (desiredScrollTop >= maxScrollTop - 1) {
         node.scrollTop = maxScrollTop;
         setAutoReading(false);
         return;
       }
       const elapsed = Math.min(64, time - previousTime);
       previousTime = time;
-      node.scrollTop = Math.min(maxScrollTop, node.scrollTop + (speed * elapsed) / 1000);
+      desiredScrollTop = Math.min(maxScrollTop, desiredScrollTop + (speed * elapsed) / 1000);
+      node.scrollTop = Math.floor(desiredScrollTop);
       frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
+    return () => {
+      cancelAnimationFrame(frame);
+      if (previousScrollBehavior) {
+        node.style.setProperty("scroll-behavior", previousScrollBehavior, previousScrollBehaviorPriority);
+      } else {
+        node.style.removeProperty("scroll-behavior");
+      }
+    };
   }, [autoReading, uiPrefs.autoReadingSpeed]);
 
   useEffect(() => {
     if (!uiPrefs.autoReadingEnabled && autoReading) setAutoReading(false);
   }, [autoReading, uiPrefs.autoReadingEnabled]);
 
-  const loadMoreMessages = useCallback(() => {
-    if (!hasMoreMessages) return;
-    const node = scrollRef.current;
-    if (node) {
-      loadMoreRestoreRef.current = {
-        scrollHeight: node.scrollHeight,
-        scrollTop: node.scrollTop,
-      };
+  function turnPage(direction: "older" | "newer" | "latest") {
+    if (editingMessageIdRef.current) return;
+    setAutoReading(false);
+    autoBottomLockRef.current = false;
+    if (direction === "latest") {
+      jumpToLatestRef.current = true;
+      setPastEndId(null);
+      return;
     }
-    setVisibleMessageCount((count) => Math.min(count + STORY_LOAD_MORE_COUNT, messages.length));
-  }, [hasMoreMessages, messages.length]);
+    const older = direction === "older";
+    const rows = scrollRef.current?.querySelectorAll<HTMLElement>(".story-stage-inner > article[data-story-message-id]");
+    const anchor = rows?.[older ? 0 : rows.length - 1];
+    if (anchor) loadMoreRestoreRef.current = { anchor, top: anchor.getBoundingClientRect().top };
+    const start = Math.max(0, pageStart - STORY_LOAD_MORE_COUNT);
+    const end = older ? Math.min(pageEnd, start + STORY_WINDOW) : Math.min(messages.length, pageEnd + STORY_LOAD_MORE_COUNT);
+    setVisibleMessageCount(older ? end - start : STORY_WINDOW);
+    setPastEndId(end < messages.length ? messages[end - 1].id : null);
+  }
 
   useLayoutEffect(() => {
-    const restore = loadMoreRestoreRef.current;
     const node = scrollRef.current;
-    if (!restore || !node) return;
-    node.scrollTop = restore.scrollTop + (node.scrollHeight - restore.scrollHeight);
+    if (!node) return;
+    if (jumpToLatestRef.current) {
+      jumpToLatestRef.current = false;
+      autoBottomLockRef.current = true;
+      node.scrollTop = node.scrollHeight;
+    }
+    const restore = loadMoreRestoreRef.current;
     loadMoreRestoreRef.current = null;
-  }, [visibleMessages.length]);
+    if (restore && node.contains(restore.anchor)) {
+      node.scrollTop += restore.anchor.getBoundingClientRect().top - restore.top;
+    }
+  }, [pageStart, pageEnd]);
+
+  useEffect(() => {
+    messagesLengthRef.current = messages.length;
+  }, [messages.length]);
+
+  // 从剧情设置页返回：把滚动位置恢复到进设置之前停留的地方
+  useLayoutEffect(() => {
+    if (settingsOpen) {
+      settingsOpenSnapshotRef.current = {
+        sessionId: activeSessionIdRef.current,
+        messageCount: messagesLengthRef.current,
+      };
+      return;
+    }
+    const snapshot = settingsOpenSnapshotRef.current;
+    settingsOpenSnapshotRef.current = null;
+    const node = scrollRef.current;
+    if (!node || !snapshot) return;
+    const contentChanged = snapshot.sessionId !== activeSessionIdRef.current
+      || snapshot.messageCount !== messagesLengthRef.current;
+    if (contentChanged) {
+      // 设置期间切换了角色或有新消息：贴到底部看最新内容（贴底 effect 在设置
+      // 打开期间已按旧依赖跑过空转，返回时不会再触发，需要在这里补一次）
+      autoBottomLockRef.current = true;
+      scrollStoryToBottom();
+      const stickTimers = [80, 300, 800].map((delay) => window.setTimeout(() => {
+        if (autoBottomLockRef.current) scrollStoryToBottom();
+      }, delay));
+      return () => stickTimers.forEach((id) => window.clearTimeout(id));
+    }
+    const target = stageScrollMemoRef.current;
+    if (target <= 0) return;
+    autoBottomLockRef.current = false; // 恢复期间不要被贴底逻辑拽走
+    // .story-stage 的 CSS scroll-behavior:smooth 会把 scrollTop 赋值变成
+    // 平滑滚动动画（表现为"返回后看着页面从顶部一路滑下来"，很晕）。
+    // 恢复期间用内联样式强制瞬时定位，全部校正结束后再交还给 CSS。
+    node.style.scrollBehavior = "auto";
+    let done = false;
+    let cancelled = false;
+    const timers: number[] = [];
+    const restoreBehavior = () => {
+      if (done) return;
+      done = true;
+      if (node.style.scrollBehavior === "auto") node.style.scrollBehavior = "";
+    };
+    const apply = () => {
+      if (cancelled) return;
+      const max = Math.max(0, node.scrollHeight - node.clientHeight);
+      node.scrollTop = Math.min(target, max);
+    };
+    apply();
+    // iOS 上刚挂载的容器同帧写 scrollTop 偶发不生效；rAF 回调仍在首帧
+    // 绘制前执行，补写一次确保用户看到的第一帧就是目标位置
+    requestAnimationFrame(apply);
+    // 状态栏/小剧场 iframe 高度异步确定，内容高度随后会变，补几次校正；
+    // 校正期间保持瞬时定位，最后一次校正结束后才还原平滑滚动
+    [80, 300, 800].forEach((delay, index) => timers.push(window.setTimeout(() => {
+      if (cancelled) return;
+      apply();
+      if (index === 2) restoreBehavior();
+    }, delay)));
+    const cancel = () => {
+      if (cancelled) return;
+      cancelled = true;
+      timers.forEach((id) => window.clearTimeout(id));
+      restoreBehavior();
+    };
+    // 用户一动手（触摸/滚轮）就停止校正，避免和手动滚动打架
+    node.addEventListener("pointerdown", cancel, { capture: true, once: true });
+    node.addEventListener("wheel", cancel, { capture: true, once: true, passive: true });
+    return () => {
+      cancel();
+      node.removeEventListener("pointerdown", cancel, { capture: true });
+      node.removeEventListener("wheel", cancel, { capture: true });
+    };
+  }, [settingsOpen, scrollStoryToBottom]);
 
   const handleOptionSelect = useCallback((text: string) => {
     composerAppendIdRef.current += 1;
-    setComposerAppendRequest({ id: composerAppendIdRef.current, text });
+    setComposerAppendRequest({ id: composerAppendIdRef.current, text, sessionId: activeSessionIdRef.current });
   }, []);
 
   // Close context menu when clicking outside (delay to avoid the opening tap closing it)
@@ -766,7 +1392,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
     }
     const { regexSignature, parserVersion } = signature;
     const hasStaleMessage = activeAssistantMessages.some((message) => (
-      !message.renderedContent
+      message.renderedContent == null
       || message.regexSignature !== regexSignature
       || message.parserVersion !== parserVersion
     ));
@@ -780,11 +1406,13 @@ export function StoryApp({ onClose }: StoryAppProps) {
     let timeoutId: number | null = null;
     let idleId: number | null = null;
 
-    const runRefresh = () => {
+    const runRefresh = async () => {
       if (cancelled) return;
       let rebuilt: StoryMessage[];
       try {
-        rebuilt = rebuildStorySessionRenderCache(activeCharacterId, currentSession.id, { sessionFoldTags: currentSession.foldTags });
+        rebuilt = await rebuildStorySessionRenderCache(activeCharacterId, currentSession.id, {
+          sessionFoldTags: currentSession.foldTags, staleOnly: true, cancelled: () => cancelled,
+        });
       } catch {
         if (cacheRefreshKeyRef.current === refreshKey) cacheRefreshKeyRef.current = null;
         return;
@@ -826,10 +1454,217 @@ export function StoryApp({ onClose }: StoryAppProps) {
     if (!currentSession) return;
     const next = updateStorySession(currentSession.id, updates);
     if (!next) return;
-    setCustomCssDraft(next.customCSS || "");
     setFoldTagsDraft(next.foldTags ?? "think,thinking,story_status,story_theater");
     setContextExcludedTagsDraft(next.contextExcludedTags ?? "think,thinking,story_theater");
     setStorageVersion((value) => value + 1);
+  }
+
+  function handleStoryCharacterChange(characterId: string) {
+    if (!characters.some((character) => character.id === characterId)) return;
+    setActiveGroupId("");
+    setActiveCharacterId(characterId);
+    activateStorySession(resolveOwnerSession("single", characterId, characterId, [characterId]));
+  }
+
+  function handleStoryGroupSelect(groupId: string) {
+    const group = loadStoryGroups().find((item) => item.id === groupId);
+    if (!group) return;
+    const primaryId = group.characterIds.find((id) => characters.some((character) => character.id === id));
+    if (!primaryId) return;
+    setActiveGroupId(group.id);
+    setActiveCharacterId(primaryId);
+    activateStorySession(resolveOwnerSession("group", group.id, primaryId, group.characterIds));
+  }
+
+  function handleStoryGroupCreate(characterIds: string[], name: string) {
+    const validIds = Array.from(new Set(characterIds.filter((id) => characters.some((character) => character.id === id))));
+    if (validIds.length < 2) return;
+    const group = createStoryGroup(validIds, name);
+    const primaryId = validIds[0];
+    const baseSession = loadStorySessionsForOwner("single", primaryId).find((session) => (session.branchId || "main") === "main");
+    const session = createOrGetStorySession(primaryId, {
+      ownerType: "group",
+      ownerId: group.id,
+      participantIds: validIds,
+      branchId: "main",
+      baseSession,
+    });
+    setActiveGroupId(group.id);
+    setActiveCharacterId(primaryId);
+    activateStorySession(session);
+  }
+
+  function handleStoryGroupDelete(groupId: string) {
+    const deletingActive = activeGroupId === groupId;
+    deleteStoryGroup(groupId);
+    if (deletingActive && activeCharacterId) {
+      setActiveGroupId("");
+      activateStorySession(resolveOwnerSession("single", activeCharacterId, activeCharacterId, [activeCharacterId]));
+    } else {
+      setStorageVersion((value) => value + 1);
+    }
+  }
+
+  function handleStorySessionSelect(sessionId: string) {
+    const session = loadStorySessions().find((item) => item.id === sessionId);
+    if (!session) return;
+    activateStorySession(session);
+  }
+
+  async function handleStoryBranchCreate(input: { name: string; inheritRecentMemory: boolean; independentStory: boolean; readOpeningRecentMemory?: boolean }) {
+    if (!activeOwnerId || !activeCharacterId) return;
+    const mainSession = loadStorySessionsForOwner(activeOwnerType, activeOwnerId).find((session) => (session.branchId || "main") === "main") || currentSession || undefined;
+    const session = await createStorySessionWithOpeningMemory(activeCharacterId, {
+      ownerType: activeOwnerType,
+      ownerId: activeOwnerId,
+      participantIds: activeGroup?.characterIds || [activeCharacterId],
+      branchId: `branch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      branchName: input.name,
+      inheritRecentMemory: input.inheritRecentMemory,
+      independentStory: input.independentStory,
+      readOpeningRecentMemory: input.readOpeningRecentMemory,
+      baseSession: mainSession,
+    });
+    activateStorySession(session);
+  }
+
+  async function handleStoryBranchDelete(sessionIds: string[]) {
+    const deletingActive = sessionIds.includes(activeSessionId);
+    await deleteStorySessionsPersisted(sessionIds);
+    if (deletingActive) {
+      const main = loadStorySessionsForOwner(activeOwnerType, activeOwnerId).find((session) => (session.branchId || "main") === "main");
+      if (main) activateStorySession(main);
+    } else {
+      setStorageVersion((value) => value + 1);
+    }
+  }
+
+  function handleStorySessionUpdate(sessionId: string, updates: Partial<StorySession>) {
+    const next = updateStorySession(sessionId, updates);
+    if (!next) return;
+    if (next.id === activeSessionId) {
+      setFoldTagsDraft(next.foldTags ?? "think,thinking,story_status,story_theater");
+      setContextExcludedTagsDraft(next.contextExcludedTags ?? "think,thinking,story_theater");
+    }
+    setStorageVersion((value) => value + 1);
+  }
+
+  function cleanStoryTextForExport(text: string): string {
+    return text
+      .replace(/<(?:think|thinking|story_status|story_theater|summary)[^>]*>[\s\S]*?<\/(?:think|thinking|story_status|story_theater|summary)>/gi, "")
+      .replace(/<[^>]+>/g, "")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
+  function storyChapterTitle(session: StorySession, branchIndex: number): string {
+    if ((session.branchId || "main") === "main") return "主线";
+    return `分线${branchIndex}「${session.branchName || `分线剧情 ${branchIndex}`}」`;
+  }
+
+  function buildStoryTxt(session: StorySession, chapterTitle: string, includeBookTitle = true): string {
+    const rows = loadStoryMessages(session.id)
+      .map((message) => {
+        const content = cleanStoryTextForExport(message.renderedContent || message.rawContent);
+        if (!content) return "";
+        const speaker = message.role === "assistant" ? storyDisplayName : message.role === "user" ? (userIdentity?.name || "我") : "旁白";
+        return `${speaker}\n${content}`;
+      })
+      .filter(Boolean);
+    return [includeBookTitle ? `《${storyDisplayName}》` : "", chapterTitle, "", ...rows].filter((item, index) => index !== 0 || Boolean(item)).join("\n\n");
+  }
+
+  function safeStoryFilename(value: string): string {
+    return value.replace(/[\\/:*?"<>|]/g, "-").slice(0, 60) || "剧情";
+  }
+
+  function handleExportStorySession(sessionId: string) {
+    const session = loadStorySessions().find((item) => item.id === sessionId);
+    if (!session) return;
+    const ownerSessions = loadStorySessionsForOwner(session.ownerType || "single", session.ownerId || session.characterId);
+    const branchIndex = Math.max(1, ownerSessions.filter((item) => (item.branchId || "main") !== "main").findIndex((item) => item.id === session.id) + 1);
+    const chapterTitle = storyChapterTitle(session, branchIndex);
+    const blob = new Blob([buildStoryTxt(session, chapterTitle)], { type: "text/plain;charset=utf-8" });
+    void downloadFile(blob, `${safeStoryFilename(storyDisplayName)}-${safeStoryFilename(chapterTitle)}.txt`)
+      .catch((error) => alert(error instanceof Error ? error.message : "导出失败"));
+  }
+
+  function handleExportAllStories() {
+    const sessions = loadStorySessionsForOwner(activeOwnerType, activeOwnerId);
+    let branchIndex = 0;
+    const chapters = sessions.map((session) => {
+      if ((session.branchId || "main") !== "main") branchIndex += 1;
+      return { session, title: storyChapterTitle(session, Math.max(1, branchIndex)) };
+    });
+    const directory = ["目录", ...chapters.map((chapter) => chapter.title)].join("\n");
+    const sections = chapters.map((chapter) => buildStoryTxt(chapter.session, chapter.title, false));
+    const text = [`《${storyDisplayName}》`, directory, ...sections].join("\n\n\n====================\n\n\n");
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    void downloadFile(blob, `${safeStoryFilename(storyDisplayName)}-全部剧情.txt`)
+      .catch((error) => alert(error instanceof Error ? error.message : "导出失败"));
+  }
+
+  function handleExportSelectedStories(sessionIds: string[]) {
+    const selected = new Set(sessionIds);
+    const sessions = loadStorySessionsForOwner(activeOwnerType, activeOwnerId).filter((session) => selected.has(session.id));
+    if (!sessions.length) return;
+    let branchIndex = 0;
+    const chapters = loadStorySessionsForOwner(activeOwnerType, activeOwnerId)
+      .map((session) => {
+        if ((session.branchId || "main") !== "main") branchIndex += 1;
+        return { session, title: storyChapterTitle(session, Math.max(1, branchIndex)) };
+      })
+      .filter(({ session }) => selected.has(session.id));
+    const directory = ["目录", ...chapters.map((chapter) => chapter.title)].join("\n");
+    const sections = chapters.map((chapter) => buildStoryTxt(chapter.session, chapter.title, false));
+    const text = [`《${storyDisplayName}》`, directory, ...sections].join("\n\n\n====================\n\n\n");
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    void downloadFile(blob, `${safeStoryFilename(storyDisplayName)}-所选剧情.txt`)
+      .catch((error) => alert(error instanceof Error ? error.message : "导出失败"));
+  }
+
+  async function handleMergeStoryBranches(sessionIds: string[], deleteSources: boolean) {
+    const result = await mergeStoryBranchesIntoMain(activeOwnerType, activeOwnerId, sessionIds, deleteSources);
+    if (!result.mergedSessionIds.length) throw new Error("所选分线没有待合并内容。");
+    const main = loadStorySessionsForOwner(activeOwnerType, activeOwnerId)
+      .find(session => (session.branchId || "main") === "main");
+    if (main) activateStorySession(main);
+    setComposerCatalogOpen(false);
+    setSettingsOpen(false);
+    window.dispatchEvent(new CustomEvent("global-notice", {
+      detail: `已合并 ${result.mergedSessionIds.length} 条分线、${result.copiedMessageCount} 条消息`,
+    }));
+  }
+
+  async function handleQuickStoryCreate() {
+    if (!activeOwnerId || !activeCharacterId || quickStoryCreating) return;
+    setQuickStoryCreating(true);setQuickStoryError("");
+    try {
+    const now = new Date();
+    const branchName = `${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日 ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+    const baseSession = ownerMainSession || currentSession || undefined;
+    const prompt = quickStoryIndependent
+      ? `这是一个独立的新剧情，不继承原对话，只参考可选的开场记忆。请由${storyDisplayName}自然开启一个全新的见面场景。`
+      : `当前剧情已经结束，请结合最近上下文，由${storyDisplayName}自然开启一段新的见面剧情。`;
+    const session = await createStorySessionWithOpeningMemory(activeCharacterId, {
+      ownerType: activeOwnerType,
+      ownerId: activeOwnerId,
+      participantIds: activeGroup?.characterIds || [activeCharacterId],
+      branchId: `quick_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      branchName,
+      inheritRecentMemory: !quickStoryIndependent,
+      independentStory: quickStoryIndependent,
+      readOpeningRecentMemory: quickStoryIndependent && quickStoryOpeningMemory,
+      autoStartPrompt: prompt, autoStartRequestedAt: now.toISOString(),
+      baseSession,
+    });
+    if (currentSession) updateStorySession(currentSession.id, { endedAt: now.toISOString() });
+    setQuickStoryOpen(false);
+    setQuickStoryIndependent(false);
+    setQuickStoryOpeningMemory(false);
+    activateStorySession(session);
+    } catch(cause) { setQuickStoryError(cause instanceof Error ? cause.message : "新剧情保存失败，请重试。"); }
+    finally { setQuickStoryCreating(false); }
   }
 
   const showVoiceNotice = useCallback((message: string) => {
@@ -950,32 +1785,53 @@ export function StoryApp({ onClose }: StoryAppProps) {
     voiceSequenceIndexRef.current = segments.length;
   }, [collectStoryVoiceSegments, playStoryVoice, playingVoiceSegmentId, showVoiceNotice, uiPrefs.voiceEnabled]);
 
-  async function handleSend(userTextInput: string) {
+  async function handleSend(userTextInput: string, photo?: File, onRecorded?: () => void) {
     const userText = userTextInput.trim();
-    if (!activeSessionId || !userText || isGenerating) return;
+    if (!activeSessionId || (!userText && !photo) || isGenerating || activeStoryGenerationRuns.has(activeSessionId)) return;
     const sessionId = activeSessionId;
     const characterId = activeCharacterId;
 
-    const userMessage = pushStoryMessage({
-      sessionId,
-      role: "user",
-      rawContent: userText,
-      renderedContent: userText,
-    });
-    setMessages((prev) => [...prev, userMessage]);
-    setStorageVersion((value) => value + 1);
     markGenerating(sessionId, true);
     const generationRun = createStoryGenerationRun(sessionId);
     const generationRunId = generationRun.runId;
     const isCurrentGeneration = () => mountedRef.current && isStoryGenerationRunActive(sessionId, generationRunId);
 
     try {
+      const imageRef = photo ? await storeShownImage(photo) : undefined;
+      if (!isCurrentGeneration()) return;
+      const content = imageRef ? formatStoryImageInput(userText) : userText;
+      const userMessage = pushStoryMessage({ sessionId, role: "user", rawContent: content, renderedContent: content, imageRef });
+      if (onRecorded) {
+        generationRun.submitted = { messageId: userMessage.id, text: userTextInput };
+        onRecorded();
+      }
+      if (activeSessionIdRef.current === sessionId) {
+        if (pastEndId && !manualScrollRef.current) {
+          jumpToLatestRef.current = true;
+          setPastEndId(null);
+        }
+        setMessages(prev => [...prev, userMessage]);
+      }
+      setStorageVersion(value => value + 1);
+      await waitForStoryGenerationPaint();
+      if (!isCurrentGeneration()) return;
       const historyForGeneration = loadStoryMessages(sessionId);
       const result = await generateStoryCompletion(characterId, historyForGeneration, {
         sessionFoldTags: currentSession?.foldTags,
         sessionContextExcludedTags: currentSession?.contextExcludedTags,
-        settings: currentSession?.settings,
-        floatingChatContext,
+        settings: loadStorySessions().find(session => session.id === sessionId)?.settings,
+        globalSettings: storyGlobalSettings,
+        round: nextStoryRound(sessionId),
+        floatingChatContext: currentSession?.independentStory ? "" : floatingChatContext,
+        participantIds: currentSession?.participantIds || [characterId],
+        storyOwnerType: currentSession?.ownerType,
+        storyMemory: {
+          independent: currentSession?.independentStory,
+          inheritRecentMemory: currentSession?.inheritRecentMemory ?? true,
+          startedAt: currentSession?.createdAt,
+          openingRecentMemory: currentSession?.openingRecentMemory,
+        },
+        onDelta: storyGlobalSettings.streamingEnabled ? (delta) => { if (isCurrentGeneration()) appendStoryStreamDelta(sessionId, delta); } : undefined,
         signal: generationRun.controller.signal,
       });
       if (!isCurrentGeneration()) return;
@@ -987,25 +1843,33 @@ export function StoryApp({ onClose }: StoryAppProps) {
         storySummary: result.storySummary,
         regexSignature: result.regexSignature,
         parserVersion: result.parserVersion,
-      });
+        illustration: result.illustration,
+      }, true);
       if (activeSessionIdRef.current === sessionId) {
         setMessages(loadStoryMessages(sessionId)); // 按会话从存储重读，杜绝跨会话串消息
       }
       setStorageVersion((value) => value + 1);
+      storyIllustrations.schedule(assistantMessage, storyGlobalSettings.illustration?.extraPrompt);
 
-      const storyCharacter = characters.find((character) => character.id === characterId);
-      if (storyCharacter) {
+      const memoryCharacterIds = currentSession?.participantIds?.length ? currentSession.participantIds : [characterId];
+      const storyCharacters = memoryCharacterIds
+        .map((id) => characters.find((character) => character.id === id))
+        .filter((item): item is NonNullable<typeof item> => Boolean(item));
+      if (storyCharacters.length && !currentSession?.independentStory) {
         void (async () => {
           try {
-            incrementEventCounter(characterId);
-            incrementEventCounter(characterId);
-            await maybeRunSummarization(characterId, storyCharacter.name);
+            for (const storyCharacter of storyCharacters) {
+              incrementEventCounter(storyCharacter.id);
+              incrementEventCounter(storyCharacter.id);
+              await maybeRunSummarization(storyCharacter.id, storyCharacter.name);
+            }
           } catch (err) {
             console.warn("[StoryApp] Memory counter/summarization failed:", err);
           }
         })();
       }
     } catch (error) {
+      generationRun.finishActivity(isAbortLikeError(error) ? "stopped" : "failed");
       if (!isCurrentGeneration() || isAbortLikeError(error)) return;
       const errText = error instanceof Error ? error.message : "剧情生成失败，请稍后再试。";
       const systemMessage = pushStoryMessage({
@@ -1020,9 +1884,195 @@ export function StoryApp({ onClose }: StoryAppProps) {
       setStorageVersion((value) => value + 1);
     } finally {
       if (finishStoryGenerationRun(sessionId, generationRunId)) {
+        clearStoryStream(sessionId);
         markGenerating(sessionId, false);
       }
     }
+  }
+
+  // 私聊邀请/快捷新分线进入后，由角色直接开场；提示只参与本次生成，不渲染成用户气泡。
+  useEffect(() => {
+    const session = currentSession;
+    const prompt = session?.autoStartPrompt?.trim();
+    if (!ready || !session || !prompt || !activeCharacterId || isGenerating || activeStoryGenerationRuns.has(session.id)) return;
+    if (autoStartedSessionIdsRef.current.has(session.id)) return;
+    autoStartedSessionIdsRef.current.add(session.id);
+    updateStorySession(session.id, { autoStartPrompt: undefined, autoStartRequestedAt: undefined });
+
+    const sessionId = session.id;
+    const characterId = activeCharacterId;
+    const virtualMessage: StoryMessage = {
+      id: `story_auto_${Date.now()}`,
+      sessionId,
+      role: "user",
+      rawContent: prompt,
+      renderedContent: prompt,
+      createdAt: session.autoStartRequestedAt || new Date().toISOString(),
+    };
+    markGenerating(sessionId, true);
+    const generationRun = createStoryGenerationRun(sessionId);
+    const generationRunId = generationRun.runId;
+    const isCurrentGeneration = () => mountedRef.current && isStoryGenerationRunActive(sessionId, generationRunId);
+
+    void generateStoryCompletion(characterId, [...loadStoryMessages(sessionId), virtualMessage], {
+      sessionFoldTags: session.foldTags,
+      sessionContextExcludedTags: session.contextExcludedTags,
+      settings: session.settings,
+      globalSettings: storyGlobalSettings,
+      round: nextStoryRound(sessionId),
+      floatingChatContext: session.independentStory ? "" : floatingChatContext,
+      participantIds: session.participantIds || [characterId],
+      storyOwnerType: session.ownerType,
+      storyMemory: {
+        independent: session.independentStory,
+        inheritRecentMemory: session.inheritRecentMemory ?? true,
+        startedAt: session.createdAt,
+        openingRecentMemory: session.openingRecentMemory,
+      },
+      onDelta: storyGlobalSettings.streamingEnabled ? (delta) => { if (isCurrentGeneration()) appendStoryStreamDelta(sessionId, delta); } : undefined,
+      signal: generationRun.controller.signal,
+    }).then((result) => {
+      if (!isCurrentGeneration()) return;
+      const assistantMessage = pushStoryMessage({
+        sessionId,
+        role: "assistant",
+        rawContent: result.rawText,
+        renderedContent: result.renderedText,
+        storySummary: result.storySummary,
+        regexSignature: result.regexSignature,
+        parserVersion: result.parserVersion,
+        illustration: result.illustration,
+      }, true);
+      if (activeSessionIdRef.current === sessionId) setMessages(loadStoryMessages(sessionId));
+      setStorageVersion((value) => value + 1);
+      storyIllustrations.schedule(assistantMessage, storyGlobalSettings.illustration?.extraPrompt);
+
+      if (!session.independentStory) {
+        for (const id of session.participantIds?.length ? session.participantIds : [characterId]) {
+          const item = characters.find((candidate) => candidate.id === id);
+          if (!item) continue;
+          incrementEventCounter(item.id);
+          void maybeRunSummarization(item.id, item.name).catch(() => undefined);
+        }
+      }
+    }).catch((error) => {
+      generationRun.finishActivity(isAbortLikeError(error) ? "stopped" : "failed");
+      if (!isCurrentGeneration() || isAbortLikeError(error)) return;
+      const text = error instanceof Error ? error.message : "剧情自动开场失败，请点击续写重试。";
+      pushStoryMessage({ sessionId, role: "system", rawContent: text, renderedContent: text });
+      if (activeSessionIdRef.current === sessionId) setMessages(loadStoryMessages(sessionId));
+      setStorageVersion((value) => value + 1);
+    }).finally(() => {
+      if (finishStoryGenerationRun(sessionId, generationRunId)) {
+        clearStoryStream(sessionId);
+        markGenerating(sessionId, false);
+      }
+    });
+  }, [activeCharacterId, activeSessionId, currentSession?.autoStartPrompt, ready, storyGlobalSettings.streamingEnabled, storyGlobalSettings.timeAware]);
+
+  function appendFloatingStoryTrace(
+    title: string,
+    lines: string[],
+    storySessionId = activeSessionId,
+    renderedContent?: string,
+    contextRole?: StoryMessage["role"],
+  ) {
+    if (!storySessionId) return;
+    const stamp = new Date().toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    const transcript = [`【${title} · ${stamp}】`, ...lines].join("\n");
+    pushStoryMessage({ sessionId: storySessionId, role: "system", contextRole, rawContent: transcript, renderedContent: renderedContent || transcript });
+    if (activeSessionIdRef.current === storySessionId) setMessages(loadStoryMessages(storySessionId));
+    setStorageVersion((value) => value + 1);
+  }
+
+  function appendEmbeddedChatTrace(message: ChatMessage, session: ChatSession) {
+    const supported = new Set<ChatMessage["mediaType"]>(["audio", "image", "transfer", "location", "gift"]);
+    if (!message.mediaType || !supported.has(message.mediaType)) return;
+    const userName = userIdentity?.name || "用户";
+    const targetName = session.isGroup
+      ? (session.groupName || "群聊")
+      : (characters.find((item) => item.id === session.contactId)?.name || "对方");
+    const data = message.mediaData || {};
+    let kind = "特殊消息";
+    let detail = message.content || data.label || "";
+    if (message.mediaType === "audio") {
+      kind = "语音";
+      detail = data.label || message.content || "发送了一条语音";
+    } else if (message.mediaType === "image") {
+      kind = "图片";
+      detail = data.label || message.content || "发送了一张图片";
+    } else if (message.mediaType === "transfer") {
+      kind = "转账";
+      const recipient = data.recipientName ? `给 ${data.recipientName}` : `给 ${targetName}`;
+      detail = `${recipient} ¥${Number(data.amount || 0).toFixed(2)}${data.label ? ` · ${data.label}` : ""}`;
+    } else if (message.mediaType === "location") {
+      kind = "位置";
+      detail = data.label || message.content || "分享了一个位置";
+    } else if (message.mediaType === "gift") {
+      kind = "礼物";
+      const recipient = data.recipientName ? `送给 ${data.recipientName}` : `送给 ${targetName}`;
+      detail = `${recipient} · ${data.giftName || data.label || "礼物"}`;
+    }
+    const createdAt = new Date(message.createdAt).toLocaleString();
+    const rendered = `<div class="story-online-trace-card" data-trace-kind="${escapeStoryTraceHtml(kind)}"><div class="story-online-trace-head"><strong>${escapeStoryTraceHtml(kind)}</strong><span>${escapeStoryTraceHtml(createdAt)}</span></div><div class="story-online-trace-body"><b>${escapeStoryTraceHtml(userName)}</b><span> → ${escapeStoryTraceHtml(targetName)}</span><p>${escapeStoryTraceHtml(detail)}</p></div></div>`;
+    appendFloatingStoryTrace(`线上${kind}`, [
+      `发送人：${userName}`,
+      `发送到：${targetName}`,
+      `内容：${detail}`,
+    ], activeSessionIdRef.current, rendered, "user");
+  }
+
+  async function completeFloatingOnlineRound(chatSession: ChatSession, userTrace: string, storySessionId: string) {
+    const characterId = activeCharacterId;
+    const characterName = currentCharacter?.name || "角色";
+    const history = loadChatMessages(chatSession.id);
+    const replyLines: string[] = [];
+    if (activeGroup) {
+      const results = await generateGroupChatCompletion(chatSession, history, undefined, { appTags: ["group_chat", "text"] });
+      if (!results.length) throw new Error("群聊没有返回可显示的聊天内容");
+      results.forEach((result) => {
+        const parsed = parseAIResponse(result.responseText, []);
+        const parts = parsed.parts.length ? parsed.parts : [{ content: result.responseText }];
+        parts.forEach((part, index) => {
+          pushChatMessage({
+            sessionId: chatSession.id, role: "assistant", content: part.content,
+            mediaType: part.mediaType, mediaData: part.mediaData,
+            senderCharacterId: result.characterId, senderName: result.characterName,
+            origin: "story_floating_phone",
+            statusPanel: index === 0 ? (parsed.statusPanel || undefined) : undefined,
+            innerMonologue: index === 0 ? (parsed.innerMonologue || undefined) : undefined,
+            stateValues: index === 0 && parsed.stateValues.length ? parsed.stateValues : undefined,
+            freshStateValues: index === 0 && parsed.freshStateValues.length ? parsed.freshStateValues : undefined,
+          });
+          const visible = part.content.trim() || part.mediaData?.label || (part.mediaType ? `[${part.mediaType}]` : "");
+          if (visible) replyLines.push(`${result.characterName}：${visible}`);
+        });
+      });
+    } else {
+      const completion = await generateChatCompletion(chatSession, history, { appTags: ["chat", "text"], appId: "chat" });
+      const rawReply = flattenCompletionResult(completion).trim();
+      if (!rawReply) throw new Error("角色没有返回可显示的聊天内容");
+      const previousState = [...history].reverse().find((item) => item.stateValues?.length)?.stateValues || [];
+      const parsed = parseAIResponse(rawReply, previousState);
+      const parts = parsed.parts.length ? parsed.parts : [{ content: rawReply }];
+      parts.forEach((part, index) => {
+        pushChatMessage({
+          sessionId: chatSession.id, role: "assistant", content: part.content,
+          mediaType: part.mediaType, mediaData: part.mediaData,
+          senderCharacterId: characterId, senderName: characterName, origin: "story_floating_phone",
+          statusPanel: index === 0 ? (parsed.statusPanel || undefined) : undefined,
+          innerMonologue: index === 0 ? (parsed.innerMonologue || undefined) : undefined,
+          stateValues: index === 0 && parsed.stateValues.length ? parsed.stateValues : undefined,
+          freshStateValues: index === 0 && parsed.freshStateValues.length ? parsed.freshStateValues : undefined,
+        });
+        const visible = part.content.trim() || part.mediaData?.label || (part.mediaType ? `[${part.mediaType}]` : "");
+        if (visible) replyLines.push(`${characterName}：${visible}`);
+      });
+    }
+    appendFloatingStoryTrace("线上互动", [userTrace, ...replyLines], storySessionId);
+    // 这轮互动已在悬浮小手机中看过，不在剧情 APP 外保留未读红点。
+    markChatSessionRead(chatSession.id);
+    setFloatingChatVersion((value) => value + 1);
   }
 
   async function handleFloatingChatSend() {
@@ -1030,60 +2080,24 @@ export function StoryApp({ onClose }: StoryAppProps) {
     if (!text || !activeCharacterId || floatingChatGenerating) return;
     const storySessionId = activeSessionId;
     const characterId = activeCharacterId;
-    const characterName = currentCharacter?.name || "角色";
     const userName = userIdentity?.name || "用户";
     setFloatingChatDraft("");
+    setFloatingPlusOpen(false);
+    if (independentFloatingShell) {
+      appendFloatingStoryTrace("剧情小手机", [`${userName}：${text}`], storySessionId);
+      return;
+    }
     setFloatingChatGenerating(true);
     try {
       await hydrateChatStorage();
-      const chatSession = createOrGetSession(characterId);
+      const chatSession = activeGroup ? floatingChatSession : createOrGetSession(characterId);
+      if (!chatSession) throw new Error("若没有群聊建议先建一个群聊");
       pushChatMessage({ sessionId: chatSession.id, role: "user", content: text, origin: "story_floating_phone" });
       setFloatingChatVersion((value) => value + 1);
-
-      const history = loadChatMessages(chatSession.id);
-      const completion = await generateChatCompletion(chatSession, history, { appTags: ["chat", "text"], appId: "chat" });
-      const rawReply = flattenCompletionResult(completion).trim();
-      if (!rawReply) throw new Error("角色没有返回可显示的聊天内容");
-      const previousState = [...history].reverse().find((item) => item.stateValues?.length)?.stateValues || [];
-      const parsed = parseAIResponse(rawReply, previousState);
-      const parts = parsed.parts.length ? parsed.parts : [{ content: rawReply }];
-      const replyLines: string[] = [];
-      parts.forEach((part, index) => {
-        const saved = pushChatMessage({
-          sessionId: chatSession.id,
-          role: "assistant",
-          content: part.content,
-          mediaType: part.mediaType,
-          mediaData: part.mediaData,
-          senderCharacterId: characterId,
-          senderName: characterName,
-          origin: "story_floating_phone",
-          statusPanel: index === 0 ? (parsed.statusPanel || undefined) : undefined,
-          innerMonologue: index === 0 ? (parsed.innerMonologue || undefined) : undefined,
-          stateValues: index === 0 && parsed.stateValues.length ? parsed.stateValues : undefined,
-          freshStateValues: index === 0 && parsed.freshStateValues.length ? parsed.freshStateValues : undefined,
-        });
-        void saved;
-        const visible = part.content.trim() || part.mediaData?.label || (part.mediaType ? `[${part.mediaType}]` : "");
-        if (visible) replyLines.push(visible);
-      });
-
-      const stamp = new Date().toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
-      const transcript = [
-        `【线上聊天 · ${stamp}】`,
-        `${userName}：${text}`,
-        ...replyLines.map((line) => `${characterName}：${line}`),
-      ].join("\n");
-      if (storySessionId) {
-        pushStoryMessage({ sessionId: storySessionId, role: "system", rawContent: transcript, renderedContent: transcript });
-        if (activeSessionIdRef.current === storySessionId) setMessages(loadStoryMessages(storySessionId));
-      }
-      // 这轮聊天就在悬浮小手机里完成，用户已经看过，不在剧情 APP 外保留未读红点。
-      markChatSessionRead(chatSession.id);
-      setFloatingChatVersion((value) => value + 1);
+      await completeFloatingOnlineRound(chatSession, `${userName}：${text}`, storySessionId);
     } catch (error) {
       const message = error instanceof Error ? error.message : "悬浮聊天发送失败";
-      const chatSession = loadChatSessions().find((item) => item.contactId === characterId && !item.isGroup);
+      const chatSession = floatingChatSession || loadChatSessions().find((item) => item.contactId === characterId && !item.isGroup);
       if (chatSession) pushChatMessage({ sessionId: chatSession.id, role: "system", content: `⚠️ ${message}` });
       setFloatingChatVersion((value) => value + 1);
       showVoiceNotice(message);
@@ -1092,11 +2106,99 @@ export function StoryApp({ onClose }: StoryAppProps) {
     }
   }
 
+  async function handleFloatingRichSend(
+    mediaType: NonNullable<ChatMessage["mediaType"]>,
+    mediaData: ChatMessage["mediaData"],
+    traceText: string,
+    mediaUrl?: string,
+  ) {
+    if (!activeCharacterId || floatingChatGenerating) return;
+    const storySessionId = activeSessionId;
+    const userName = userIdentity?.name || "用户";
+    setFloatingRichKind(null);
+    setFloatingPlusOpen(false);
+    if (independentFloatingShell) {
+      appendFloatingStoryTrace("剧情小手机", [`${userName}${traceText}`], storySessionId, undefined, "user");
+      return;
+    }
+    setFloatingChatGenerating(true);
+    try {
+      await hydrateChatStorage();
+      const chatSession = activeGroup ? floatingChatSession : createOrGetSession(activeCharacterId);
+      if (!chatSession) throw new Error("若没有群聊建议先建一个群聊");
+      let nextMediaData = mediaData;
+      if (mediaType === "transfer") {
+        const amount = Number(mediaData?.amount || 0);
+        const payment = payWithWalletBalance({
+          amount,
+          title: "剧情小手机转账",
+          detail: `${activeGroup ? chatSession.groupName || "群聊" : currentCharacter?.name || "角色"}：转账 ${amount.toFixed(2)} 元`,
+          category: "转账",
+        });
+        if (!payment.ok || !payment.transaction) throw new Error(payment.error || "余额不足，无法转账");
+        nextMediaData = { ...mediaData, walletTransactionId: payment.transaction.id };
+      }
+      pushChatMessage({
+        sessionId: chatSession.id,
+        role: "user",
+        content: "",
+        mediaType,
+        mediaData: nextMediaData,
+        ...(mediaUrl ? { mediaUrl } : {}),
+        origin: "story_floating_phone",
+      });
+      setFloatingChatVersion((value) => value + 1);
+      await completeFloatingOnlineRound(chatSession, `${userName}${traceText}`, storySessionId);
+    } catch (error) {
+      showVoiceNotice(error instanceof Error ? error.message : "悬浮互动发送失败");
+    } finally {
+      setFloatingChatGenerating(false);
+      setFloatingTransferTargetId("");
+    }
+  }
+
+  function handleFloatingMomentPublished(post: MomentPost) {
+    const createdAt = new Date(post.createdAt).toLocaleString();
+    const userName = userIdentity?.name || "用户";
+    const details = [
+      `${userName}发布了动态：${post.content}`,
+      post.location ? `位置：${post.location}` : "",
+      post.photoUrl || post.photoDescription ? `图片：${post.photoDescription || "已附图片"}` : "",
+    ].filter(Boolean);
+    const rendered = `<div class="story-online-trace-card" data-trace-kind="动态"><div class="story-online-trace-head"><strong>动态</strong><span>${escapeStoryTraceHtml(createdAt)}</span></div><div class="story-online-trace-body"><b>${escapeStoryTraceHtml(userName)}</b><p>${escapeStoryTraceHtml(post.content)}</p>${post.location ? `<small>位置 · ${escapeStoryTraceHtml(post.location)}</small>` : ""}${post.photoUrl || post.photoDescription ? `<small>图片 · ${escapeStoryTraceHtml(post.photoDescription || "已附图片")}</small>` : ""}</div></div>`;
+    appendFloatingStoryTrace("动态", details, activeSessionIdRef.current, rendered, "user");
+  }
+
+  function publishIsolatedMoment() {
+    const content = isolatedMomentDraft.trim();
+    if (!content) return;
+    appendFloatingStoryTrace("剧情朋友圈", [`${userIdentity?.name || "用户"}：${content}`], activeSessionId, undefined, "user");
+    setIsolatedMomentDraft("");
+    setIsolatedMomentComposerOpen(false);
+  }
+
+  function openFloatingRichPanel(kind: Exclude<FloatingRichKind, null>) {
+    // 与聊天室一致：选择功能后先收起“+”菜单，再显示对应操作面板。
+    setFloatingPlusOpen(false);
+    setFloatingRichKind(kind);
+  }
+
   function handleStopGeneration() {
     if (!activeSessionId) return;
-    const cancelled = cancelStoryGenerationRun(activeSessionId);
-    if (!cancelled && !isGenerating) return;
+    const run=activeStoryGenerationRuns.get(activeSessionId);
+    if (!run) return;
+    // Read the accumulator before cancellation, including tokens awaiting paint.
+    const partial=stripStoryIllustrationBlock(streamAccumulatorRef.current.get(activeSessionId) || "").trim();
+    cancelStoryGenerationRun(activeSessionId);
+    if (saveInterruptedStoryReply(activeSessionId,partial,run.retryTarget)) setStorageVersion(v=>v+1);
+    const history = loadStoryMessages(activeSessionId);
+    setMessages(history);
+    clearStoryStream(activeSessionId);
     markGenerating(activeSessionId, false);
+    // Only restore a missing user turn. Never insert the character's partial
+    // reply, an automatic opening prompt or the "continue" instruction as user text.
+    const sent = run.submitted;
+    if (sent && !history.some(message => message.id === sent.messageId)) return sent.text;
   }
 
   function handleTouchStart(clientX: number) {
@@ -1135,6 +2237,8 @@ export function StoryApp({ onClose }: StoryAppProps) {
 
   function handleMsgPointerDown(e: React.PointerEvent, msgId: string) {
     if (e.pointerType === "mouse" && e.button !== 0) return;
+    const target = e.target as HTMLElement;
+    if (target.closest("button,a,input,textarea,select,summary,iframe,[data-action],[data-story-interactive]")) return;
     // Don't preventDefault — it blocks clicks on <details>, <summary>, <input> etc. inside messages
     startPosRef.current = { x: e.clientX, y: e.clientY };
     longPressTriggeredRef.current = false;
@@ -1175,6 +2279,46 @@ export function StoryApp({ onClose }: StoryAppProps) {
     setActiveMessageId(null);
     setStorageVersion(v => v + 1);
   }
+  function cancelStoryMultiSelect() {
+    setStoryMultiSelect(false);
+    setSelectedStoryMessageIds(new Set());
+  }
+  function startStoryMultiSelect(messageId: string) {
+    setActiveMessageId(null);
+    setStoryMultiSelect(true);
+    setSelectedStoryMessageIds(new Set([messageId]));
+  }
+  function toggleStoryMultiSelect(messageId: string) {
+    setSelectedStoryMessageIds(previous => {
+      const next = new Set(previous);
+      if (next.has(messageId)) next.delete(messageId);
+      else next.add(messageId);
+      return next;
+    });
+  }
+  async function favoriteStoryMessages(messageIds: string[]) {
+    if (!currentSession) return;
+    const targets = new Set(messageIds);
+    const storedMessages = loadStoryMessages(currentSession.id).filter(message => targets.has(message.id));
+    if (!storedMessages.length) {
+      showVoiceNotice("没有找到可收藏的剧情消息");
+      return;
+    }
+    try {
+      await addStoryFavorite({ session: currentSession, messages: storedMessages, group: activeGroup });
+      showVoiceNotice(storedMessages.length > 1 ? `已收藏 ${storedMessages.length} 条剧情消息` : "已收藏");
+    } catch (error) {
+      showVoiceNotice(error instanceof Error ? error.message : "收藏失败");
+    }
+  }
+  function deleteSelectedStoryMessages() {
+    const ids = Array.from(selectedStoryMessageIds);
+    for (const id of ids) deleteStoryMessage(id);
+    setMessages(previous => previous.filter(message => !selectedStoryMessageIds.has(message.id)));
+    setStorageVersion(version => version + 1);
+    cancelStoryMultiSelect();
+    showVoiceNotice(`已删除 ${ids.length} 条剧情消息`);
+  }
   function handleStoryEditStart(msg: StoryMessage) {
     setEditingMessageId(msg.id);
     setEditingContent(msg.rawContent); // 仅作为非受控 textarea 的初始值
@@ -1196,10 +2340,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
       // If regex resolution fails, proceed with unmodified content
     }
     editStoryMessage(editingMessageId, newRawContent);
-    setMessages(prev => prev.map(m => m.id === editingMessageId
-      ? { ...m, rawContent: newRawContent, renderedContent: undefined, regexSignature: undefined, parserVersion: undefined }
-      : m
-    ));
+    setMessages(loadStoryMessages(activeSessionId));
     setEditingMessageId(null);
     setEditingContent("");
     setStorageVersion(v => v + 1);
@@ -1217,7 +2358,8 @@ export function StoryApp({ onClose }: StoryAppProps) {
     else { fallbackCopy(); }
     setActiveMessageId(null);
   }
-  async function handleStoryRetry(msgId: string) {
+  async function handleStoryRetry(msgId: string, retryInstruction?: string) {
+    if (!activeSessionId || isGenerating || activeStoryGenerationRuns.has(activeSessionId)) return;
     const msgIndex = messages.findIndex(m => m.id === msgId);
     if (msgIndex === -1) return;
     const retryMessage = messages[msgIndex];
@@ -1228,48 +2370,71 @@ export function StoryApp({ onClose }: StoryAppProps) {
       ? messages.slice(0, msgIndex + 1)
       : messages.slice(0, msgIndex);
     const firstDiscardedMessage = messages[contextMessages.length];
-    if (firstDiscardedMessage) {
-      deleteStoryMessagesFrom(activeSessionId, firstDiscardedMessage.id);
-    }
-    setMessages(contextMessages);
+    // Preserve the reading position and the old reply until the new version is ready.
     setActiveMessageId(null);
-    setStorageVersion(v => v + 1);
-    // 重试会截掉一条长消息，内容变矮时浏览器把滚动位置钳回新底部，
-    // 看起来像"页面跳到上面"；这里主动贴底，让视线落在生成指示器上
-    autoBottomLockRef.current = true;
-    requestAnimationFrame(() => scrollStoryToBottom());
     markGenerating(sessionId, true);
     const generationRun = createStoryGenerationRun(sessionId);
+    if (firstDiscardedMessage?.role==="assistant") generationRun.retryTarget=firstDiscardedMessage.id;
     const generationRunId = generationRun.runId;
     const isCurrentGeneration = () => mountedRef.current && isStoryGenerationRunActive(sessionId, generationRunId);
     try {
+      await waitForStoryGenerationPaint();
+      if (!isCurrentGeneration()) return;
       const result = await generateStoryCompletion(characterId, contextMessages, {
         sessionFoldTags: currentSession?.foldTags,
         sessionContextExcludedTags: currentSession?.contextExcludedTags,
-        settings: currentSession?.settings,
-        floatingChatContext,
+        settings: loadStorySessions().find(session => session.id === sessionId)?.settings,
+        globalSettings: storyGlobalSettings,
+        round: firstDiscardedMessage?.role === "assistant" ? firstDiscardedMessage.round : nextStoryRound(sessionId),
+        floatingChatContext: currentSession?.independentStory ? "" : floatingChatContext,
+        participantIds: currentSession?.participantIds || [characterId],
+        storyOwnerType: currentSession?.ownerType,
+        storyMemory: {
+          independent: currentSession?.independentStory,
+          inheritRecentMemory: currentSession?.inheritRecentMemory ?? true,
+          startedAt: currentSession?.createdAt,
+          openingRecentMemory: currentSession?.openingRecentMemory,
+        },
+        retryInstruction,
+        onDelta: storyGlobalSettings.streamingEnabled ? (delta) => { if (isCurrentGeneration()) appendStoryStreamDelta(sessionId, delta); } : undefined,
         signal: generationRun.controller.signal,
       });
       if (!isCurrentGeneration()) return;
-      const assistantMessage = pushStoryMessage({
-        sessionId, role: "assistant",
+      const content = {
         rawContent: result.rawText, renderedContent: result.renderedText,
-        storySummary: result.storySummary, regexSignature: result.regexSignature, parserVersion: result.parserVersion,
-      });
+        storySummary: result.storySummary, regexSignature: result.regexSignature, parserVersion: result.parserVersion, illustration: result.illustration,
+      };
+      let assistantMessage: StoryMessage | undefined;
+      if (firstDiscardedMessage?.role === "assistant") {
+        assistantMessage = saveStoryReplyVersion(firstDiscardedMessage.id, content);
+      } else {
+        if (firstDiscardedMessage) deleteStoryMessagesFrom(sessionId, firstDiscardedMessage.id);
+        assistantMessage = pushStoryMessage({ sessionId, role: "assistant", ...content }, true);
+      }
       if (activeSessionIdRef.current === sessionId) setMessages(loadStoryMessages(sessionId));
       setStorageVersion(v => v + 1);
+      if (assistantMessage) storyIllustrations.schedule(assistantMessage, storyGlobalSettings.illustration?.extraPrompt);
     } catch (error) {
+      generationRun.finishActivity(isAbortLikeError(error) ? "stopped" : "failed");
       if (!isCurrentGeneration() || isAbortLikeError(error)) return;
       const errText = error instanceof Error ? error.message : "重试失败，请稍后再试。";
       const systemMessage = pushStoryMessage({ sessionId, role: "system", rawContent: errText, renderedContent: errText });
       if (activeSessionIdRef.current === sessionId) setMessages(loadStoryMessages(sessionId));
       setStorageVersion(v => v + 1);
     } finally {
+      if (activeSessionIdRef.current === sessionId && mountedRef.current) setMessages(loadStoryMessages(sessionId));
       if (finishStoryGenerationRun(sessionId, generationRunId)) {
+        clearStoryStream(sessionId);
         markGenerating(sessionId, false);
       }
     }
   }
+
+  // 快捷输入面板：选项与光标位置来自公用仓库中当前角色选中的方案；选项全空时回落默认符号
+  const activeQuickInputScheme = resolveActiveQuickInputScheme(uiPrefs, schemeRepo);
+  const quickInputOptionsRaw = activeQuickInputScheme.options.filter((item) => item.trim());
+  const quickInputOptions = quickInputOptionsRaw.length > 0 ? quickInputOptionsRaw : STORY_DEFAULT_QUICK_INPUT_OPTIONS;
+  const quickInputCursor = activeQuickInputScheme.cursor ?? "middle";
 
   if (!ready) return null;
 
@@ -1281,7 +2446,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
             <div className="story-header-safe-area" />
             <div className="story-header-content">
               <div className="story-header-left">
-                <button className="story-top-btn" onClick={onClose} aria-label="关闭剧情模式">
+                <button className="story-top-btn" data-story-action="back" onClick={onClose} aria-label="关闭剧情模式">
                   <SolidBackIcon size={16} />
                 </button>
               </div>
@@ -1312,35 +2477,65 @@ export function StoryApp({ onClose }: StoryAppProps) {
   if (!currentCharacter || !currentSession) return null;
 
   const sessionScope = `.story-session-${currentSession.id}`;
+  const updateStoryGlobal = (next: StoryGlobalSettings) => {
+    saveStoryGlobalSettings(next);
+    setStoryGlobalSettings(next);
+  };
+  const pagination = {
+    characters, activeCharacterId, activeGroupId, groups: storyGroups, activeSessionId, userName: userIdentity?.name || "用户",
+    onCharacterChange: handleStoryCharacterChange, onGroupSelect: handleStoryGroupSelect, onGroupCreate: handleStoryGroupCreate,
+    onGroupRename: (groupId: string, name: string) => {
+      updateStoryGroup(groupId, { name });
+      setStorageVersion(value => value + 1);
+    },
+    onGroupDelete: handleStoryGroupDelete, onSessionSelect: handleStorySessionSelect, onBranchCreate: handleStoryBranchCreate,
+    onBranchDelete: handleStoryBranchDelete, onSessionUpdate: handleStorySessionUpdate, onExportSession: handleExportStorySession,
+    onExportSessions: handleExportSelectedStories, onExportAll: handleExportAllStories, onMergeBranches: handleMergeStoryBranches,
+  };
 
   if (settingsOpen) {
     return (
-      <div className={`story-app-shell story-session-${currentSession.id}`} data-story-theme={uiPrefs.theme || "paper"}>
+      <div className={`story-app-shell story-session-${currentSession.id}`} data-story-theme={uiPrefs.theme || "paper"} style={storyShellStyle}>
+        {customFontFace ? <style>{customFontFace}</style> : null}
         <StorySettingsPage
-          characters={characters}
-          activeCharacterId={activeCharacterId}
-          userName={userIdentity?.name || "用户"}
+          {...pagination}
+          ownerSessions={ownerSessions}
           uiPrefs={uiPrefs}
           settings={storySettings}
+          globalSettings={storyGlobalSettings}
+          schemeRepo={schemeRepo}
           boundPreset={boundPreset}
           foldTags={foldTagsDraft}
           contextExcludedTags={contextExcludedTagsDraft}
+          customCSS={currentSession.customCSS || ""}
           onClose={() => setSettingsOpen(false)}
-          onCharacterChange={setActiveCharacterId}
           onUiPrefsChange={(next) => applySessionUpdates({ uiPrefs: next })}
           onSettingsChange={(next) => applySessionUpdates({ settings: next })}
+          onSettingsPatch={(patch) => {
+            const latest = loadStorySessions().find(session => session.id === activeSessionId);
+            if (latest) applySessionUpdates({ settings: { ...latest.settings, ...patch } });
+          }}
+          onGlobalSettingsChange={updateStoryGlobal}
+          onSchemeRepoChange={saveStorySchemeRepository}
           onTagsChange={(foldTags, contextExcludedTags) => {
             setFoldTagsDraft(foldTags);
             setContextExcludedTagsDraft(contextExcludedTags);
             applySessionUpdates({ foldTags: foldTags.trim() || undefined, contextExcludedTags: contextExcludedTags.trim() || undefined });
           }}
+          onCustomCSSChange={(css) => {
+            applySessionUpdates({ customCSS: css });
+          }}
           onOpenCss={() => {
             setSettingsOpen(false);
             setCssModalOpen(true);
           }}
-          onRebuildCache={() => {
+          onRebuildCache={async () => {
+            const cancelled = () => !mountedRef.current || activeSessionIdRef.current !== currentSession.id;
             try {
-              const rebuilt = rebuildStorySessionRenderCache(activeCharacterId, currentSession.id, { sessionFoldTags: currentSession.foldTags });
+              const rebuilt = await rebuildStorySessionRenderCache(activeCharacterId, currentSession.id, {
+                sessionFoldTags: currentSession.foldTags, cancelled,
+              });
+              if (cancelled()) return;
               setMessages(rebuilt);
               setStorageVersion((value) => value + 1);
               alert(`缓存重建完成，${rebuilt.length} 条消息已更新`);
@@ -1357,6 +2552,9 @@ export function StoryApp({ onClose }: StoryAppProps) {
     <div
       className={`story-app-shell story-session-${currentSession.id}`}
       data-story-theme={uiPrefs.theme || "paper"}
+      data-story-reading-panel={readingPanelVisible ? "shown" : "hidden"}
+      {...storyChromeAttributes(uiPrefs)}
+      style={{ ...storyShellStyle, "--story-composer-shortcut-height": `${composerShortcutHeight}px` } as CSSProperties}
       onTouchStart={(event) => handleTouchStart(event.touches[0]?.clientX || 0)}
       onTouchMove={(event) => handleTouchMove(event.touches[0]?.clientX || 0)}
       onTouchEnd={handleTouchEnd}
@@ -1368,9 +2566,11 @@ export function StoryApp({ onClose }: StoryAppProps) {
       onMouseLeave={handleTouchEnd}
     >
       {/* Styles moved to styles/story.css */}
+      <StoryAppearanceVariables prefs={uiPrefs} scope={sessionScope} />
+      {customFontFace ? <style>{customFontFace}</style> : null}
       {uiPrefs.wallpaper ? <div className="story-wallpaper-layer" style={{ backgroundImage: `url(${uiPrefs.wallpaper})` }} /> : null}
       {currentSession.customCSS ? (
-        <SessionCustomCSS css={currentSession.customCSS} scope={sessionScope} />
+        <SessionCustomCSS css={currentSession.customCSS} scope={sessionScope} priority />
       ) : null}
 
       <div className="story-shell-inner" ref={shellInnerRef}>
@@ -1380,20 +2580,24 @@ export function StoryApp({ onClose }: StoryAppProps) {
           <div className="story-header-safe-area" />
           <div className="story-header-content">
             <div className="story-header-left">
-              <button className="story-top-btn" onClick={onClose} aria-label="关闭剧情模式">
+              <button className="story-top-btn" data-story-action="back" onClick={onClose} aria-label="关闭剧情模式">
                 <SolidBackIcon size={16} />
               </button>
               <div className="story-header-person">
-                <Avatar src={currentCharacter.avatar || undefined} name={currentCharacter.name} size="sm" />
-                <span>{currentCharacter.name}</span>
+                <Avatar src={storyAvatar || undefined} name={storyDisplayName} size="sm" />
+                <span>{storyDisplayName}</span>
               </div>
             </div>
             <div className="story-header-center" />
             <div className="story-header-right" style={{ gap: 8 }}>
-              <button className="story-top-btn" onClick={() => setCssModalOpen(true)} aria-label="页面样式">
+              {currentSession.sourceFacingMeetingId&&<button type="button" className="story-top-btn" aria-label="返回面对面对话" onClick={()=>window.dispatchEvent(new CustomEvent("open-app",{detail:{appId:"facing",facingMeetingId:currentSession.sourceFacingMeetingId}}))}>见面</button>}
+              <button className="story-top-btn" data-story-action="new" onClick={() => {setQuickStoryIndependent(false);setQuickStoryOpeningMemory(false);setQuickStoryError("");setQuickStoryOpen(true);}} aria-label="快捷进入新剧情">
+                <PlusIcon width={16} height={16} />
+              </button>
+              <button className="story-top-btn" data-story-action="beautify" onClick={() => setCssModalOpen(true)} aria-label="页面样式">
                 <PaintBrushIcon width={16} height={16} />
               </button>
-              <button className="story-top-btn" onClick={() => setSettingsOpen(true)} aria-label="打开剧情设置">
+              <button className="story-top-btn" data-story-action="settings" onClick={() => setSettingsOpen(true)} aria-label="打开剧情设置">
                 <SolidMenuIcon size={16} />
               </button>
             </div>
@@ -1405,31 +2609,33 @@ export function StoryApp({ onClose }: StoryAppProps) {
           ref={scrollRef}
           onScroll={(event) => {
             const node = event.currentTarget;
+            stageScrollMemoRef.current = node.scrollTop; // 持续记录，供设置页返回时恢复
             if (performance.now() < foldToggleSuppressUntilRef.current) return;
             const distanceFromBottom = node.scrollHeight - node.scrollTop - node.clientHeight;
-            autoBottomLockRef.current = distanceFromBottom <= 12;
+            // Even a short intentional drag should release the reader.
+            autoBottomLockRef.current = !hasNewerMessages && distanceFromBottom <= (manualScrollRef.current ? 1 : 12);
           }}
         >
-          <div className="story-stage-inner">
-            
+          <div className={`story-stage-inner${storyStageAppearanceClass(uiPrefs)}`}>
+
             {/* ====== 顶部信息阅读卡片 ====== */}
             <div className="story-meta">
               <div className="story-meta-layout">
                 <div className="story-meta-cover">
-                  {currentCharacter.avatar ? (
-                    <img src={currentCharacter.avatar} alt="cover" />
+                  {storyAvatar ? (
+                    <img src={storyAvatar} alt="cover" />
                   ) : (
                     <div className="story-meta-cover-fallback" aria-hidden="true">
-                      <span className="story-meta-cover-char">{currentCharacter.name.trim().charAt(0) || "书"}</span>
+                      <span className="story-meta-cover-char">{storyDisplayName.trim().charAt(0) || "书"}</span>
                       <span className="story-meta-cover-line" />
                       <span className="story-meta-cover-sub">STORY</span>
                     </div>
                   )}
                 </div>
                 <div className="story-meta-body">
-                  <div className="story-meta-title">本次阅读：《 {currentCharacter.name} 》</div>
+                  <div className="story-meta-title">本次阅读：《 {storyDisplayName} 》</div>
                   <div className="story-meta-tags">
-                    {userIdentity?.name || "我"} x {currentCharacter.name}
+                    {userIdentity?.name || "我"} x {storyDisplayName}
                   </div>
                   <div className="story-meta-desc">
                     {/* Character type might not have description, so we use a stylized default text */}
@@ -1453,7 +2659,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
                   <button
                     type="button"
                     className="story-load-more-btn"
-                    onClick={loadMoreMessages}
+                    disabled={Boolean(editingMessageId)} onClick={() => turnPage("older")}
                   >
                     <span>查看更多消息</span>
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -1462,40 +2668,57 @@ export function StoryApp({ onClose }: StoryAppProps) {
                   </button>
                 ) : null}
                 {visibleMessages.map((message) => {
+                  const storyMessageSelected = selectedStoryMessageIds.has(message.id);
+                  const illustrationPending = message.role === "assistant" && storyIllustrations.pending(message);
+                  const showIllustration = message.role === "assistant" && Boolean(illustrationPending || message.illustration);
+                  const versions = message.replyVersions ?? [];
+                  const versionIndex = versions.findIndex(version => version.id === message.activeReplyVersionId);
+                  const showVersion = (index: number) => {
+                    if (versions[index] && selectStoryReplyVersion(message.id, versions[index].id)) setMessages(loadStoryMessages(message.sessionId));
+                  };
                   const speakerName = message.role === "user"
                     ? (userIdentity?.name?.trim() || "我")
                     : message.role === "assistant"
-                      ? currentCharacter.name
+                      ? storyDisplayName
                       : "系统";
                   const avatarUrl = message.role === "user"
                     ? (userIdentity?.avatarUrl || undefined)
                     : message.role === "assistant"
-                      ? (currentCharacter.avatar || undefined)
+                      ? (storyAvatar || undefined)
                       : undefined;
                   return (
                     <article
                       key={message.id}
                       className="story-row"
                       data-role={message.role}
+                      {...storyMessageAppearanceAttributes(uiPrefs, message.role)}
+                      data-selected={storyMessageSelected ? "1" : "0"}
                       data-story-message-id={message.id}
-                      onPointerDown={(e) => handleMsgPointerDown(e, message.id)}
-                      onPointerMove={handleMsgPointerMove}
-                      onPointerUp={handleMsgPointerUp}
-                      onPointerCancel={handleMsgPointerCancel}
+                      onClick={storyMultiSelect ? (e) => { e.preventDefault(); e.stopPropagation(); toggleStoryMultiSelect(message.id); } : undefined}
+                      onPointerDown={storyMultiSelect ? undefined : (e) => handleMsgPointerDown(e, message.id)}
+                      onPointerMove={storyMultiSelect ? undefined : handleMsgPointerMove}
+                      onPointerUp={storyMultiSelect ? undefined : handleMsgPointerUp}
+                      onPointerCancel={storyMultiSelect ? undefined : handleMsgPointerCancel}
                       onContextMenu={(e) => {
                         e.preventDefault();
+                        if (storyMultiSelect) { toggleStoryMultiSelect(message.id); return; }
                         setContextMenuPoint(getClampedContextMenuPoint(e.clientX, e.clientY));
                         setActiveMessageId(message.id);
                       }}
                     >
+                      {storyMultiSelect ? (
+                        <span className="story-multi-select-check" data-selected={storyMessageSelected ? "1" : "0"}>
+                          {storyMessageSelected ? <CheckIcon width={13} height={13} /> : null}
+                        </span>
+                      ) : null}
                       {message.role !== "system" ? (
                         <div className="story-msg-head">
                           <div className="story-avatar-wrap">
-                            <Avatar src={avatarUrl} name={speakerName} size="md" />
+                            <Avatar cssSized src={avatarUrl} name={speakerName} size="md" />
                           </div>
                           <div className="story-msg-meta">
                             <span className="story-msg-name">{speakerName}</span>
-                            <span className="story-msg-time">{formatStoryTime(message.createdAt)}</span>
+                            <span className="story-msg-time" data-story-timestamp="">{formatStoryTime(message.createdAt)}</span>
                           </div>
                         </div>
                       ) : null}
@@ -1525,14 +2748,30 @@ export function StoryApp({ onClose }: StoryAppProps) {
                               </div>
                             </div>
                           ) : (
+                            <>
+                            {message.imageRef && <ShownImage mediaRef={message.imageRef} className="story-shown-image" alt="剧情参考图" />}
                             <StoryHtmlRenderer
+                              colorDialogue={!readingPanelVisible}
                               content={message.renderedContent || message.rawContent}
                               messageId={message.id}
                               onOptionSelect={handleOptionSelect}
                               onVoicePlay={message.role === "assistant" ? handleStoryVoicePlay : undefined}
                               playingVoiceSegmentId={playingVoiceSegmentId}
+                              statusRenderHtml={activeStatusRenderHtml}
+                              theaterRenderHtml={activeTheaterRenderHtml}
+                              illustrationPosition={showIllustration ? storyGlobalSettings.illustration?.placement ?? "tail" : undefined}
+                              illustration={showIllustration ? <StoryIllustrationView isGroup={currentSession.ownerType === "group"} participantIds={currentSession.participantIds} sourceId={message.id} identityId={currentSession.facingIdentity !== undefined ? currentSession.facingIdentity?.id ?? null : resolveUserIdentity(currentSession.characterId,"story")?.id ?? null} leadId={currentSession.characterId} illustration={message.illustration}
+                                pending={illustrationPending} onRegenerate={details => storyIllustrations.regenerate(message, details)} selecting={storyMultiSelect} /> : undefined}
+                              summaryTag={boundPreset?.story_summary_tag}
                               serifIframeFallback
                             />
+                            {!storyMultiSelect && versions.length > 1 && <div className="story-reply-versions" role="group" aria-label="剧情回复版本"
+                              onPointerDown={event => event.stopPropagation()}>
+                              <button type="button" aria-label="上一版回复" disabled={isGenerating || versionIndex <= 0} onClick={() => showVersion(versionIndex - 1)}>‹</button>
+                              <span>{versionIndex + 1} / {versions.length}</span>
+                              <button type="button" aria-label="下一版回复" disabled={isGenerating || versionIndex >= versions.length - 1} onClick={() => showVersion(versionIndex + 1)}>›</button>
+                            </div>}
+                            </>
                           )}
                         </div>
                         {activeMessageId === message.id && (() => {
@@ -1546,10 +2785,15 @@ export function StoryApp({ onClose }: StoryAppProps) {
                                 <button onClick={() => handleStoryCopy(message.rawContent)} className="story-ctx-btn">复制</button>
                                 <button onClick={() => handleStoryEditStart(message)} className="story-ctx-btn">编辑</button>
                                 {(message.role === "assistant" || message.role === "user") && (
-                                  <button onClick={() => { void handleStoryRetry(message.id); }} className="story-ctx-btn story-ctx-btn-danger">重试</button>
+                                  <>
+                                    <button onClick={() => { void handleStoryRetry(message.id); }} className="story-ctx-btn story-ctx-btn-danger">重试</button>
+                                    <button onClick={() => { setInstructionRetryTargetId(message.id); setInstructionRetryDraft(""); setActiveMessageId(null); }} className="story-ctx-btn">指令重试</button>
+                                  </>
                                 )}
                               </div>
                               <div style={{ display: "flex" }}>
+                                <button onClick={() => { setActiveMessageId(null); void favoriteStoryMessages([message.id]); }} className="story-ctx-btn">收藏</button>
+                                <button onClick={() => startStoryMultiSelect(message.id)} className="story-ctx-btn">多选</button>
                                 <button onClick={() => handleStoryDelete(message.id)} className="story-ctx-btn story-ctx-btn-danger">删除</button>
                                 <button onClick={() => handleStoryDeleteFrom(message.id)} className="story-ctx-btn story-ctx-btn-danger">删除以下</button>
                               </div>
@@ -1564,12 +2808,28 @@ export function StoryApp({ onClose }: StoryAppProps) {
                 })}
               </>
             )}
-            {isGenerating ? (
+            {hasNewerMessages && <div className="flex justify-center gap-3">
+              <button type="button" className="story-load-more-btn" disabled={Boolean(editingMessageId)} onClick={() => turnPage("newer")}>查看后续</button>
+              <button type="button" className="story-load-more-btn" disabled={Boolean(editingMessageId)} onClick={() => turnPage("latest")}>回到最新（{messages.length - pageEnd}）</button>
+            </div>}
+            {!hasNewerMessages && isGenerating && <StreamPreview store={streamStore}>{bySession => {
+              const activeStreamingText=bySession[activeSessionId];
+              return activeStreamingText ? (
+              <article className="story-row story-streaming-row" data-role="assistant" {...storyMessageAppearanceAttributes(uiPrefs, "assistant")} aria-live="polite">
+                <div className="story-msg-head">
+                  <div className="story-avatar-wrap"><Avatar cssSized src={storyAvatar || undefined} name={storyDisplayName} size="md" /></div>
+                  <div className="story-msg-meta"><span className="story-msg-name">{storyDisplayName}</span><span className="story-msg-time">正在输出</span></div>
+                </div>
+                <div className="story-bubble-wrap"><div className="story-bubble"><div className="story-streaming-text">{activeStreamingText}<span className="story-streaming-cursor" aria-hidden="true" /></div></div></div>
+              </article>
+            ) : (
               <StoryGeneratingIndicator
-                characterName={currentCharacter.name}
-                avatar={currentCharacter.avatar || undefined}
+                appearancePrefs={uiPrefs}
+                characterName={storyDisplayName}
+                avatar={storyAvatar || undefined}
               />
-            ) : null}
+            );
+            }}</StreamPreview>}
           </div>
         </div>
       </div>
@@ -1578,13 +2838,35 @@ export function StoryApp({ onClose }: StoryAppProps) {
         <div className="story-voice-notice" role="status">{voiceNotice}</div>
       ) : null}
 
-      <StoryComposer
+      {storyMultiSelect ? (
+        <div className="story-multi-select-bar">
+          <button type="button" className="story-multi-select-icon" onClick={cancelStoryMultiSelect} aria-label="退出多选">
+            <XMarkIcon width={20} height={20} />
+          </button>
+          <strong>已选 {selectedStoryMessageIds.size} 条</strong>
+          <button
+            type="button"
+            disabled={selectedStoryMessageIds.size === 0}
+            onClick={async () => {
+              await favoriteStoryMessages(Array.from(selectedStoryMessageIds));
+              cancelStoryMultiSelect();
+            }}
+          >
+            <BookmarkIcon width={17} height={17} />收藏
+          </button>
+          <button type="button" className="is-danger" disabled={selectedStoryMessageIds.size === 0} onClick={deleteSelectedStoryMessages}>
+            <TrashIcon width={17} height={17} />删除
+          </button>
+        </div>
+      ) : <StoryComposer
+        key={activeSessionId} sessionId={activeSessionId}
         isGenerating={isGenerating}
         appendRequest={composerAppendRequest}
+        onAppendConsumed={id => setComposerAppendRequest(current => current?.id === id ? null : current)}
         voiceEnabled={Boolean(uiPrefs.voiceEnabled)}
         voicePlaying={Boolean(playingVoiceSegmentId)}
         voiceProgress={voiceSequenceProgress}
-        onSend={(text) => { void handleSend(text); }}
+        onSend={(text, photo, onRecorded) => { void handleSend(text, photo, onRecorded); }}
         onContinue={() => { void handleSend("继续"); }}
         autoReadingEnabled={Boolean(uiPrefs.autoReadingEnabled)}
         autoReading={autoReading}
@@ -1600,168 +2882,259 @@ export function StoryApp({ onClose }: StoryAppProps) {
         }}
         onStop={handleStopGeneration}
         onPlayNext={() => { void handlePlayNextStoryVoice(); }}
-      />
+        quickInputEnabled={Boolean(uiPrefs.quickInputEnabled)}
+        quickInputOptions={quickInputOptions}
+        quickInputCursor={quickInputCursor}
+        shortcuts={{
+          streaming: storyGlobalSettings.streamingEnabled,
+          timeAware: storyGlobalSettings.timeAware,
+          onStreaming: () => updateStoryGlobal({ ...storyGlobalSettings, streamingEnabled: !storyGlobalSettings.streamingEnabled }),
+          onTimeAware: () => updateStoryGlobal({ ...storyGlobalSettings, timeAware: !storyGlobalSettings.timeAware }),
+          onCatalog: () => setComposerCatalogOpen(true),
+          statusId: storySettings.statusGenerationEnabled === false ? "" : activeStatusScheme?.id || "",
+          theaterId: storySettings.theaterGenerationEnabled === false ? "" : activeTheaterScheme?.id || "",
+          status: schemeRepo.statusSchemes,
+          theater: schemeRepo.theaterSchemes,
+          onStatus: id => applySessionUpdates({ settings: { ...storySettings, statusGenerationEnabled: Boolean(id), activeStatusSchemeId: id || storySettings.activeStatusSchemeId } }),
+          onTheater: id => applySessionUpdates({ settings: { ...storySettings, theaterGenerationEnabled: Boolean(id), activeTheaterSchemeId: id || storySettings.activeTheaterSchemeId } }),
+          toggleStatus: () => applySessionUpdates({ settings: { ...storySettings,
+            statusGenerationEnabled: storySettings.statusGenerationEnabled === false || !activeStatusScheme,
+            activeStatusSchemeId: activeStatusScheme?.id ?? schemeRepo.statusSchemes[0]?.id } }),
+          toggleTheater: () => applySessionUpdates({ settings: { ...storySettings,
+            theaterGenerationEnabled: storySettings.theaterGenerationEnabled === false || !activeTheaterScheme,
+            activeTheaterSchemeId: activeTheaterScheme?.id ?? schemeRepo.theaterSchemes[0]?.id } }),
+          onResize: setComposerShortcutHeight,
+        }}
+      />}
+      {composerCatalogOpen && <StoryPaginationManager {...pagination} sessions={ownerSessions} onCloseCatalog={() => setComposerCatalogOpen(false)} />}
 
       {storySettings.floatingPhoneEnabled ? (
-        <button className="story-floating-phone-ball" type="button" onClick={() => { setFloatingChatVersion((value) => value + 1); setFloatingPhoneOpen(true); }} aria-label="打开悬浮小手机"><MiniPhoneIcon size={18} /></button>
+        <StoryFloatingPhoneButton hostRef={shellInnerRef} onOpen={() => {
+          setFloatingChatVersion(value => value + 1);
+          setFloatingPhoneTab("chat");
+          setFloatingPlusOpen(false);
+          setFloatingPhoneOpen(true);
+        }}><MiniPhoneIcon size={18}/></StoryFloatingPhoneButton>
       ) : null}
       {floatingPhoneOpen ? (
-        <div className="story-mini-phone-overlay" onClick={() => setFloatingPhoneOpen(false)}>
-          <section className="story-mini-phone" onClick={(event) => event.stopPropagation()}>
-            <header><button type="button" onClick={() => setFloatingPhoneOpen(false)}><XMarkIcon width={15} /></button><div><Avatar src={currentCharacter.avatar || undefined} name={currentCharacter.name} size="sm" /><strong>{currentCharacter.name}</strong></div><span /></header>
-            <div className="story-mini-phone-messages" ref={miniPhoneScrollRef}>
-              {floatingChatMessages.length ? floatingChatMessages.map((message) => (
-                <div key={message.id} data-role={message.role}>
-                  <small>{message.role === "user" ? (userIdentity?.name || "我") : currentCharacter.name} · {new Date(message.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</small>
-                  <p>{message.content || message.mediaData?.label || (message.mediaType ? `[${message.mediaType}]` : "")}</p>
-                </div>
-              )) : <p className="story-mini-phone-empty">还没有与该角色的线上聊天记录</p>}
-              {floatingChatGenerating ? <div className="story-mini-phone-typing"><i /><i /><i /></div> : null}
-            </div>
-            <div className="story-mini-phone-composer">
-              <textarea
-                rows={1}
-                value={floatingChatDraft}
-                onChange={(event) => setFloatingChatDraft(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.shiftKey) {
-                    event.preventDefault();
-                    void handleFloatingChatSend();
-                  }
-                }}
-                placeholder="发消息…"
-                disabled={floatingChatGenerating}
+        <div className="story-mini-phone-overlay" style={floatingPhoneViewportStyle} onClick={() => setFloatingPhoneOpen(false)}>
+          <StoryFloatingPhoneWindow compact={independentFloatingShell} onClose={() => setFloatingPhoneOpen(false)}>
+          {!independentFloatingShell ? (
+            <section className="story-floating-chat-app" onClick={(event) => event.stopPropagation()}>
+              <PhoneChatApp
+                onClose={() => setFloatingPhoneOpen(false)}
+                initialSessionId={floatingChatSession?.id || null}
+                onUserMessageSent={appendEmbeddedChatTrace}
+                onMomentPublished={handleFloatingMomentPublished}
               />
-              <button type="button" onClick={() => { void handleFloatingChatSend(); }} disabled={!floatingChatDraft.trim() || floatingChatGenerating} aria-label="发送消息">
-                {floatingChatGenerating ? <span>···</span> : <PaperAirplaneIcon width={14} />}
-              </button>
+            </section>
+          ) : (
+          <>
+          <section className="story-mini-phone" onClick={(event) => event.stopPropagation()}>
+            {floatingPhoneTab === "moments" && !independentFloatingShell ? (
+              <div className="story-mini-phone-moments">
+                <MomentsFeed compact onCloseApp={() => setFloatingPhoneTab("chat")} onUserPublished={handleFloatingMomentPublished} />
+              </div>
+            ) : (
+              <>
+                <header className="story-mini-phone-header">
+                  <button type="button" onClick={() => floatingPhoneTab === "moments" ? setFloatingPhoneTab("chat") : setFloatingPhoneOpen(false)} aria-label={floatingPhoneTab === "moments" ? "返回聊天" : "关闭小手机"}><XMarkIcon width={15} /></button>
+                  <div className="story-mini-phone-identity"><Avatar src={storyAvatar || undefined} name={storyDisplayName} size="sm" /><strong>{independentFloatingShell ? storyDisplayName : activeGroup ? (floatingChatSession?.groupName || storyDisplayName) : currentCharacter.name}</strong></div>
+                  <button className="story-mini-phone-moments-btn" type="button" onClick={() => { setFloatingPlusOpen(false); setFloatingPhoneTab("moments"); }} aria-label="打开动态" title="动态">
+                    <span aria-hidden="true">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                        <rect x="3" y="3" width="18" height="18" rx="4" />
+                        <circle cx="8.5" cy="8.5" r="1.5" />
+                        <path d="m21 15-5-5L5 21" />
+                      </svg>
+                    </span><small>动态</small>
+                  </button>
+                </header>
+
+                {floatingPhoneTab === "moments" ? (
+                  <div className="story-mini-phone-isolated-moments">
+                    <div className="story-mini-phone-local-title">
+                      <div><strong>剧情朋友圈</strong><small>仅保留在当前独立剧情</small></div>
+                      <button type="button" onClick={() => setIsolatedMomentComposerOpen(true)}>发布</button>
+                    </div>
+                    <div className="story-mini-phone-local-feed">
+                      {isolatedPhoneTraces.filter((message) => message.rawContent.startsWith("【剧情朋友圈")).length ? isolatedPhoneTraces.filter((message) => message.rawContent.startsWith("【剧情朋友圈")).reverse().map((message) => (
+                        <article key={message.id}><Avatar src={userIdentity?.avatarUrl} name={userIdentity?.name || "用户"} size="sm" /><div><strong>{userIdentity?.name || "用户"}</strong><p>{message.rawContent.split("\n").slice(1).join("\n")}</p><small>{formatStoryTime(message.createdAt)}</small></div></article>
+                      )) : <p className="story-mini-phone-empty">还没有本剧情朋友圈</p>}
+                    </div>
+                    {isolatedMomentComposerOpen ? (
+                      <div className="story-mini-phone-local-compose">
+                        <textarea value={isolatedMomentDraft} onChange={(event) => setIsolatedMomentDraft(event.target.value)} placeholder="这一刻的想法…" autoFocus />
+                        <div><button type="button" onClick={() => setIsolatedMomentComposerOpen(false)}>取消</button><button type="button" disabled={!isolatedMomentDraft.trim()} onClick={publishIsolatedMoment}>发表</button></div>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : (
+                  <>
+                    {!independentFloatingShell && activeGroup ? (
+                      floatingGroupChatCandidates.length ? (
+                        <label className="story-mini-phone-group-select"><span>悬浮小手机群聊</span><select value={floatingChatSession?.id || ""} onChange={(event) => setFloatingGroupSessionId(event.target.value)}>{floatingGroupChatCandidates.map((item) => <option key={item.id} value={item.id}>{item.groupName || "未命名群聊"}</option>)}</select></label>
+                      ) : <p className="story-mini-phone-group-empty">若没有群聊建议先建一个群聊</p>
+                    ) : null}
+                    <div className="story-mini-phone-messages" ref={miniPhoneScrollRef}>
+                      {independentFloatingShell ? (
+                        isolatedPhoneTraces.length ? isolatedPhoneTraces.map((message) => (
+                          <div key={message.id} data-role="user"><small>{formatStoryTime(message.createdAt)}</small><p>{message.rawContent.split("\n").slice(1).join("\n")}</p></div>
+                        )) : <div className="story-mini-phone-isolated"><MiniPhoneIcon size={28} /><strong>独立剧情小手机</strong><p>不绑定、读取或同步线上聊天；这里的操作只会成为当前剧情痕迹。</p></div>
+                      ) : floatingChatMessages.length ? floatingChatMessages.map((message) => (
+                        <div key={message.id} data-role={message.role}>
+                          <small>{message.role === "user" ? (userIdentity?.name || "我") : (message.senderName || currentCharacter.name)} · {new Date(message.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</small>
+                          <p>{message.content || message.mediaData?.label || (message.mediaType ? `[${message.mediaType}]` : "")}</p>
+                        </div>
+                      )) : <p className="story-mini-phone-empty">{activeGroup && !floatingChatSession ? "若没有群聊建议先建一个群聊" : "还没有线上聊天记录"}</p>}
+                      {floatingChatGenerating ? <div className="story-mini-phone-typing"><i /><i /><i /></div> : null}
+                    </div>
+                    {floatingPlusOpen ? (
+                      <div className="chat-plus-menu story-mini-phone-plus-panel">
+                        <button className="chat-plus-menu-item" type="button" onClick={() => openFloatingRichPanel("voice")}>
+                          <span className="chat-plus-icon-box"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" /><path d="M19 10v2a7 7 0 0 1-14 0v-2" /><line x1="12" y1="19" x2="12" y2="22" /><line x1="8" y1="22" x2="16" y2="22" /></svg></span>
+                          <span>语音条</span>
+                        </button>
+                        <button className="chat-plus-menu-item" type="button" onClick={() => openFloatingRichPanel("image")}>
+                          <span className="chat-plus-icon-box"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" /></svg></span>
+                          <span>照片墙</span>
+                        </button>
+                        <button className="chat-plus-menu-item" type="button" onClick={() => openFloatingRichPanel(activeGroup ? "transfer_target" : "transfer")}>
+                          <span className="chat-plus-icon-box"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><circle cx="12" cy="12" r="10" /><text x="12" y="16" textAnchor="middle" fontSize="12" fill="currentColor" stroke="none">¥</text></svg></span>
+                          <span>转账</span>
+                        </button>
+                        <button className="chat-plus-menu-item" type="button" onClick={() => openFloatingRichPanel("location")}>
+                          <span className="chat-plus-icon-box"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" /><circle cx="12" cy="10" r="3" /></svg></span>
+                          <span>位置</span>
+                        </button>
+                        <button className="chat-plus-menu-item" type="button" onClick={() => openFloatingRichPanel("gift")}>
+                          <span className="chat-plus-icon-box"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="8" width="18" height="13" rx="2" /><path d="M12 8v13M3 12h18M7.5 8C5 8 4 6.8 4 5.5S5 3 6.5 3C9 3 12 8 12 8s3-5 5.5-5C19 3 20 4.2 20 5.5S19 8 16.5 8" /></svg></span>
+                          <span>礼物</span>
+                        </button>
+                      </div>
+                    ) : null}
+                    <div className="story-mini-phone-composer">
+                      <button className="story-mini-phone-plus-btn" type="button" onClick={() => setFloatingPlusOpen((value) => !value)} aria-label="更多功能"><PlusIcon width={14} /></button>
+                      <textarea
+                        rows={1}
+                        value={floatingChatDraft}
+                        onChange={(event) => setFloatingChatDraft(event.target.value)}
+                        onFocus={() => {
+                          setFloatingPlusOpen(false);
+                          window.requestAnimationFrame(() => {
+                            const node = miniPhoneScrollRef.current;
+                            if (node) node.scrollTop = node.scrollHeight;
+                          });
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" && !event.shiftKey) {
+                            event.preventDefault();
+                            void handleFloatingChatSend();
+                          }
+                        }}
+                        placeholder={independentFloatingShell ? "输入只写入本剧情…" : activeGroup && !floatingChatSession ? "若没有群聊建议先建一个群聊" : "发消息…"}
+                        disabled={floatingChatGenerating || Boolean(!independentFloatingShell && activeGroup && !floatingChatSession)}
+                      />
+                      <button type="button" onClick={() => { void handleFloatingChatSend(); }} disabled={!floatingChatDraft.trim() || floatingChatGenerating || Boolean(!independentFloatingShell && activeGroup && !floatingChatSession)} aria-label="发送消息">
+                        {floatingChatGenerating ? <span>···</span> : <PaperAirplaneIcon width={14} />}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </>
+            )}
+          </section>
+
+          {floatingRichKind ? (
+            <div className="story-mini-phone-modal-layer" onClick={(event) => event.stopPropagation()}>
+              {floatingRichKind === "voice" ? <VoiceRecordModal characterId={activeCharacterId} onClose={() => setFloatingRichKind(null)} onSend={(text, audioDataUrl) => { void handleFloatingRichSend("audio", { label: text }, `发送了一条语音：${text}`, audioDataUrl); }} /> : null}
+              {floatingRichKind === "image" ? <PhotoInputModal onClose={() => setFloatingRichKind(null)} onSend={(description, imageDataUrl) => { void handleFloatingRichSend("image", { label: description || "图片" }, `发送了一张图片${description ? `：${description}` : ""}`, imageDataUrl); }} /> : null}
+              {floatingRichKind === "transfer_target" ? <TransferTargetModal participants={activeGroupCharacters} onClose={() => setFloatingRichKind(null)} onSelect={(character) => { setFloatingTransferTargetId(character.id); setFloatingRichKind("transfer"); }} /> : null}
+              {floatingRichKind === "transfer" ? <RedPacketModal mode="transfer" onClose={() => { setFloatingRichKind(null); setFloatingTransferTargetId(""); }} onSend={(amount, label) => {
+                const target = activeGroupCharacters.find((character) => character.id === floatingTransferTargetId);
+                void handleFloatingRichSend("transfer", { amount, label, status: "pending", ...(target ? { recipientId: target.id, recipientName: target.name } : {}) }, `向${target?.name || currentCharacter?.name || "对方"}转账 ¥${amount.toFixed(2)}${label ? `（${label}）` : ""}`);
+              }} /> : null}
+              {floatingRichKind === "location" ? <LocationInputModal onClose={() => setFloatingRichKind(null)} onSend={(location) => { void handleFloatingRichSend("location", { label: location }, `分享了位置：${location}`); }} /> : null}
+              {floatingRichKind === "gift" ? <GiftPickerModal gifts={floatingGiftCandidates} isGroup={Boolean(activeGroup)} recipients={activeGroupCharacters} onClose={() => setFloatingRichKind(null)} onSend={(gift: ShoppingGiftCandidate, recipient) => {
+                void handleFloatingRichSend("gift", {
+                  label: gift.productName, giftName: gift.productName, shoppingGiftId: gift.id, giftOrderId: gift.orderId,
+                  giftItemId: gift.itemId, giftMerchantLabel: gift.merchantLabel, giftPriceLabel: gift.priceLabel,
+                  giftPreviewIcon: gift.previewIcon, giftTone: gift.tone, giftDeliveredAt: gift.deliveredAt,
+                  giftSentAt: new Date().toISOString(), senderName: userIdentity?.name || "用户",
+                  ...(recipient ? { recipientId: recipient.id, recipientName: recipient.name } : {}),
+                }, `向${recipient?.name || currentCharacter?.name || "对方"}送出礼物：${gift.productName}`);
+              }} /> : null}
             </div>
+          ) : null}
+          </>
+          )}
+          </StoryFloatingPhoneWindow>
+        </div>
+      ) : null}
+
+      {instructionRetryTargetId ? (
+        <div className="story-dialog-backdrop" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setInstructionRetryTargetId(null);
+        }}>
+          <section className="story-dialog" role="dialog" aria-modal="true" aria-label="指令重试">
+            <header><strong>指令重试</strong><button type="button" onClick={() => setInstructionRetryTargetId(null)}><XMarkIcon width={16} /></button></header>
+            <p className="story-settings-note">写下希望下一段怎样改变。内容只作为本次重新生成的隐藏提示词，不会显示或保存为剧情消息。</p>
+            <textarea
+              className="story-css-box"
+              style={{ minHeight: 130 }}
+              autoFocus
+              value={instructionRetryDraft}
+              onChange={(event) => setInstructionRetryDraft(event.target.value)}
+              placeholder="例如：从旁观视角描写，减少心理独白，让三位角色平等参与"
+            />
+            <footer>
+              <button type="button" onClick={() => setInstructionRetryTargetId(null)}>取消</button>
+              <button
+                type="button"
+                className="story-settings-primary"
+                disabled={!instructionRetryDraft.trim()}
+                onClick={() => {
+                  const targetId = instructionRetryTargetId;
+                  const instruction = instructionRetryDraft.trim();
+                  setInstructionRetryTargetId(null);
+                  setInstructionRetryDraft("");
+                  void handleStoryRetry(targetId, instruction);
+                }}
+              >重新生成</button>
+            </footer>
           </section>
         </div>
       ) : null}
 
-      {/* CSS Style Modal */}
-      {cssModalOpen && (
-        <div style={{
-          position: "absolute", inset: 0, zIndex: 300,
-          background: "var(--c-story-bg-top, #fdfdfd)",
-          display: "flex", flexDirection: "column",
+      {quickStoryOpen ? (
+        <div className="story-dialog-backdrop story-quick-story-backdrop" onMouseDown={(event) => {
+          if (event.target === event.currentTarget && !quickStoryCreating) setQuickStoryOpen(false);
         }}>
-          <div style={{
-            display: "flex", justifyContent: "space-between", alignItems: "center",
-            padding: "52px 20px 14px",
-            borderBottom: "1px solid rgba(0,0,0,0.04)",
-          }}>
-            <span style={{ fontSize: "calc(13px*var(--app-text-scale,1))", letterSpacing: "0.08em", textTransform: "uppercase" as const, fontWeight: 500, color: "var(--c-story-sub, #94a3b8)" }}>
-              页面样式
-            </span>
-            <button className="story-top-btn" onClick={() => setCssModalOpen(false)}>
-              <XMarkIcon width={17} height={17} />
-            </button>
-          </div>
-          <div style={{ flex: 1, overflow: "auto", padding: "14px 20px 20px", display: "flex", flexDirection: "column", gap: 14 }}>
-            <div style={{ display: "flex", flexDirection: "column" }}>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(6, minmax(0, 1fr))", gap: 8 }}>
-                {STORY_THEMES.map(t => {
-                  const active = (uiPrefs.theme || "paper") === t.id;
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      aria-label={`切换到${t.name}主题`}
-                      aria-pressed={active}
-                      onClick={() => applySessionUpdates({ uiPrefs: { ...uiPrefs, theme: t.id } })}
-                      style={{
-                        minHeight: 54,
-                        borderRadius: 0,
-                        border: "none",
-                        boxShadow: "none",
-                        background: active ? "var(--c-story-panel-active, rgba(148,163,184,0.12))" : "var(--c-story-panel, rgba(255,255,255,0.5))",
-                        color: "var(--c-story-text, #3a3b3c)",
-                        display: "flex",
-                        flexDirection: "column",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        gap: 5,
-                        padding: "7px 4px",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <span style={{
-                        width: 22,
-                        height: 22,
-                        borderRadius: "50%",
-                        background: t.color,
-                        border: "none",
-                        boxShadow: active
-                          ? "inset 0 0 0 2px var(--c-story-bg-top, #fdfdfd), 0 0 0 2px var(--c-story-text, #3a3b3c)"
-                          : "none",
-                      }} />
-                      <span style={{ fontSize: "calc(11px*var(--app-text-scale,1))", color: "var(--c-story-sub, #94a3b8)", lineHeight: 1.1 }}>{t.name}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-            <textarea
-              className="story-css-box"
-              value={customCssDraft}
-              onChange={(event) => setCustomCssDraft(event.target.value)}
-              placeholder={`/* 这里写剧情模式的 session CSS */\n.story-bubble { border-radius: 30px; }\n.story-composer { backdrop-filter: blur(24px); }`}
-              style={{ flex: 1, minHeight: 280 }}
-            />
-            <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
-              <CSSSchemeBar target="story" currentCSS={customCssDraft} onLoad={setCustomCssDraft} btnStyle={{
-                border: "none",
-                borderRadius: 0,
-                boxShadow: "none",
-                background: "var(--c-story-btn-bg, rgba(255,255,255,0.5))",
-                color: "var(--c-story-text, #3a3b3c)",
-              }} modalVars={{
-                panel: "var(--c-story-drawer-top, #fdfdfd)",
-                border: "var(--c-story-drawer-border, rgba(0,0,0,0.06))",
-                text: "var(--c-story-text, #3a3b3c)",
-                textDim: "var(--c-story-sub, #94a3b8)",
-                input: "var(--c-story-css-box-bg, rgba(248,250,252,0.6))",
-                inputBorder: "var(--c-story-panel-border, rgba(0,0,0,0.06))",
-                accent: "var(--c-story-send-bg-active, #0f172a)",
-              }} />
-              <button
-                onClick={() => setCustomCssDraft(CSS_EXAMPLE)}
-                style={{
-                  flex: 1, padding: "12px 0", borderRadius: 0,
-                  border: "none", boxShadow: "none",
-                  background: "var(--c-story-btn-bg, rgba(255,255,255,0.5))", color: "var(--c-story-text, #3a3b3c)",
-                  fontSize: "calc(12px*var(--app-text-scale,1))", fontWeight: 500, cursor: "pointer",
-                }}
-              >
-                加载示例
-              </button>
-              <button
-                onClick={() => setCustomCssDraft("")}
-                style={{
-                  flex: 1, padding: "12px 0", borderRadius: 0,
-                  border: "none", boxShadow: "none",
-                  background: "var(--c-story-btn-bg, rgba(255,255,255,0.5))", color: "var(--c-story-text, #3a3b3c)",
-                  fontSize: "calc(12px*var(--app-text-scale,1))", fontWeight: 500, cursor: "pointer",
-                }}
-              >
-                清除
-              </button>
-              <button
-                onClick={() => { applySessionUpdates({ customCSS: customCssDraft }); setCssModalOpen(false); }}
-                style={{
-                  flex: 1, padding: "12px 0", borderRadius: 0, border: "none", boxShadow: "none",
-                  background: "var(--c-story-send-bg-active, #dbe3ea)", color: "var(--c-story-send-color-active, #475569)",
-                  fontSize: "calc(12px*var(--app-text-scale,1))", fontWeight: 500, cursor: "pointer",
-                }}
-              >
-                应用
-              </button>
-            </div>
-          </div>
+          <section className="story-dialog story-quick-story-dialog" role="dialog" aria-modal="true" aria-label="快捷进入新剧情">
+            <header><strong>快捷进入新剧情</strong><button type="button" disabled={quickStoryCreating} onClick={() => setQuickStoryOpen(false)}><XMarkIcon width={16} /></button></header>
+            <p className="story-quick-story-question">是否结束当前剧情，快捷进入新剧情？</p>
+            <p className="story-settings-note">普通新剧情默认接入主线及先前分线的短期记忆。按当前时间命名，可在目录中改名。</p>
+            <label className="story-settings-toggle-row">
+              <span><strong>独立剧情分线</strong></span>
+              <input type="checkbox" checked={quickStoryIndependent} disabled={quickStoryCreating} onChange={(event) => setQuickStoryIndependent(event.target.checked)} />
+            </label>
+            {quickStoryIndependent&&<label className="story-settings-toggle-row"><span><strong>开场接入角色最近记忆</strong><small>只读取开场时的最近记忆，本次独立剧情不自动写回角色记忆</small></span><input type="checkbox" checked={quickStoryOpeningMemory} disabled={quickStoryCreating} onChange={event=>setQuickStoryOpeningMemory(event.target.checked)}/></label>}
+            {quickStoryError&&<p className="story-settings-note" role="alert">{quickStoryError}</p>}
+            <footer><button type="button" disabled={quickStoryCreating} onClick={() => setQuickStoryOpen(false)}>取消</button><button type="button" className="story-settings-primary" disabled={quickStoryCreating} onClick={()=>void handleQuickStoryCreate()}>{quickStoryCreating?"正在保存…":"结束并新建"}</button></footer>
+          </section>
         </div>
-      )}
+      ) : null}
+
+      {cssModalOpen && <StoryAppearanceEditor key={currentSession.id} sessionId={currentSession.id}
+        initialPrefs={uiPrefs} initialCSS={currentSession.customCSS || ""}
+        customFont={customFontSource ? '"StoryCustomFont", "Noto Serif SC", "Songti SC", serif' : undefined}
+        userName={userIdentity?.name?.trim() || "我"} characterName={storyDisplayName}
+        userAvatar={userIdentity?.avatarUrl || undefined} characterAvatar={storyAvatar || undefined}
+        onSettingsChange={patch => applySessionUpdates({ uiPrefs: patch })}
+        onCSSChange={css => applySessionUpdates({ customCSS: css })}
+        onApplyAppearance={appearance => applySessionUpdates({ uiPrefs: { appearance } })}
+        onClose={() => setCssModalOpen(false)}
+      />}
     </div>
   );
 }

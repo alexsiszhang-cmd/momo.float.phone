@@ -5,15 +5,21 @@ import {
     initChatDb,
     dbPutMessage, dbDeleteMessage, dbDeleteMessagesBySession, dbDeleteMessagesByIds,
     dbPutMessages, dbPutSessions, dbPutContacts, dbDeleteSession,
-    dbReplaceContacts, dbReplaceSessions,
+    dbReplaceContacts, dbReplaceSessions, dbBulkPutMessages,
 } from "./chat-db";
 import { resolveUserIdentity } from "./settings-storage";
-import { loadCharacters, saveCharacters } from "./character-storage";
+import { loadCharacters, saveRecommendedChatAvatar } from "./character-storage";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { emitChatPluginEvent, runChatPluginTransformSync } from "./chat-plugin-hooks";
 import { parseAIResponse } from "./rich-message-parser";
 import { extractTextToolDirectiveText } from "./text-tool-protocol";
-import { findUserAvatarChangeIntent, inferAvatarDecisionFromReply } from "./chat-avatar-intent";
+import { findUserAvatarChangeIntent, inferAvatarDecisionFromReply, isUserAvatarImage } from "./chat-avatar-intent";
+import { getChatImageFromIndexedDB } from "./chat-asset-storage";
+import { isMediaStoreRef, loadMediaBlob } from "./media-cache-storage";
+import { fileToUserAvatarDataUrl } from "./user-avatar-image";
+import { loadChatScope, resolveChatAccountUserIdentity } from "./chat-scope-storage";
+import type { Character } from "./character-types";
+import type { ChineseThinkingPromptLength } from "./chinese-thinking-prompt";
 
 export const DEFAULT_VISION_IMAGE_PROMPT_LIMIT = 1;
 export const MAX_VISION_IMAGE_PROMPT_LIMIT = 20;
@@ -37,19 +43,36 @@ export type ChatContact = {
 export type ChatSession = {
     id: string;
     contactId: string;
+    /** 独立聊天小号作用域；缺省表示主号。 */
+    chatAccountId?: string;
+    userNickname?: string;
     lastMessageId?: string;
     lastMessagePreview?: string;
     unreadCount: number;
     updatedAt: string; // ISO date
     isPinned: boolean;
+    /** 允许该私聊角色在强烈希望见面时自主创建并进入线下剧情分线。默认关闭。 */
+    allowForcedOfflineStory?: boolean;
+    storyAutomation?: Partial<import("./chat-automation").StoryAutomation>;
     backgroundImage?: string; // Add support for custom background
     /** 仅当前私聊里展示的用户头像；不修改用户身份、主页或其他会话 */
     userAvatarOverride?: string;
+    /** 仅当前私聊里展示的角色头像；不修改角色资料、剧情、动态或其他会话 */
+    characterAvatarOverride?: string;
     /** 用户更换当前会话头像后是否通知角色。未设置时默认开启 */
     notifyCharacterOnUserAvatarChange?: boolean;
+    /** 角色给用户设置的私聊备注；会显示在“查手机”的真实私聊列表中。 */
+    characterRemarkForUser?: string;
+    /** 角色给用户备注的最后更新时间。 */
+    characterRemarkForUserUpdatedAt?: string;
+    /** 用户修改“给TA备注”后是否立即通知角色并触发回应；默认关闭。 */
+    notifyCharacterOnAliasChange?: boolean;
     autoReplied?: boolean; // Whether the initial greeting auto-reply has been triggered
     alias?: string;
+    reversePhoneRemarkOperations?: string[];
     videoBackground?: string;
+    /** 视频通话的可见动作描述，按会话保存。未设置时关闭。 */
+    videoCallActions?: boolean;
     voiceBackground?: string;
     isBlacklisted?: boolean;
     customCSS?: string;
@@ -66,13 +89,28 @@ export type ChatSession = {
     visionImagePromptLimitUsesGlobal?: boolean;
     /** 流式生成（线上）：开启后该会话的线上 AI 回复边生成边显示（默认关，保持原整段请求行为） */
     streamOnline?: boolean;
+    /** 线上聊天附加中文角色独白提示词，使用现有思考展示区；默认关闭。 */
+    chineseThinkingPromptEnabled?: boolean;
+    /** 展示用中文独白的目标字数；未设置时约 100 字。 */
+    chineseThinkingPromptLength?: ChineseThinkingPromptLength;
     /** 流式生成（线下）：开启后该会话的线下 AI 回复边生成边显示（默认关，保持原整段请求行为） */
     streamOffline?: boolean;
+    /** 聊天界面风格：classic=经典普通，imessage=苹果拟态 */
+    chatUiStyle?: "classic" | "imessage";
+    /** 美化预设：classic=经典实色，glass=拟态半透玻璃 */
+    beautyPreset?: "classic" | "glass";
+    /** 兼容旧版开关 */
+    glassBubblesEnabled?: boolean;
     /**
      * 线下摘要自动补提：模型没写 <summary> 时再发一次小请求让它补。默认开；
      * 关掉就只调一次 API，那一轮没摘要（不进短期记忆的事件流）。按次计费的接口想省一半调用时关它。
      */
     offlineSummaryRetry?: boolean;
+    /**
+     * 角色专属提示音（私聊聊天信息里设置）。按种类覆盖全局聊天信息里的同名配置：
+     * 会话里显式设置的字段优先，其余（音频来源、子开关等）继承全局；群聊暂无设置入口。
+     */
+    sounds?: ChatSoundsConfig;
     // Group chat fields
     isGroup?: boolean;
     groupName?: string;
@@ -86,7 +124,7 @@ export type ChatSession = {
     isSpectator?: boolean; // 围观群：用户不在群内，只能生成/线下
 };
 
-export type ChatMessageStatus = "sending" | "sent" | "read" | "failed";
+export type ChatMessageStatus = "sending" | "sent" | "read" | "failed" | "rejected";
 export type ChatMessageRole = "user" | "assistant" | "system" | "tool";
 
 export type StateValue = { name: string; value: number };
@@ -107,14 +145,17 @@ export type ChatMessage = {
     toolExecutionId?: string; // Links visible tool attachments to their persisted tool result
     editableResponseText?: string; // Processed text shown in the reply editor
     isRetracted?: boolean;
+    listeningContext?: import("./music-listening").MusicListeningContext;
     mediaType?: "image" | "audio" | "video"
         | "red_packet" | "transfer" | "location"
         | "poke" | "sticker" | "quote" | "dice"
         | "voice_call" | "video_call"
+        | "meeting_invite"
         | "accept_red_packet" | "decline_red_packet" | "accept_transfer" | "decline_transfer"
         | "payment_request" | "accept_payment_request" | "decline_payment_request"
-        | "music" | "music_share" | "music_notify" | "music_not_found"
+        | "listening_invite" | "music" | "music_share" | "music_notify" | "music_not_found"
         | "xiaohongshu_note_share"
+        | "moment_share"
         | "gift"
         | "contact_card"
         | "app_card"
@@ -130,11 +171,16 @@ export type ChatMessage = {
     origin?: "chat" | "reading_discuss" | "custom_app" | "custom_app_background" | "story_floating_phone";
     mediaUrl?: string;
     mediaData?: {
+        reversePhoneOperationId?: string;
+        characterPhoneOperationId?: string;
+        personalNoteReactionId?: string;
+        reversePhoneActorId?: string;
         amount?: number;          // 红包/转账金额
         count?: number;           // 红包个数
         label?: string;           // 红包留言/转账备注/照片描述/位置名/表情名
         status?: "pending" | "opened" | "received" | "declined" | "paid" | "canceled";  // 红包/转账/代付状态
         quoteMessageId?: string;  // 引用消息 ID
+        momentsCoverAttempted?: boolean;
         quotePreview?: string;    // 引用消息预览文本
         quoteRole?: ChatMessageRole; // 引用消息的 role
         stickerUrl?: string;      // 表情包图片路径
@@ -192,7 +238,17 @@ export type ChatMessage = {
         adminActorName?: string;  // 群管理操作执行人显示名
         adminTargetName?: string; // 群管理操作目标显示名
         adminMuteMinutes?: number;// 禁言时长（分钟）
+        blacklistEvent?: "block" | "unblock"; // 仿真拉黑系统事件类型（私聊：用户拉黑/解除拉黑角色）
+        blacklistCharacterName?: string; // 拉黑事件发生时的角色名（用于事件详情与上下文）
+        blacklistUserName?: string;      // 拉黑事件发生时的用户名（用于事件详情与上下文）
+        musicCoverUrl?: string;
         musicTitle?: string;      // 音乐标题
+        listeningInvite?: { roomId: string; initiator: "user" | "character"; response?: "accepted" | "declined"; title?: string; artist?: string; coverUrl?: string };
+        listeningContext?: import("./music-listening").MusicListeningContext;
+        lyricMode?: "share" | "quote";
+        tapback?: string;
+        tapbackBy?: "user" | "assistant";
+        tapbacks?: import("./chat-tapback").GroupTapback[];
         musicArtist?: string;     // 音乐歌手
         xiaohongshuAuthor?: string;       // 小红书分享作者
         xiaohongshuTitle?: string;        // 小红书分享标题
@@ -203,6 +259,7 @@ export type ChatMessage = {
         xiaohongshuImageAssetId?: string;
         xiaohongshuCoverIcon?: string;
         xiaohongshuTone?: string;
+        momentShare?: import("./chat-share").MomentShareSnapshot;
         callDuration?: string;    // 通话时长（如 05:23）
         voiceDuration?: number;   // 语音条时长（秒）
         synthesizedFromText?: string; // 语音条当前音频对应的合成文本
@@ -210,10 +267,24 @@ export type ChatMessage = {
         memoryReason?: string;    // 记忆写入原因
         memoryImportance?: number;// 记忆写入重要性
         memoryRequestStatus?: "pending" | "approved" | "ignored";
+        /** 角色发起的线下见面邀请。 */
+        meetingInviteStatus?: "pending" | "accepted" | "declined";
+        meetingInviteCharacterId?: string;
+        meetingInviteCharacterName?: string;
+        /** 角色本轮输出的邀请卡片原始字段，交给自定义 HTML 灵活渲染。 */
+        meetingInviteRaw?: string;
+        meetingInviteTitle?: string;
+        meetingInviteDescription?: string;
+        meetingInviteAcceptResponse?: string;
+        meetingInviteDeclineResponse?: string;
+        meetingInviteResolvedAt?: string;
+        meetingInviteStorySessionId?: string;
         fileType?: "audio" | "image" | "video" | "file";
         fileName?: string;
         fileDuration?: number;
         useReferenceImage?: boolean; // AI photo tag: whether to send the character reference image to the generator
+        /** Permission to use the bound user's face reference when the model-authored description says the user appears. */
+        useUserReferenceImage?: boolean;
         imageGenerationMediaRef?: string;
         imageGenerationPrompt?: string;
         imageGenerationUsedReference?: boolean;
@@ -240,6 +311,10 @@ export type ChatMessage = {
         appHistoryRole?: ChatMessageRole;
         avatarRecommendationForCharacterId?: string;
         avatarRecommendationStatus?: "pending" | "accepted" | "declined";
+        /** 内部系统事件只在聊天流里显示一条小横条，不展示完整系统指令卡片。 */
+        compactSystemInstruction?: boolean;
+        /** 该内部系统事件需要作为私聊短期事件进入统一记忆时间线。 */
+        shortTermMemoryEvent?: boolean;
     };
     isTyping?: boolean; // temporary flag for UI rendering
     statusPanel?: string; // AI display-only status content from [状态栏] tags
@@ -269,7 +344,52 @@ export type ChatMessage = {
     senderName?: string; // cached display name to avoid repeated lookups
 };
 
+export type MeetingInviteCardConfig = {
+    mode: "native" | "custom";
+    /** 附加到私聊提示词中的邀请输出约定；固定控制标记仍由系统兜底。 */
+    contract: string;
+    /** 沙盒中运行的 HTML/CSS/JS；可用 window.STATUS_RAW / {{RAW}} 读取卡片数据。 */
+    renderHtml: string;
+    previewRaw: string;
+};
+
+export const DEFAULT_MEETING_INVITE_CONTRACT = [
+    "当你确实希望与用户线下见面时，才输出一张邀请卡片；不要机械邀请，不要频繁邀请，每轮最多一次。",
+    "卡片内容必须结合当前语境与人设填写，按下面格式逐行输出：",
+    "邀请人=<你的名字>",
+    "标题=<你给用户的邀请标题>",
+    "说明=<本次见面的具体说明>",
+    "同意反应=<用户同意后你会说的话>",
+    "拒绝反应=<用户拒绝后你会说的话>",
+].join("\n");
+
+export const DEFAULT_MEETING_INVITE_PREVIEW = "邀请人=江来汛\n标题=江来汛给你递来了一张心动邀请函💌\n说明=就在楼下车里，暖气打好了，想抱抱你、亲亲你，顺便带你吃宵夜\n同意反应=算你有良心！赶紧套好外套下楼，副驾驶已经给你留好了，抱不到五分钟谁也别想走！\n拒绝反应=宝宝你耍我呢……小狗真要在车里冻死了，你真忍心看我一个人在这受冻啊？\n状态=pending";
+
+export const DEFAULT_MEETING_INVITE_RENDER = `<style>
+*{box-sizing:border-box}body{margin:0;background:transparent;color:#47382d;font:13px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}.card{padding:16px;border-radius:16px;background:linear-gradient(145deg,#fffaf2,#fff);border:1px solid rgba(160,120,76,.18);box-shadow:0 8px 24px rgba(82,58,34,.10)}.eyebrow{font-size:10px;letter-spacing:.16em;opacity:.56;margin-bottom:8px}.title{display:block;font-size:15px;line-height:1.45}.desc{margin:7px 0 14px;font-size:12px;opacity:.65}.actions{display:grid;grid-template-columns:1fr 1fr;gap:8px}.actions button{border-radius:10px;padding:9px 8px;font:inherit}.decline{border:1px solid rgba(71,56,45,.16);background:rgba(255,255,255,.72);color:inherit}.accept{border:0;background:#4b4038;color:#fff}.result{font-size:12px;opacity:.72}
+</style>
+<section class="card"><div class="eyebrow">OFFLINE INVITATION</div><strong id="title" class="title"></strong><p id="desc" class="desc"></p><div id="actions" class="actions"><button class="decline" data-meeting-action="decline">不同意（不要见面）</button><button class="accept" data-meeting-action="accept">同意</button></div><div id="result" class="result" hidden></div></section>
+<script>
+const data={};for(const line of (window.STATUS_RAW||'').split(/\\n+/)){const i=line.indexOf('=');if(i>0)data[line.slice(0,i).trim()]=line.slice(i+1).trim()}
+document.getElementById('title').textContent=data['标题']||((data['邀请人']||'他')+'想邀请你见面，是否同意？');document.getElementById('desc').textContent=data['说明']||'';const status=data['状态']||'pending';if(status!=='pending'){document.getElementById('actions').hidden=true;const result=document.getElementById('result');result.hidden=false;result.textContent=status==='accepted'?(data['同意反应']||'已同意，正在进入见面剧情'):(data['拒绝反应']||'已选择不见面')}
+</script>`;
+
+export function resolveMeetingInviteCardConfig(settings?: ChatAppSettings): MeetingInviteCardConfig {
+    const raw = settings?.meetingInviteCard;
+    return {
+        mode: raw?.mode === "custom" ? "custom" : "native",
+        contract: typeof raw?.contract === "string" ? raw.contract : DEFAULT_MEETING_INVITE_CONTRACT,
+        renderHtml: typeof raw?.renderHtml === "string" ? raw.renderHtml : DEFAULT_MEETING_INVITE_RENDER,
+        previewRaw: typeof raw?.previewRaw === "string" ? raw.previewRaw : DEFAULT_MEETING_INVITE_PREVIEW,
+    };
+}
+
 export type ChatAppSettings = {
+    /** Both default to on for existing and newly created profiles. */
+    stickerSuggestionsEnabled?: boolean;
+    chatScreenEffectsEnabled?: boolean;
+    /** Coalesce streaming previews more aggressively on slower devices. */
+    lightweightStreaming?: boolean;
     globalAppBackground?: string; // base64 or URL
     /** 私聊内“我的头像”默认值；单独会话头像优先 */
     globalChatUserAvatar?: string;
@@ -277,8 +397,12 @@ export type ChatAppSettings = {
     globalChatBackgroundImage?: string;
     /** 聊天室 CSS 默认值；单独会话 CSS 优先，主页外观 CSS 优先级最低 */
     globalChatCustomCSS?: string;
+    /** 全局私聊的邀请见面卡片输出契约与沙盒渲染。 */
+    meetingInviteCard?: MeetingInviteCardConfig;
     /** 私聊默认传入的最近图片数量；单独会话设置优先 */
     globalVisionImagePromptLimit?: number;
+    globalChineseThinkingPromptEnabled?: boolean;
+    globalChineseThinkingPromptLength?: ChineseThinkingPromptLength;
     timeAware?: boolean; // When true, inject timestamps into prompt so AI knows message timing (default: true)
     promptViewerEnabled?: boolean; // When true, show the floating prompt viewer entry
     quickActionEnabled?: boolean; // When true, show the floating quick action entry
@@ -286,7 +410,69 @@ export type ChatAppSettings = {
     enterToSendEnabled?: boolean; // When true, Enter sends chat input and Shift+Enter inserts a newline
     callVibrationEnabled?: boolean; // 语音/视频来电等待接听时循环振动（默认开；iOS 网页不支持振动则无效果）
     maxToolRounds?: number; // 单条消息的工具循环轮数上限（默认 5；每轮=一次模型请求，轮内调用条数不限）
+    /** 全局聊天提示音配置（新消息/发送消息/来电/致电/挂断），在“全局聊天信息”里设置 */
+    globalChatSounds?: ChatSoundsConfig;
+    roleplayDiscussionEnabled?: boolean;
+    combinedFloatingTools?: boolean;
+    floatingDockEnabled?: boolean; // 悬浮球贴边半隐藏收拢模式（默认关）
+    /** 用剧情 APP 取代聊天输入栏原“线下模式”入口。 */
+    storyAsOfflineMode?: boolean;
+    storyAutomation?: Partial<import("./chat-automation").StoryAutomation>;
+    /** 全局聊天界面风格：classic=经典普通，imessage=苹果拟态 */
+    globalChatUiStyle?: "classic" | "imessage";
+    /** 全局美化预设：classic=经典实色，glass=拟态半透玻璃 */
+    globalBeautyPreset?: "classic" | "glass";
 };
+
+// ── 聊天提示音配置 ────────────────────────────────────────────────
+
+export type ChatSoundKind = "newMessage" | "sendMessage" | "incomingCall" | "outgoingCall" | "hangup";
+
+export type ChatSoundConfig = {
+    /** 是否开启该提示音 */
+    enabled?: boolean;
+    /** 音频来源："file"=用户上传的音频文件（IndexedDB 资产 id）；"url"=音频 URL */
+    sourceType?: "file" | "url";
+    /** sourceType="file" 时为资产 id；sourceType="url" 时为音频地址 */
+    value?: string;
+    /** （仅新消息音效）开启后当前正打开该聊天时，角色新消息不播放音效 */
+    muteActiveChat?: boolean;
+    /** （仅新消息音效）开启后同一角色连续多条消息只播一次音效 */
+    notifyOncePerBurst?: boolean;
+};
+
+export type ChatSoundsConfig = {
+    newMessage?: ChatSoundConfig;
+    sendMessage?: ChatSoundConfig;
+    incomingCall?: ChatSoundConfig;
+    outgoingCall?: ChatSoundConfig;
+    hangup?: ChatSoundConfig;
+};
+
+/**
+ * 提示音配置解析：私聊角色专属（单独会话 sounds）＞ 全局聊天信息（globalChatSounds）。
+ * 会话里显式设置的字段（开关 / 音频来源 / 子开关）覆盖全局，其余字段继承全局；
+ * “专属开启但没配音频”时沿用全局音频，“专属关闭”则该角色不播这个音。
+ */
+export function resolveChatSoundConfig(
+    kind: ChatSoundKind,
+    session: Pick<ChatSession, "sounds"> | null | undefined,
+): ChatSoundConfig {
+    const merged: ChatSoundConfig = { ...(loadChatAppSettings().globalChatSounds?.[kind] ?? {}) };
+    const own = session?.sounds?.[kind];
+    if (own) {
+        // 只覆盖会话里显式设置的字段；undefined（如“清除音频”后的残留键）不参与覆盖
+        for (const [key, value] of Object.entries(own)) {
+            if (value !== undefined) (merged as Record<string, unknown>)[key] = value;
+        }
+    }
+    return merged;
+}
+
+/** 按 id 从会话缓存取会话（提示音等同步读取路径用；找不到时返回 null）。 */
+export function findChatSessionById(sessionId: string): ChatSession | null {
+    return _sessionsCache.find(s => s.id === sessionId) ?? null;
+}
 
 /** 单条消息工具循环轮数上限（默认 5，夹在 1–20 之间） */
 export function getMaxToolRounds(): number {
@@ -304,12 +490,24 @@ export function resolveVisionImagePromptLimit(session: Pick<ChatSession, "vision
     return normalizeVisionImagePromptLimit(globalValue ?? session?.visionImagePromptLimit);
 }
 
-/** 聊天内用户头像：单独会话 > 全局聊天信息 > 用户资料头像，私聊与群聊通用。 */
+/**
+ * 聊天内用户头像：当前私聊专用头像 > 全局聊天头像 > 用户资料头像。
+ * 私聊专用头像不会进入群聊、朋友圈或其他 APP。
+ */
 export function resolveChatUserAvatar(
     session: Pick<ChatSession, "userAvatarOverride" | "isGroup"> | null | undefined,
     identityAvatar?: string | null,
 ): string {
-    return session?.userAvatarOverride || loadChatAppSettings().globalChatUserAvatar || identityAvatar || "";
+    const privateChatAvatar = session?.isGroup ? "" : session?.userAvatarOverride;
+    return privateChatAvatar || loadChatAppSettings().globalChatUserAvatar || identityAvatar || "";
+}
+
+/** 聊天 APP 内角色头像：专用聊天头像 > 角色卡头像；其他 APP 仍直接读取角色卡头像。 */
+export function resolveChatCharacterAvatar(
+    character: Pick<Character, "avatar" | "chatAvatar" | "chatAvatarEnabled"> | null | undefined,
+): string {
+    if (character?.chatAvatarEnabled && character.chatAvatar) return character.chatAvatar;
+    return character?.avatar || "";
 }
 
 /** 聊天背景：单独会话 > 全局聊天信息，私聊与群聊通用。 */
@@ -328,6 +526,7 @@ export const CHAT_APP_SETTINGS_UPDATED_EVENT = "chat-app-settings-updated";
 export const CHAT_MESSAGE_PUSHED_EVENT = "chat-message-pushed";
 export const CHAT_MESSAGES_DELETED_EVENT = "chat-messages-deleted";
 export const CHAT_REQUEST_REPLY_EVENT = "chat-request-reply";
+export const CHAT_AVATAR_RECOMMENDATION_RESOLVED_EVENT = "chat-avatar-recommendation-resolved";
 /** 长按编辑整批回复后重建消息：携带新消息与编辑后的原文，供云同步回写。 */
 export const CHAT_RESPONSE_BATCH_REPLACED_EVENT = "chat-response-batch-replaced";
 
@@ -336,6 +535,11 @@ let _activeChatSessionId: string | null = null;
 /** 告诉共享消息层当前真正显示在前台的聊天室，供未读计数统一判断。 */
 export function setActiveChatSessionId(sessionId: string | null): void {
     _activeChatSessionId = sessionId;
+}
+
+/** 当前显示在前台的聊天室 id（没有打开任何聊天室时为 null）。 */
+export function getActiveChatSessionId(): string | null {
+    return _activeChatSessionId;
 }
 
 export function markChatSessionRead(sessionId: string): void {
@@ -348,59 +552,68 @@ export function markChatSessionRead(sessionId: string): void {
     }
 }
 
-const AVATAR_ACCEPT_RE = /[\[【]\s*接受头像推荐\s*[\]】]/;
-const AVATAR_DECLINE_RE = /[\[【]\s*拒绝头像推荐\s*[\]】]/;
+const applyingAvatarRecommendations = new Set<string>();
 
-function resolvePendingAvatarRecommendation(message: ChatMessage): void {
-    if (message.role !== "assistant" || !message.rawResponseText) return;
-
-    const session = _sessionsCache.find(item => item.id === message.sessionId);
-    if (!session || session.isGroup) return;
-    const legacyRecommendation = [..._messagesCache].reverse().find(item =>
-        item.sessionId === message.sessionId
-        && item.role === "user"
-        && item.mediaType === "image"
-        && item.mediaData?.avatarRecommendationForCharacterId === session.contactId
-        && item.mediaData?.avatarRecommendationStatus === "pending"
-        && Boolean(item.mediaUrl),
-    );
-    const recommendation = legacyRecommendation
-        || findUserAvatarChangeIntent(_messagesCache, message.sessionId, session.contactId)?.image;
-    if (!recommendation) return;
-
-    const explicitAccepted = AVATAR_ACCEPT_RE.test(message.rawResponseText);
-    const explicitDeclined = AVATAR_DECLINE_RE.test(message.rawResponseText);
-    const inferredDecision = !explicitAccepted && !explicitDeclined
-        ? inferAvatarDecisionFromReply(`${message.rawResponseText}\n${message.content}`)
-        : null;
-    const accepted = explicitAccepted || inferredDecision === "accepted";
-    const declined = explicitDeclined || inferredDecision === "declined";
-    if (!accepted && !declined) return;
-
-    recommendation.mediaData = {
-        ...recommendation.mediaData,
-        avatarRecommendationForCharacterId: session.contactId,
-        avatarRecommendationStatus: accepted ? "accepted" : "declined",
-    };
-    dbPutMessage(recommendation);
-
-    if (accepted && recommendation.mediaUrl) {
-        const characters = loadCharacters();
-        const index = characters.findIndex(character => character.id === session.contactId);
-        if (index >= 0) {
-            characters[index] = {
-                ...characters[index],
-                avatar: recommendation.mediaUrl,
-                updatedAt: new Date().toISOString(),
-            };
-            saveCharacters(characters);
-        }
+async function resolveAvatarImage(ref: string): Promise<string | null> {
+    if (isMediaStoreRef(ref)) {
+        const media = await loadMediaBlob(ref);
+        return media?.blob.size && media.mimeType.startsWith("image/")
+            ? fileToUserAvatarDataUrl(media.blob) : null;
     }
+    const image = ref.startsWith("asset://") ? await getChatImageFromIndexedDB(ref.slice(8)) : ref;
+    return image && /^(?:data:image\/|https?:\/\/)/i.test(image) ? image : null;
+}
 
-    if (typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("chat-avatar-recommendation-resolved", {
-            detail: { sessionId: message.sessionId, accepted },
-        }));
+async function resolvePendingAvatarRecommendation(message: ChatMessage): Promise<void> {
+    if (message.role !== "assistant" || !message.rawResponseText || message.status === "rejected") return;
+    const session = _sessionsCache.find(item => item.id === message.sessionId);
+    if (!session || session.isGroup || session.isBlacklisted) return;
+
+    const sessionMessages = loadChatMessages(message.sessionId);
+    const recommendation = findUserAvatarChangeIntent(sessionMessages, message.sessionId, session.contactId)?.image
+        ?? [...sessionMessages].reverse().find(item => isUserAvatarImage(item)
+            && item.mediaData?.avatarRecommendationForCharacterId === session.contactId
+            && item.mediaData?.avatarRecommendationStatus === "pending");
+    const sourceUrl = recommendation?.mediaUrl;
+    if (!recommendation || !sourceUrl || applyingAvatarRecommendations.has(recommendation.id)) return;
+
+    const decision = inferAvatarDecisionFromReply(message.rawResponseText);
+    if (!decision) return;
+
+    const report = (accepted: boolean, error?: string) => {
+        if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent(CHAT_AVATAR_RECOMMENDATION_RESOLVED_EVENT, {
+                detail: { sessionId: message.sessionId, accepted, error },
+            }));
+        }
+    };
+
+    applyingAvatarRecommendations.add(recommendation.id);
+    try {
+        if (decision === "accepted") {
+            const character = loadCharacters().find(item => item.id === session.contactId);
+            const avatar = character && await resolveAvatarImage(sourceUrl);
+            if (!character || !avatar) throw new Error("头像未更新，找不到原图，请重新发送。");
+            const latestSession = _sessionsCache.find(item => item.id === session.id);
+            const latestImage = _messagesCache.find(item => item.id === recommendation.id);
+            if (!latestSession || latestSession.isBlacklisted || !latestImage || latestImage.isRetracted || latestImage.mediaUrl !== sourceUrl) return;
+            if (!await saveRecommendedChatAvatar(character, avatar)) {
+                throw new Error("头像未更新，头像设置已经变化。");
+            }
+        }
+        const latestImage = _messagesCache.find(item => item.id === recommendation.id);
+        if (latestImage) {
+            updateMessageMediaData(latestImage.id, {
+                ...latestImage.mediaData,
+                avatarRecommendationForCharacterId: session.contactId,
+                avatarRecommendationStatus: decision,
+            });
+        }
+        report(decision === "accepted");
+    } catch (error) {
+        report(false, error instanceof Error ? error.message : "头像保存失败，请重试。");
+    } finally {
+        applyingAvatarRecommendations.delete(recommendation.id);
     }
 }
 
@@ -414,7 +627,9 @@ const MEDIA_PREVIEW_MAP: Record<string, string> = {
     payment_request: "[代付请求]",
     music: "[音乐]",
     music_share: "[音乐分享]",
+    listening_invite: "[一起听邀请]",
     xiaohongshu_note_share: "[小红书分享]",
+    moment_share: "[朋友圈分享]",
     app_card: "[应用卡片]",
     tool_notice: "[执行动作]",
     system_instruction: "[系统指令]",
@@ -427,6 +642,24 @@ export function isReadingDiscussMessage(msg: Pick<ChatMessage, "origin" | "media
 
 export function isSystemInstructionMessage(msg: Pick<ChatMessage, "role" | "mediaType">): boolean {
     return msg.role === "system" && msg.mediaType === "system_instruction";
+}
+
+const HIDDEN_SYSTEM_INSTRUCTION_RE = /<hidden-system>([\s\S]*?)<\/hidden-system>/gi;
+
+/** 系统事件在聊天界面中可见的小横条文案；隐藏标签中的提示词绝不渲染。 */
+export function getSystemInstructionDisplayContent(content: string): string {
+    return content.replace(HIDDEN_SYSTEM_INSTRUCTION_RE, "").replace(/\n{2,}/g, "\n").trim();
+}
+
+/** 取出供角色与短期记忆读取的详细内容；有隐藏标签时不重复带上外层展示文案。 */
+export function getSystemInstructionPromptContent(content: string): string {
+    const hidden: string[] = [];
+    content.replace(HIDDEN_SYSTEM_INSTRUCTION_RE, (_full, body: string) => {
+        const normalized = body.trim();
+        if (normalized) hidden.push(normalized);
+        return "";
+    });
+    return hidden.length > 0 ? hidden.join("\n") : content.trim();
 }
 
 export function getChatMessagePreview(msg: ChatMessage): string {
@@ -448,7 +681,8 @@ export function getChatMessagePreview(msg: ChatMessage): string {
         return "[记忆写入申请]";
     }
     if (isSystemInstructionMessage(msg)) {
-        const content = msg.content.trim();
+        const content = getSystemInstructionDisplayContent(msg.content);
+        if (msg.mediaData?.compactSystemInstruction) return content;
         return content ? `[系统指令] ${content}` : "[系统指令]";
     }
 
@@ -585,20 +819,112 @@ export function compareChatMessages(a: ChatMessage, b: ChatMessage): number {
     return a.id.localeCompare(b.id);
 }
 
-function getSortedSessionMessages(sessionId: string): ChatMessage[] {
-    return _loadAllMessages()
-        .filter(m => m.sessionId === sessionId)
-        .sort(compareChatMessages);
+let indexedMessages: ChatMessage[] | undefined;
+let indexedMessageCount = -1;
+const messagePositionsBySession = new Map<string, number[]>();
+
+// Keep one index for both history and list previews. Edits replace objects in
+// place, so cache positions, never a stale copy of the message.
+const previewPositions = new Map<string, number>();
+const needsSessionSort = new Set<string>();
+// Preserve insertion order for the legacy comparator (mixed order/timestamp).
+// Cache positions only, so content edits are immediately visible.
+const sortedPositions = new Map<string, number[]>();
+function indexMessage(message: ChatMessage, index: number) {
+    let positions = messagePositionsBySession.get(message.sessionId);
+    if (!positions) messagePositionsBySession.set(message.sessionId, positions = []);
+    // Only skip sorting for strictly increasing stable orders. Imported or legacy
+    // histories keep the original timestamp / id tie breakers.
+    const order = getStableMessageOrder(message);
+    if (order === null || (positions.length && (_messagesCache[positions[positions.length - 1]].order ?? Infinity) >= order)) {
+        needsSessionSort.add(message.sessionId);
+    }
+    sortedPositions.delete(message.sessionId);
+    positions.push(index);
+    if (!isSessionPreviewCandidate(message)) return;
+    const previous = previewPositions.get(message.sessionId);
+    if (previous === undefined || compareChatMessages(_messagesCache[previous], message) < 0) {
+        previewPositions.set(message.sessionId, index);
+    }
+}
+
+function ensureMessageIndex() {
+    if (indexedMessages === _messagesCache && indexedMessageCount === _messagesCache.length) return;
+    messagePositionsBySession.clear();
+    previewPositions.clear();
+    needsSessionSort.clear();
+    sortedPositions.clear();
+    _messagesCache.forEach(indexMessage);
+    indexedMessages = _messagesCache;
+    indexedMessageCount = _messagesCache.length;
+}
+
+function appendCachedMessage(message: ChatMessage) {
+    const index = _messagesCache.push(message) - 1;
+    if (indexedMessages === _messagesCache && indexedMessageCount === index) {
+        indexMessage(message, index);
+        indexedMessageCount++;
+    }
+}
+
+function replaceCachedMessage(index: number, message: ChatMessage) {
+    const previous = _messagesCache[index];
+    _messagesCache[index] = message;
+    if (indexedMessages !== _messagesCache || indexedMessageCount !== _messagesCache.length) return;
+    if (previous.id !== message.id || previous.sessionId !== message.sessionId || previous.order !== message.order || previous.createdAt !== message.createdAt) {
+        indexedMessages = undefined;
+        return;
+    }
+    // Only changes to preview eligibility can move the last visible message.
+    if (isSessionPreviewCandidate(previous) === isSessionPreviewCandidate(message)) return;
+    let last: number | undefined;
+    for (const pos of messagePositionsBySession.get(message.sessionId) ?? []) {
+        const item = _messagesCache[pos];
+        if (isSessionPreviewCandidate(item) && (last === undefined || compareChatMessages(_messagesCache[last], item) < 0)) last = pos;
+    }
+    if (last === undefined) previewPositions.delete(message.sessionId);
+    else previewPositions.set(message.sessionId, last);
+}
+
+function getSortedSessionMessages(sessionId: string, limit?: number): ChatMessage[] {
+    ensureMessageIndex();
+    let positions = messagePositionsBySession.get(sessionId) ?? [];
+    if (needsSessionSort.has(sessionId)) {
+        let sorted = sortedPositions.get(sessionId);
+        if (!sorted) {
+            sorted = positions.slice().sort((a,b) => compareChatMessages(_messagesCache[a], _messagesCache[b]));
+            sortedPositions.set(sessionId, sorted);
+        }
+        positions = sorted;
+    }
+    const page = limit && limit < positions.length ? positions.slice(-limit) : positions;
+    return page.map(index => _messagesCache[index]);
 }
 
 function getNextMessageOrder(sessionId: string): number {
+    const cached = _nextMessageOrderCache.get(sessionId);
+    if (cached !== undefined) {
+        _nextMessageOrderCache.set(sessionId, cached + 1);
+        return cached;
+    }
     let maxOrder = -1;
     for (const msg of _messagesCache) {
         if (msg.sessionId !== sessionId) continue;
         const order = getStableMessageOrder(msg);
         if (order !== null && order > maxOrder) maxOrder = order;
     }
-    return maxOrder + 1;
+    const next = maxOrder + 1;
+    _nextMessageOrderCache.set(sessionId, next + 1);
+    return next;
+}
+
+function rememberMessageOrder(message: ChatMessage): void {
+    const order = getStableMessageOrder(message);
+    if (order === null) return;
+    const next = order + 1;
+    if ((_nextMessageOrderCache.get(message.sessionId) ?? 0) < next) {
+        _nextMessageOrderCache.set(message.sessionId, next);
+    }
 }
 
 function reindexSessionMessageOrders(sessionId: string): void {
@@ -610,6 +936,7 @@ function reindexSessionMessageOrders(sessionId: string): void {
         changed.set(msg.id, { ...msg, order: index });
     });
 
+    _nextMessageOrderCache.set(sessionId, ordered.length);
     if (changed.size === 0) return;
     _messagesCache = _messagesCache.map(msg => changed.get(msg.id) || msg);
     dbPutMessages([...changed.values()]);
@@ -629,6 +956,7 @@ export function reindexSessionMessageOrdersByTime(sessionId: string): void {
         if (msg.order === index) return;
         changed.set(msg.id, { ...msg, order: index });
     });
+    _nextMessageOrderCache.set(sessionId, ordered.length);
 
     if (changed.size > 0) {
         _messagesCache = _messagesCache.map(msg => changed.get(msg.id) || msg);
@@ -647,13 +975,9 @@ export function reindexSessionMessageOrdersByTime(sessionId: string): void {
 }
 
 export function getLastVisibleSessionMessage(sessionId: string): ChatMessage | null {
-    const messages = getSortedSessionMessages(sessionId);
-    for (let i = messages.length - 1; i >= 0; i -= 1) {
-        const msg = messages[i];
-        if (!isSessionPreviewCandidate(msg)) continue;
-        return msg;
-    }
-    return null;
+    ensureMessageIndex();
+    const position = previewPositions.get(sessionId);
+    return position === undefined ? null : _messagesCache[position];
 }
 
 // ── Storage Keys (settings & follow-up stay in localStorage) ──
@@ -663,12 +987,20 @@ const DEFAULT_CHAT_APP_SETTINGS: ChatAppSettings = {
     promptViewerEnabled: false,
     quickActionEnabled: false,
     enterToSendEnabled: false,
+    floatingDockEnabled: false,
+    storyAsOfflineMode: false,
 };
 
 // ── In-Memory Caches (hydrated from IndexedDB on startup) ──────────
 let _contactsCache: ChatContact[] = [];
 let _sessionsCache: ChatSession[] = [];
 let _messagesCache: ChatMessage[] = [];
+export function refreshChatImageRecord(row: ChatMessage) {
+    _messagesCache = _messagesCache.map(message => message.id === row.id ? { ...message, mediaUrl:row.mediaUrl,
+        mediaData:{...message.mediaData,...row.mediaData} } : message);
+    if(typeof window!=="undefined")window.dispatchEvent(new CustomEvent("chat-messages-updated",{detail:{sessionId:row.sessionId}}));
+}
+let _nextMessageOrderCache = new Map<string, number>();
 let _hydrated = false;
 let _hydratePromise: Promise<void> | null = null;
 
@@ -775,9 +1107,10 @@ function normalizeChatSessions(sessions: ChatSession[]): NormalizedSessionList {
             continue;
         }
 
-        const existingIndex = privateIndexByContact.get(session.contactId);
+        const scopedContactKey = `${session.chatAccountId || "main"}::${session.contactId}`;
+        const existingIndex = privateIndexByContact.get(scopedContactKey);
         if (existingIndex === undefined) {
-            privateIndexByContact.set(session.contactId, normalized.length);
+            privateIndexByContact.set(scopedContactKey, normalized.length);
             normalized.push(session);
             continue;
         }
@@ -841,6 +1174,7 @@ function restoreContactsForPrivateSessions(contacts: ChatContact[], sessions: Ch
     const removedByUser = loadRemovedContactIds();
     const privateSessionsWithMessages = sessions.filter(session =>
         !session.isGroup
+        && !session.chatAccountId
         && session.contactId
         && characterIds.has(session.contactId)
         && !removedByUser.has(session.contactId)
@@ -897,17 +1231,29 @@ function normalizeLegacyTextToolHistory(messages: ChatMessage[]): {
     items: ChatMessage[];
     changedMessages: ChatMessage[];
 } {
-    const byId = new Map(messages.map(message => [message.id, message]));
+    // Ordinary text, media and native calls never participate in this migration.
+    // Keep the full array in its original order and only sort legacy candidates.
+    const sorted = messages.filter(m =>
+        (m.mediaType === "tool_result" && !m.nativeToolResult && (m.role === "user" || m.role === "assistant"))
+        || (m.mediaType === "tool_notice" && m.role === "assistant")
+    );
+    if (!sorted.length) return { items: messages, changedMessages: [] };
+    sorted.sort(compareChatMessages);
+    const notices = new Map<string, ChatMessage[]>();
+    for (const m of sorted) {
+        if (m.mediaType !== "tool_notice" || !m.responseBatchId) continue;
+        let group = notices.get(m.sessionId);
+        if (!group) notices.set(m.sessionId, group = []);
+        group.push(m);
+    }
     const changed = new Map<string, ChatMessage>();
     const added: ChatMessage[] = [];
-    const sorted = [...messages].sort(compareChatMessages);
 
     for (const original of sorted) {
-        const current = byId.get(original.id) || original;
+        const current = changed.get(original.id) || original;
 
         if (current.role === "user" && current.mediaType === "tool_result" && !current.nativeToolResult) {
             const normalized = { ...current, role: "tool" as const };
-            byId.set(current.id, normalized);
             changed.set(current.id, normalized);
             continue;
         }
@@ -917,13 +1263,10 @@ function normalizeLegacyTextToolHistory(messages: ChatMessage[]): {
         if (!directiveText) continue;
 
         const currentTime = parseIsoTime(current.createdAt);
-        const candidateCopies = sorted
-            .map(message => byId.get(message.id) || message)
+        const candidateCopies = (notices.get(current.sessionId) ?? [])
             .filter(message => {
                 if (
-                    message.sessionId !== current.sessionId
-                    || message.role !== "assistant"
-                    || message.mediaType !== "tool_notice"
+                    changed.has(message.id)
                     || !message.rawResponseText
                 ) return false;
                 if (message.rawResponseText === current.content) return true;
@@ -967,7 +1310,6 @@ function normalizeLegacyTextToolHistory(messages: ChatMessage[]): {
             rawResponseText: undefined,
             order: nextOrder,
         };
-        byId.set(current.id, normalizedCall);
         changed.set(current.id, normalizedCall);
 
         for (const copy of matchingCopies) {
@@ -976,13 +1318,12 @@ function normalizeLegacyTextToolHistory(messages: ChatMessage[]): {
                 mediaType: undefined,
                 responseBatchId,
             };
-            byId.set(copy.id, normalizedCopy);
             changed.set(copy.id, normalizedCopy);
         }
     }
 
     for (const original of sorted) {
-        const current = byId.get(original.id) || original;
+        const current = changed.get(original.id) || original;
         if (
             current.role !== "assistant"
             || current.mediaType !== "tool_notice"
@@ -992,17 +1333,12 @@ function normalizeLegacyTextToolHistory(messages: ChatMessage[]): {
         const directiveText = extractTextToolDirectiveText(current.rawResponseText);
         if (!directiveText) continue;
 
-        const batchCopies = sorted
-            .map(message => byId.get(message.id) || message)
+        const batchCopies = (notices.get(current.sessionId) ?? [])
             .filter(message =>
-                message.sessionId === current.sessionId
-                && message.responseBatchId === current.responseBatchId
-                && message.role === "assistant"
-                && message.mediaType === "tool_notice"
+                !changed.has(message.id) && message.responseBatchId === current.responseBatchId
             );
         for (const copy of batchCopies) {
             const normalizedCopy: ChatMessage = { ...copy, mediaType: undefined };
-            byId.set(copy.id, normalizedCopy);
             changed.set(copy.id, normalizedCopy);
         }
 
@@ -1025,12 +1361,11 @@ function normalizeLegacyTextToolHistory(messages: ChatMessage[]): {
             senderName: current.senderName,
         };
         added.push(toolCall);
-        byId.set(toolCall.id, toolCall);
         changed.set(toolCall.id, toolCall);
     }
 
     return {
-        items: [...messages.map(message => byId.get(message.id) || message), ...added],
+        items: changed.size ? messages.map(message => changed.get(message.id) || message).concat(added) : messages,
         changedMessages: [...changed.values()],
     };
 }
@@ -1071,6 +1406,8 @@ export function hydrateChatStorage(): Promise<void> {
     _hydratePromise = initChatDb().then(data => {
         const normalizedToolHistory = normalizeLegacyTextToolHistory(data.messages);
         _messagesCache = normalizedToolHistory.items;
+        _nextMessageOrderCache = new Map();
+        for (const message of _messagesCache) rememberMessageOrder(message);
         if (normalizedToolHistory.changedMessages.length > 0) {
             dbPutMessages(normalizedToolHistory.changedMessages);
         }
@@ -1145,20 +1482,20 @@ export function removeChatContact(characterId: string) {
 
 // ── CRUD for Sessions ─────────────────────────
 export function loadChatSessions(): ChatSession[] {
-    const normalized = normalizeChatSessions(_sessionsCache);
-    const redirectedMessages = redirectMessagesToPreferredSessions(normalized.redirects);
-    const refreshed = refreshSessionPreviewMetadata(normalized.items);
-    if (normalized.changed || redirectedMessages > 0 || refreshed.changed) {
-        _sessionsCache = refreshed.items;
-        if (_hydrated && typeof window !== "undefined") dbReplaceSessions(refreshed.items);
-    }
+    // 读取必须保持轻量。完整规范化与预览修复已在水合时执行；消息增删改路径
+    // 会增量维护对应会话。旧实现每次读取都会为每个会话扫描并排序全部消息，
+    // 发送事件、提示词组装和重试会反复触发，记录增多后会阻塞主线程。
     return _sessionsCache;
 }
 
 export function saveChatSessions(sessions: ChatSession[]) {
     const normalized = normalizeChatSessions(sessions);
     const redirectedMessages = redirectMessagesToPreferredSessions(normalized.redirects);
-    const refreshed = refreshSessionPreviewMetadata(normalized.items);
+    // Duplicate repair can move messages to the surviving session. Recompute
+    // previews only for that exceptional path; routine saves stay O(session).
+    const refreshed = redirectedMessages > 0
+        ? refreshSessionPreviewMetadata(normalized.items)
+        : { items: normalized.items, changed: false };
     _sessionsCache = refreshed.items;
     if (!_hydrated && typeof window !== "undefined") {
         console.warn("[ChatStorage] saveChatSessions before hydration; using additive write to avoid replacing existing sessions.");
@@ -1169,14 +1506,16 @@ export function saveChatSessions(sessions: ChatSession[]) {
     else dbPutSessions(refreshed.items);
 }
 
-export function createOrGetSession(contactId: string): ChatSession {
+export function createOrGetSession(contactId: string, chatAccountId: string | null = loadChatScope().chatAccountId): ChatSession {
     const sessions = loadChatSessions();
-    const existing = sessions.find(s => s.contactId === contactId);
+    const normalizedAccountId = chatAccountId || undefined;
+    const existing = sessions.find(s => s.contactId === contactId && (s.chatAccountId || undefined) === normalizedAccountId);
     if (existing) return existing;
 
     const newSession: ChatSession = {
         id: `sess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         contactId,
+        ...(normalizedAccountId ? { chatAccountId: normalizedAccountId } : {}),
         unreadCount: 0,
         updatedAt: new Date().toISOString(),
         isPinned: false,
@@ -1190,9 +1529,11 @@ export function createOrGetSession(contactId: string): ChatSession {
 export function createGroupSession(groupName: string, participantIds: string[], options?: { isSpectator?: boolean }): ChatSession {
     const sessions = loadChatSessions();
     const isSpectator = options?.isSpectator === true;
+    const chatAccountId = loadChatScope().chatAccountId || undefined;
     const newSession: ChatSession = {
         id: `sess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         contactId: `group_${Date.now()}`, // synthetic contactId for group
+        ...(chatAccountId ? { chatAccountId } : {}),
         unreadCount: 0,
         updatedAt: new Date().toISOString(),
         isPinned: false,
@@ -1237,9 +1578,7 @@ export function reassignChatSessionMessages(fromSessionId: string, toSessionId: 
 
 // ── CRUD for Messages ─────────────────────────
 export function loadChatMessages(sessionId: string, limit?: number): ChatMessage[] {
-    const all = getSortedSessionMessages(sessionId);
-    if (limit && limit < all.length) return all.slice(-limit);
-    return all;
+    return getSortedSessionMessages(sessionId, limit);
 }
 
 function createMessageId(): string {
@@ -1269,6 +1608,11 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
         order: getNextMessageOrder(msg.sessionId),
         status: msg.status || "sent"
     };
+    if (newMsg.role === "user" && !newMsg.senderName) {
+        const owner = _sessionsCache.find(item => item.id === msg.sessionId);
+        const identity = resolveChatAccountUserIdentity(owner?.chatAccountId, owner?.isGroup ? undefined : owner?.contactId, owner?.isGroup ? "group_chat" : "chat");
+        newMsg.senderName = identity?.name || owner?.userNickname || "用户";
+    }
 
     // 聊天插件织入点：消息落库前同步改写（全部消息路径都会经过这里）
     const pluginResult = runChatPluginTransformSync("message.beforePersist", { message: newMsg });
@@ -1276,9 +1620,21 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
         newMsg = pluginResult.message;
     }
 
-    _messagesCache.push(newMsg);
+    // 仿真拉黑（私聊）：用户把角色拉黑后，角色发出去的消息会被用户拒收——
+    // 角色消息标记 rejected（界面上显示仿微信红色感叹号 + 拒收提示）；
+    // 用户自己发的消息正常送达，不带任何标记。统一在这里处理，
+    // 聊天页生成、后台兜底回复、follow-up 等所有落库路径全覆盖。
+    if (newMsg.role === "assistant") {
+        const sessionForBlock = _sessionsCache.find(s => s.id === newMsg.sessionId);
+        if (sessionForBlock && !sessionForBlock.isGroup && sessionForBlock.isBlacklisted) {
+            newMsg.status = "rejected";
+        }
+    }
+
+    appendCachedMessage(newMsg);
+    rememberMessageOrder(newMsg);
     dbPutMessage(newMsg);
-    resolvePendingAvatarRecommendation(newMsg);
+    void resolvePendingAvatarRecommendation(newMsg);
 
     // Auto update session last message only for records that can produce a list preview.
     // 优化：直接增量更新内存会话缓存并异步写单条，避免每次发送都走 loadChatSessions +
@@ -1336,23 +1692,103 @@ export function upsertImportedChatMessage(msg: ChatMessage): { message: ChatMess
         order: typeof msg.order === "number" ? msg.order : getNextMessageOrder(msg.sessionId),
     };
 
-    _messagesCache.push(newMsg);
+    appendCachedMessage(newMsg);
+    rememberMessageOrder(newMsg);
     dbPutMessage(newMsg);
 
-    const preview = getChatMessagePreview(newMsg);
-    const sessions = loadChatSessions();
-    const sessIdx = sessions.findIndex(s => s.id === newMsg.sessionId);
-    if (sessIdx !== -1 && isSessionPreviewCandidate(newMsg)) {
-        const currentLast = getLastVisibleSessionMessage(newMsg.sessionId);
-        if (!currentLast || currentLast.id === newMsg.id) {
-            sessions[sessIdx].lastMessageId = newMsg.id;
-            if (preview) sessions[sessIdx].lastMessagePreview = preview;
-            sessions[sessIdx].updatedAt = newMsg.createdAt;
-            saveChatSessions(sessions);
+    // 只有真正可能成为「最后一条可见消息」时才做全量预览刷新：
+    // loadChatSessions() 会遍历全部会话并对整张消息缓存排序，逐条导入
+    // （云同步拉取等循环调用）时会退化成 O(条数 × 会话数 × 消息数 log 消息数)。
+    if (isSessionPreviewCandidate(newMsg)) {
+        const preview = getChatMessagePreview(newMsg);
+        const sessions = loadChatSessions();
+        const sessIdx = sessions.findIndex(s => s.id === newMsg.sessionId);
+        if (sessIdx !== -1) {
+            const currentLast = getLastVisibleSessionMessage(newMsg.sessionId);
+            if (!currentLast || currentLast.id === newMsg.id) {
+                sessions[sessIdx].lastMessageId = newMsg.id;
+                if (preview) sessions[sessIdx].lastMessagePreview = preview;
+                sessions[sessIdx].updatedAt = newMsg.createdAt;
+                saveChatSessions(sessions);
+            }
         }
     }
 
     return { message: newMsg, inserted: true };
+}
+
+// 批量导入（聊天记录迁移专用）。旧的逐条 upsert 路径每条消息都会触发
+// loadChatSessions() 的全量预览重算（每个会话都对整张消息缓存做一次
+// filter+sort），并且目标会话 updatedAt 变化会让 sessions 表排队一次
+// clear+bulkPut 事务——几千条记录就能把主线程冻结数分钟、堆积上千个清表
+// 事务，中途任何一次失败/杀进程/配额满都可能把会话表写坏（「导入后数据
+// 被清空、小手机回到初始状态」事故的直接来源）。
+// 这里改为：一次性去重、一次分块等待落库（失败上抛）、最后只刷新一次
+// 受影响会话的预览，不再触碰其余会话。
+export async function bulkUpsertImportedMessages(
+    messages: ChatMessage[],
+): Promise<{ insertedCount: number; skippedCount: number }> {
+    if (messages.length === 0) return { insertedCount: 0, skippedCount: 0 };
+
+    const existingIds = new Set(_messagesCache.map(item => item.id));
+    const nextOrderBySession = new Map<string, number>();
+    const inserted: ChatMessage[] = [];
+    let skippedCount = 0;
+
+    for (const source of messages) {
+        if (existingIds.has(source.id)) {
+            skippedCount += 1;
+            continue;
+        }
+        let order = getStableMessageOrder(source);
+        if (order === null) {
+            const sessionId = source.sessionId || "";
+            const next = nextOrderBySession.get(sessionId) ?? getNextMessageOrder(sessionId);
+            nextOrderBySession.set(sessionId, next + 1);
+            order = next;
+        }
+        const newMsg: ChatMessage = {
+            ...source,
+            status: source.status || "sent",
+            createdAt: source.createdAt || new Date().toISOString(),
+            order,
+        };
+        existingIds.add(newMsg.id);
+        inserted.push(newMsg);
+    }
+
+    if (inserted.length === 0) return { insertedCount: 0, skippedCount };
+
+    // concat 而不是 push(...arr)：超大数组（数万条）展开会触发 RangeError。
+    _messagesCache = _messagesCache.concat(inserted);
+    for (const message of inserted) rememberMessageOrder(message);
+    // 可等待、分块、错误上抛的真实落库；失败时调用方能感知并提示用户，
+    // 而不是内存里「导入成功」、重启后数据消失。
+    await dbBulkPutMessages(inserted);
+
+    // 会话预览 / updatedAt 只在全部落库后统一刷新一次。
+    const affectedSessionIds = new Set(inserted.map(msg => msg.sessionId));
+    const sessions = loadChatSessions();
+    let sessionsChanged = false;
+    for (const sessionId of affectedSessionIds) {
+        const sessIdx = sessions.findIndex(s => s.id === sessionId);
+        if (sessIdx === -1) continue;
+        const currentLast = getLastVisibleSessionMessage(sessionId);
+        if (!currentLast) continue;
+        const preview = getChatMessagePreview(currentLast);
+        if (
+            sessions[sessIdx].lastMessageId === currentLast.id
+            && (sessions[sessIdx].lastMessagePreview || "") === preview
+            && sessions[sessIdx].updatedAt === currentLast.createdAt
+        ) continue;
+        sessions[sessIdx].lastMessageId = currentLast.id;
+        if (preview) sessions[sessIdx].lastMessagePreview = preview;
+        sessions[sessIdx].updatedAt = currentLast.createdAt;
+        sessionsChanged = true;
+    }
+    if (sessionsChanged) saveChatSessions(sessions);
+
+    return { insertedCount: inserted.length, skippedCount };
 }
 
 function removeFirstExactResponsePart(rawResponseText: string, content: string): string {
@@ -1655,7 +2091,7 @@ export function deleteChatMessagesByIds(sessionId: string, messageIds: string[])
 export function editChatMessage(messageId: string, newContent: string) {
     const msgIdx = _messagesCache.findIndex(m => m.id === messageId);
     if (msgIdx !== -1) {
-        _messagesCache[msgIdx] = { ..._messagesCache[msgIdx], content: newContent };
+        replaceCachedMessage(msgIdx, { ..._messagesCache[msgIdx], content: newContent });
         dbPutMessage(_messagesCache[msgIdx]);
 
         const sessionId = _messagesCache[msgIdx].sessionId;
@@ -1673,7 +2109,7 @@ export function editChatMessage(messageId: string, newContent: string) {
 export function retractChatMessage(messageId: string) {
     const msgIdx = _messagesCache.findIndex(m => m.id === messageId);
     if (msgIdx !== -1) {
-        _messagesCache[msgIdx] = { ..._messagesCache[msgIdx], isRetracted: true };
+        replaceCachedMessage(msgIdx, { ..._messagesCache[msgIdx], isRetracted: true });
         dbPutMessage(_messagesCache[msgIdx]);
 
         const sessionId = _messagesCache[msgIdx].sessionId;
@@ -1814,6 +2250,25 @@ export function loadChatAppSettings(): ChatAppSettings {
     }
 }
 
+// Stable snapshot for mounted composers, settings and preview timers. The raw
+// value comes from the in-memory KV cache. Never parse avatars/CSS per keystroke.
+let performanceRaw: string | null = null;
+let performanceSettings = { stickerSuggestionsEnabled: true, chatScreenEffectsEnabled: true, lightweightStreaming: false };
+
+export function getPerformanceSettings() {
+    const raw = kvGet(SETTINGS_KEY);
+    if (raw !== performanceRaw) {
+        const settings = loadChatAppSettings();
+        performanceSettings = {
+            stickerSuggestionsEnabled: settings.stickerSuggestionsEnabled !== false,
+            chatScreenEffectsEnabled: settings.chatScreenEffectsEnabled !== false,
+            lightweightStreaming: settings.lightweightStreaming === true,
+        };
+        performanceRaw = raw;
+    }
+    return performanceSettings;
+}
+
 export function saveChatAppSettings(settings: ChatAppSettings) {
     if (typeof window === "undefined") return;
     kvSet(SETTINGS_KEY, JSON.stringify(settings));
@@ -1865,7 +2320,7 @@ export function clearFollowUpSchedule(sessionId: string): void {
 export function updateMessageMediaStatus(messageId: string, newStatus: "pending" | "opened" | "received" | "declined") {
     const idx = _messagesCache.findIndex(m => m.id === messageId);
     if (idx !== -1) {
-        _messagesCache[idx] = { ..._messagesCache[idx], mediaData: { ..._messagesCache[idx].mediaData, status: newStatus } };
+        replaceCachedMessage(idx, { ..._messagesCache[idx], mediaData: { ..._messagesCache[idx].mediaData, status: newStatus } });
         dbPutMessage(_messagesCache[idx]);
     }
 }
@@ -1874,7 +2329,7 @@ export function updateMessageMediaStatus(messageId: string, newStatus: "pending"
 export function updateMessageMediaData(messageId: string, data: ChatMessage["mediaData"]) {
     const idx = _messagesCache.findIndex(m => m.id === messageId);
     if (idx !== -1) {
-        _messagesCache[idx] = { ..._messagesCache[idx], mediaData: data };
+        replaceCachedMessage(idx, { ..._messagesCache[idx], mediaData: data });
         dbPutMessage(_messagesCache[idx]);
     }
 }
@@ -1882,7 +2337,7 @@ export function updateMessageMediaData(messageId: string, data: ChatMessage["med
 export function updateMessageMediaUrl(messageId: string, mediaUrl: string) {
     const idx = _messagesCache.findIndex(m => m.id === messageId);
     if (idx !== -1) {
-        _messagesCache[idx] = { ..._messagesCache[idx], mediaUrl };
+        replaceCachedMessage(idx, { ..._messagesCache[idx], mediaUrl });
         dbPutMessage(_messagesCache[idx]);
     }
 }
@@ -1904,7 +2359,7 @@ export async function persistMessageVoiceAudio(
             mediaUrl,
             mediaData: { ..._messagesCache[idx].mediaData, synthesizedFromText },
         };
-        _messagesCache[idx] = next;
+        replaceCachedMessage(idx, next);
         dbPutMessage(next);
         return;
     }
@@ -1929,7 +2384,7 @@ export function updateChatMessage(
     const idx = _messagesCache.findIndex(m => m.id === messageId);
     if (idx === -1) return null;
 
-    _messagesCache[idx] = { ..._messagesCache[idx], ...patch };
+    replaceCachedMessage(idx, { ..._messagesCache[idx], ...patch });
     const updated = _messagesCache[idx];
     dbPutMessage(updated);
 
@@ -1946,23 +2401,39 @@ export function updateChatMessage(
     return updated;
 }
 
-function replacePhotoDirectiveDescription(text: string | undefined, oldDescription: string, nextDescription: string): string | undefined {
+function replacePhotoDirectiveDescription(
+    text: string | undefined,
+    oldDescription: string,
+    nextDescription: string,
+    nextUseReferenceImage?: boolean,
+): string | undefined {
     const oldDesc = oldDescription.trim();
     const nextDesc = nextDescription.trim();
-    if (!text || !oldDesc || !nextDesc || oldDesc === nextDesc) return text;
+    // 原描述必须匹配到具体那一条照片标签才改：一条回复里可能有多张照片，
+    // 放宽成"原描述为空也改"会把其它照片的描述一并覆盖。
+    if (!text || !oldDesc || !nextDesc) return text;
 
     let changed = false;
     const withExplicitMode = text.replace(/\[照片[:：]\s*(使用参考图|不使用参考图)\s*[:：]\s*([^\]]+?)\]/g, (full, mode: string, desc: string) => {
         if (desc.trim() !== oldDesc) return full;
+        const targetMode = nextUseReferenceImage !== undefined
+            ? (nextUseReferenceImage ? "使用参考图" : "不使用参考图")
+            : mode;
+        if (targetMode === mode && desc.trim() === nextDesc) return full;
         changed = true;
-        return `[照片:${mode}:${nextDesc}]`;
+        return `[照片:${targetMode}:${nextDesc}]`;
     });
     if (changed) return withExplicitMode;
 
     return text.replace(/\[照片[:：]\s*([^\]]+?)\]/g, (full, desc: string) => {
         if (desc.trim() !== oldDesc) return full;
+        const targetMode = nextUseReferenceImage !== undefined
+            ? (nextUseReferenceImage ? "使用参考图" : "不使用参考图")
+            : undefined;
+        const replacement = targetMode ? `[照片:${targetMode}:${nextDesc}]` : `[照片:${nextDesc}]`;
+        if (replacement === full) return full;
         changed = true;
-        return `[照片:${nextDesc}]`;
+        return replacement;
     });
 }
 
@@ -1970,13 +2441,14 @@ export function syncChatGeneratedImagePromptText(
     messageId: string,
     oldDescription: string,
     nextDescription: string,
+    nextUseReferenceImage?: boolean,
 ): ChatMessage[] {
     const target = _messagesCache.find(m => m.id === messageId);
     if (!target) return [];
 
     const changed = new Map<string, ChatMessage>();
-    const targetNextRaw = replacePhotoDirectiveDescription(target.rawResponseText, oldDescription, nextDescription);
-    const targetNextEditable = replacePhotoDirectiveDescription(target.editableResponseText, oldDescription, nextDescription);
+    const targetNextRaw = replacePhotoDirectiveDescription(target.rawResponseText, oldDescription, nextDescription, nextUseReferenceImage);
+    const targetNextEditable = replacePhotoDirectiveDescription(target.editableResponseText, oldDescription, nextDescription, nextUseReferenceImage);
 
     if (target.rawResponseText && targetNextRaw && targetNextRaw !== target.rawResponseText && target.responseBatchId) {
         for (const msg of _messagesCache) {
@@ -2024,6 +2496,7 @@ export function replaceMessageWithParts(
     const baseOrder = getStableMessageOrder(original) ?? getNextMessageOrder(original.sessionId);
 
     // Remove original
+    indexedMessages = undefined;
     _messagesCache.splice(idx, 1);
     dbDeleteMessage(originalId);
 
@@ -2148,6 +2621,7 @@ export function replaceResponseBatchWithParts(
         : undefined;
     const newMessages = toolCallMessage ? [...visibleMessages, toolCallMessage] : visibleMessages;
 
+    indexedMessages = undefined;
     _messagesCache.splice(insertIdx, 0, ...newMessages);
     dbPutMessages(newMessages);
     reindexSessionMessageOrders(sessionId);
@@ -2247,6 +2721,7 @@ export function replaceGroupResponseRound(
         senderName: msg.senderName,
     }));
 
+    indexedMessages = undefined;
     _messagesCache.splice(insertIdx, 0, ...newMessages);
     dbPutMessages(newMessages);
     reindexSessionMessageOrders(sessionId);

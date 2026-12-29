@@ -50,6 +50,7 @@ type IconGlyphProps = {
 const MDI_PATHS: Record<IconId, string> = {
   settings: mdiCogOutline,
   chat: mdiMessageProcessing,
+  favorites: mdiBookmark,
   diary: mdiBookOpenPageVariant,
   music: mdiMusic,
   reading: mdiBookOpenVariant,
@@ -63,6 +64,7 @@ const MDI_PATHS: Record<IconId, string> = {
   calendar: mdiCalendarMonth,
   interview_magazine: mdiMicrophone,
   vnmode: mdiScriptTextOutline,
+  facing: mdiAccountGroup,
   mapmode: mdiMapMarker,
   worldbuilder: mdiEarth,
   qa: mdiHammerWrench,

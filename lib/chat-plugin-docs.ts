@@ -145,6 +145,12 @@ opts.timeoutMs 覆盖该 transform 的超时（默认 8000ms）。在 transform 
 - \`ctx.ui.injectCSS(css)\` —— 注入全局样式（禁用自动移除）
 - \`ctx.ui.openModal((el, { close }) => { ... })\` —— 打开一个**插件完全掌控的浮层**：宿主给全屏遮罩 + 一块居中裸容器（默认卡片外观，可覆盖），你在里面自由渲染任意界面（表单、按钮、列表都行）。点遮罩空白处或调 \`close()\` 关闭；插件禁用时自动关。适合做"配置浮层""详情弹窗"等独立界面，摆脱静态设置表单的框框。
 
+### 可选悬浮组件和应用状态
+在 manifest.permissions 里声明 ui.floating 或 activity.read，并由用户分别开启。普通插件仍为同环境执行，只安装受信任的代码。
+- ctx.ui.registerFloating({label:"小球",size:60,html:"<button>开始</button>",width:300,height:240}) 注册一个组件，返回注销函数。用户在插件卡片控制显示、自动启动和范围。ctx.ui.hideFloating() 暂时隐藏。icon、icons.chat/story/image 支持 PNG、JPEG、WebP、GIF、AVIF 的 data URL。
+- ctx.ui.getActivity() 获取 {app,running:[{kind,startedAt,elapsedMs}],last}，未授权抛错。ctx.ui.onActivity(fn) 监听获准后的变化，禁用即注销。kind 为 chat/story/image，last 为 null 或 {kind,phase,at,elapsedMs}，phase 为 started/completed/failed/stopped。不提供内容和角色 ID。
+- 面板 html 在独立沙盒执行，不共享插件上下文。来自 parent 的 phone.widget 消息提供 activity 和首次加载时的 saved。通过 parent.postMessage({type:"widget.save",value:进度},"*") 保存不超过 32768 字符的 JSON，发送 widget.close 收起。
+
 ## ctx.system —— 系统
 
 - \`ctx.system.storage.get/set/remove/keys\` —— 插件私有 KV（卸载时清除）

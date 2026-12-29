@@ -1,3 +1,4 @@
+import { forgetExtension } from "./floating-extensions";
 import { hydrateKvDb, kvGet, kvKeysWithPrefix, kvRemove, kvSet, kvSetAsync, registerDynamicPrefix, registerKvMigration } from "./kv-db";
 import { deleteMediaRef } from "./media-cache-storage";
 import type {
@@ -245,6 +246,7 @@ function normalizePermission(value: unknown): CustomAppPermission | null {
     "chat.contacts.write",
     "chat.tools",
     "characters.read",
+    "characters.write",
     "characters.state.read",
     "characters.state.write",
     "characters.relations.read",
@@ -253,6 +255,10 @@ function normalizePermission(value: unknown): CustomAppPermission | null {
     "world.read",
     "world.write",
     "world.activate",
+    "regex.read",
+    "regex.write",
+    "story.read",
+    "story.write",
     "memory.readCore",
     "memory.readLongTerm",
     "memory.readShortTerm",
@@ -266,12 +272,16 @@ function normalizePermission(value: unknown): CustomAppPermission | null {
     "notifications.read",
     "notifications.write",
     "tasks.schedule",
+    "ui.floating",
+    "activity.read",
     "ui.toast",
     "ui.notification",
     "ui.sms",
     "ui.call",
     "wallet.read",
     "wallet.pay",
+    "bridge.send",
+    "bridge.read",
     "online.play",
   ]);
   return allowed.has(text as CustomAppPermission) ? text as CustomAppPermission : null;
@@ -835,6 +845,7 @@ export function setCustomAppIconStyle(appId: string, style: CustomAppIconStyle):
 
 export function uninstallCustomApp(appId: string, options: { deleteData?: boolean } = {}): void {
   const id = cleanId(appId);
+  forgetExtension("app",id);
   saveInstalledCustomApps(loadInstalledCustomApps().filter(app => app.id !== id));
   const iconStyles = loadCustomAppIconStyles();
   if (iconStyles[id]) {
@@ -1112,7 +1123,7 @@ export async function loadSingleHtmlCustomApp(file: File): Promise<InstalledCust
   const entryHtml = cleanText(await file.text(), MAX_TEXT_LENGTH);
   const name = file.name.replace(/\.[^.]+$/, "") || "自定义 APP";
   const id = generateCustomAppRuntimeId(name);
-  const permissions: CustomAppPermission[] = [
+  const legacyPermissions: CustomAppPermission[] = [
     "app.data.read",
     "app.data.write",
     "app.manifest.read",
@@ -1135,6 +1146,19 @@ export async function loadSingleHtmlCustomApp(file: File): Promise<InstalledCust
     "wallet.read",
     "wallet.pay",
   ];
+  // Single-file prototypes can explicitly request a smaller permission set.
+  // An inert template avoids executing the imported document during inspection.
+  let permissions=legacyPermissions;
+  if (entryHtml.includes("ai-phone-permissions")) {
+    const template=document.createElement("template");
+    template.innerHTML=entryHtml;
+    const declared=template.content.querySelector('meta[name="ai-phone-permissions"]');
+    if (declared) {
+      const requested=new Set((declared.getAttribute("content")??"").split(/[,\s]+/));
+      const available:CustomAppPermission[]=[...legacyPermissions,"ui.floating","activity.read"];
+      permissions=available.filter(p=>requested.has(p));
+    }
+  }
   return {
     id,
     name,

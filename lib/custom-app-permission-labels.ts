@@ -4,6 +4,8 @@
 // 显示英文原串，用户无法理解自己在授权什么。
 
 export const PERMISSION_LABELS: Record<string, string> = {
+  "ui.floating": "悬浮显示（需另行开启）",
+  "activity.read": "感知当前应用和生成状态（需另行开启）",
   "app.data.read": "读取本 APP 私有数据",
   "app.data.write": "写入本 APP 私有数据",
   "app.assets.read": "读取本 APP 资源文件",
@@ -30,6 +32,7 @@ export const PERMISSION_LABELS: Record<string, string> = {
   "chat.contacts.write": "修改聊天联系人状态",
   "chat.tools": "在生成中使用聊天工具",
   "characters.read": "读取角色基础信息",
+  "characters.write": "创建和更新角色基础信息",
   "characters.state.read": "读取角色状态",
   "characters.state.write": "修改角色状态",
   "characters.relations.read": "读取角色关系",
@@ -38,6 +41,10 @@ export const PERMISSION_LABELS: Record<string, string> = {
   "world.read": "读取世界书",
   "world.write": "写入世界书",
   "world.activate": "启停世界书条目",
+  "regex.read": "读取正则规则组",
+  "regex.write": "创建和更新正则规则组",
+  "story.read": "读取剧情开场与存档信息",
+  "story.write": "管理剧情开场、存档与分线",
   "memory.readCore": "读取核心记忆",
   "memory.readLongTerm": "读取长期记忆",
   "memory.readShortTerm": "读取短期记忆",

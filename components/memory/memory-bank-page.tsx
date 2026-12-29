@@ -1,10 +1,13 @@
 "use client";
 
-import { Component, useState, useEffect, useCallback, type CSSProperties, type ReactNode } from "react";
+import { CalendarDays } from "lucide-react";
+import { MemoryCalendar } from "./memory-calendar";
+import { Component, useState, useEffect, useCallback, useMemo, useRef, useDeferredValue, type CSSProperties, type ReactNode } from "react";
 import { Trash2, Zap, Clock, Users, Archive, AlertCircle, Search, Brain, FileText, MoreHorizontal, Plus, Edit3, X, Check, ChevronRight, Filter, type LucideIcon } from "lucide-react";
 import { ConfirmDialog } from "@/components/ui/modal";
-import { MemoryTimeline } from "./memory-timeline";
+import { getMemoryEventSourceTag, MEMORY_SOURCE_TAG_ORDER, MemoryTimeline } from "./memory-timeline";
 import { Toggle } from "@/components/ui/form";
+import { loadChatScope, resolveChatAccountUserIdentity } from "@/lib/chat-scope-storage";
 import { loadCharacters } from "@/lib/character-storage";
 import type { Character } from "@/lib/character-types";
 import type { MemoryEntry, MemoryConfig } from "@/lib/memory-types";
@@ -16,30 +19,33 @@ import {
     saveMemoryEntry,
     deleteMemoryEntry,
     deleteCharacterMemoriesByType,
-    getAllCharacterIdsWithMemories,
     getMemoryCountByType,
     getLastSummarizedTimestamp,
     getLastCoreSummarizedTimestamp,
 } from "@/lib/memory-storage";
 import { hydrateChatStorage } from "@/lib/chat-storage";
-import { loadNativeTimeline, type NativeTimelineEntry } from "@/lib/short-term-assembler";
+import { getNativeTimelineEntryKey, hideNativeTimelineEntries, loadNativeTimeline, loadNativeTimelineAsync, type NativeTimelineEntry } from "@/lib/short-term-assembler";
 import { runSummarizationPipeline } from "@/lib/memory-summarizer";
 import { runCoreMemoryPipeline } from "@/lib/core-memory-builder";
 import { resolveAuxiliaryApiConfig, resolveUserIdentity } from "@/lib/settings-storage";
 import { generateEmbedding, resolveEmbeddingModel } from "@/lib/memory-embedding";
 import { BINDING_ACCENTS } from "@/lib/ui-accent-colors";
+import { MemoryRepairDialog } from "./memory-repair-dialog";
+import { entriesForMemoryTab } from "@/lib/short-term-memory-repair";
 
 type MemoryView = "list" | "detail" | "settings";
-type MemoryTab = "short" | "shared" | "core" | "long";
-type MemoryBudgetKey = "shortTermTokenBudget" | "coreMemoryTokenBudget" | "longTermTokenBudget";
+type MemoryTab = "short" | "shared" | "calendar" | "core" | "long";
+type MemoryBudgetKey = "calendarTokenBudget" | "shortTermTokenBudget" | "coreMemoryTokenBudget" | "longTermTokenBudget";
 
 const MEMORY_TOKEN_BUDGET_MAX = 100000;
 const MEMORY_TOKEN_BUDGET_MIN: Record<MemoryBudgetKey, number> = {
+    calendarTokenBudget: 100,
     shortTermTokenBudget: 1000,
     coreMemoryTokenBudget: 100,
     longTermTokenBudget: 200,
 };
 const MEMORY_TOKEN_BUDGET_STEP: Record<MemoryBudgetKey, number> = {
+    calendarTokenBudget: 100,
     shortTermTokenBudget: 5000,
     coreMemoryTokenBudget: 1000,
     longTermTokenBudget: 1000,
@@ -90,6 +96,7 @@ const MEMORY_SOURCE_OPTIONS: Array<{ key: MemorySourceKey; label: string }> = [
     { key: "vn", label: "漫卷" },
     { key: "adventure", label: "地图冒险" },
     { key: "custom_app", label: "自定义应用" },
+    { key: "facing", label: "面对面" },
 ];
 
 type MemoryEditorState = {
@@ -181,9 +188,22 @@ type Props = {
     selectedCharId?: string;
     onSelectChar: (charId: string) => void;
     onNotice?: (msg: string) => void;
+    filterOpen?: boolean;
+    onFilterOpenChange?: (open: boolean) => void;
+    onFilterStateChange?: (state: { visible: boolean; activeCount: number; bulkDeleteVisible: boolean; bulkSelecting: boolean }) => void;
+    bulkDeleteRequest?: number;
 };
 
-export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }: Props) {
+export function MemoryBankPage({
+    view,
+    selectedCharId,
+    onSelectChar,
+    onNotice,
+    filterOpen = false,
+    onFilterOpenChange,
+    onFilterStateChange,
+    bulkDeleteRequest = 0,
+}: Props) {
     const [config, setConfig] = useState<MemoryConfig>(loadMemoryConfig);
     const [characters, setCharacters] = useState<CharacterMemoryInfo[]>([]);
     const [activeTab, setActiveTab] = useState<MemoryTab>("short");
@@ -205,59 +225,89 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
     const [savingMemory, setSavingMemory] = useState(false);
     const [summarizeRangeOpen, setSummarizeRangeOpen] = useState(false);
     const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
+    const [activeTimelineTags, setActiveTimelineTags] = useState<Set<string>>(new Set());
+    const [bulkSelectMode, setBulkSelectMode] = useState(false);
+    const [selectedTimelineIds, setSelectedTimelineIds] = useState<Set<string>>(new Set());
+    const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+    const [search, setSearch] = useState("");
+    const [repairOpen, setRepairOpen] = useState(false);
+    useEffect(() => { setRepairOpen(false); }, [view, selectedCharId, activeTab]);
+    const query = useDeferredValue(search.trim().toLocaleLowerCase());
+    const detailRequest = useRef(0);
+    const timelineRequest = useRef<AbortController | null>(null);
+    const [calendarTimeline,setCalendarTimeline] = useState<NativeTimelineEntry[]>([]);
+    const [calendarIdentity,setCalendarIdentity] = useState<string|null>(null);
+    const matchesSearch = (text: string) => !query || text.toLocaleLowerCase().includes(query);
+    const searchEvents = (events: NativeTimelineEntry[]) => events.filter(event => matchesSearch([
+        event.content, getMemoryEventSourceTag(event), event.groupName, event.userNickname,
+        event.customAppName, selectedChar?.name,
+    ].filter(Boolean).join(" "))).slice(-MEMORY_TIMELINE_ENTRY_CAP);
 
     const disabledSourceCount = MEMORY_SOURCE_OPTIONS
         .filter(source => (config.shortTermAllowedSources ?? {})[source.key] === false).length;
 
     // Resolve selected character object from ID
-    const selectedChar = selectedCharId
-        ? loadCharacters().find(c => c.id === selectedCharId) ?? null
-        : null;
+    const selectedChar = useMemo(() => selectedCharId
+        ? characters.find(item => item.character.id === selectedCharId)?.character ?? null
+        : null, [characters, selectedCharId]);
+
+    const filterEvents = activeTab === "shared" ? sharedEvents : shortTermEvents;
+    const timelineTagCounts = useMemo(() => {
+        const counts = new Map<string, number>();
+        for (const event of filterEvents) {
+            const tag = getMemoryEventSourceTag(event);
+            counts.set(tag, (counts.get(tag) || 0) + 1);
+        }
+        return Array.from(counts.entries()).sort((a, b) =>
+            MEMORY_SOURCE_TAG_ORDER.indexOf(a[0]) - MEMORY_SOURCE_TAG_ORDER.indexOf(b[0]));
+    }, [filterEvents]);
+
+    const timelineFilterVisible = view === "detail" && (activeTab === "short" || activeTab === "shared");
+
+    useEffect(() => {
+        onFilterStateChange?.({
+            visible: timelineFilterVisible,
+            activeCount: activeTimelineTags.size,
+            bulkDeleteVisible: timelineFilterVisible && filterEvents.length > 0,
+            bulkSelecting: bulkSelectMode,
+        });
+    }, [activeTimelineTags.size, bulkSelectMode, filterEvents.length, onFilterStateChange, timelineFilterVisible]);
+
+    useEffect(() => {
+        if (!bulkDeleteRequest || !timelineFilterVisible || filterEvents.length === 0) return;
+        setBulkSelectMode(true);
+        setSelectedTimelineIds(new Set());
+        onFilterOpenChange?.(false);
+    }, [bulkDeleteRequest, filterEvents.length, onFilterOpenChange, timelineFilterVisible]);
+
+    useEffect(() => {
+        setActiveTimelineTags(new Set());
+        setBulkSelectMode(false);
+        setSelectedTimelineIds(new Set());
+        setConfirmBulkDelete(false);
+        onFilterOpenChange?.(false);
+    }, [activeTab, onFilterOpenChange, selectedCharId]);
 
     const loadCharacterList = useCallback(async (isCancelled?: () => boolean) => {
         const allChars = loadCharacters();
-
-        let charIdsWithMem: string[] = [];
-        try { charIdsWithMem = await getAllCharacterIdsWithMemories(); } catch { /* DB may fail */ }
-
-        const infos: CharacterMemoryInfo[] = [];
-        const seen = new Set<string>();
-
-        // Characters with memories first
-        for (const id of charIdsWithMem) {
-            const char = allChars.find(c => c.id === id);
-            if (!char) continue;
-            seen.add(id);
-            let ltCount = 0;
-            let coreCount = 0;
-            try {
-                [ltCount, coreCount] = await Promise.all([
-                    getMemoryCountByType(id, "long_term"),
-                    getMemoryCountByType(id, "core"),
-                ]);
-            } catch { /* ignore */ }
-            infos.push({ character: char, longTermCount: ltCount, coreCount, shortTermCount: 0 });
-        }
-
-        // Remaining characters
+        setCharacters(previous => {
+            const byId = new Map(previous.map(item => [item.character.id, item]));
+            return allChars.map(character => ({ ...(byId.get(character.id)
+                || { longTermCount: 0, coreCount: 0, shortTermCount: 0 }), character }));
+        });
+        // 列表先绘制；后台仅查询计数，不为所有角色组装完整聊天时间线。
+        await new Promise(resolve => setTimeout(resolve, 0));
         for (const char of allChars) {
-            if (seen.has(char.id)) continue;
-            infos.push({ character: char, longTermCount: 0, coreCount: 0, shortTermCount: 0 });
-        }
-
-        if (isCancelled?.()) return;
-        setCharacters(infos);
-
-        // 短期计数逐个异步补齐：loadNativeTimeline 是全量组装，重数据账号
-        // 在循环里同步跑完会长时间卡死主线程、瞬时吃掉大量内存
-        for (const info of infos) {
-            await new Promise(resolve => setTimeout(resolve, 0));
             if (isCancelled?.()) return;
-            let stCount = 0;
-            try { stCount = loadNativeTimeline(info.character.id).length; } catch { /* ignore */ }
-            if (isCancelled?.()) return;
-            setCharacters(prev => prev.map(item =>
-                item.character.id === info.character.id ? { ...item, shortTermCount: stCount } : item));
+            try {
+                const [longTermCount, coreCount] = await Promise.all([
+                    getMemoryCountByType(char.id, "long_term"),
+                    getMemoryCountByType(char.id, "core"),
+                ]);
+                if (isCancelled?.()) return;
+                setCharacters(previous => previous.map(item => item.character.id === char.id
+                    ? { ...item, longTermCount, coreCount } : item));
+            } catch { /* 数据库失败不阻止打开角色 */ }
         }
     }, []);
 
@@ -269,31 +319,48 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
 
     // Load detail data when entering detail view
     const loadDetailData = useCallback(async (charId: string) => {
+        timelineRequest.current?.abort();
+        const control=new AbortController();
+        timelineRequest.current=control;
+        const request = ++detailRequest.current;
         setLoading(true);
+        setShortTermEvents([]);
+        setSharedEvents([]);
         try {
+            await new Promise(resolve => setTimeout(resolve, 0));
             await hydrateChatStorage();
             const [core, lt] = await Promise.all([
                 loadMemoryEntriesByType(charId, "core"),
                 loadMemoryEntriesByType(charId, "long_term"),
             ]);
+            if (request !== detailRequest.current) return;
             setCoreEntries(core);
             setLongTermEntries(lt);
         } catch {
+            if (request !== detailRequest.current) return;
             setCoreEntries([]);
             setLongTermEntries([]);
         }
-        // Native timeline is sync (localStorage) — no await needed.
-        // 只取最近一段（全量可能几万条），防止解析+渲染把 iOS Safari 内存顶爆
-        const timeline = loadNativeTimeline(charId).slice(-MEMORY_TIMELINE_ENTRY_CAP);
-        setShortTermEvents(timeline.filter(e =>
-            !(e.sourceApp === "moments" && e.postAuthorType === "user")
-            && !(e.sourceApp === "interview_magazine" && e.sourceDetail === "interview_shared_issue")
-        ));
-        setSharedEvents(timeline.filter(e =>
-            (e.sourceApp === "moments" && e.postAuthorType === "user") ||
-            (e.sourceApp === "chat" && e.sourceDetail === "group") ||
-            (e.sourceApp === "interview_magazine" && e.sourceDetail === "interview_shared_issue")
-        ));
+        const allTimeline = await loadNativeTimelineAsync(charId,{signal:control.signal}).catch(error => {
+            if(control.signal.aborted) return [];
+            console.error("[MemoryBank] Timeline load failed:", error);
+            return [];
+        });
+        if (request !== detailRequest.current) return;
+        // 搜索覆盖完整记录，仅在渲染匹配结果时限制卡片数。
+        const timeline = allTimeline;
+        const account=loadChatScope().chatAccountId;
+        const identity=resolveChatAccountUserIdentity(account,charId,"chat")?.id??null;
+        setCalendarIdentity(identity);
+        setCalendarTimeline(timeline.filter(e=>{
+            if(e.sourceApp==="chat")return (e.chatAccountId??null)===account;
+            if(e.sourceApp==="facing")return (e.facingIdentityId??null)===identity;
+            return e.sourceApp==="story"||e.sourceApp==="map";
+        }));
+        setCharacters(previous => previous.map(item => item.character.id === charId
+            ? { ...item, shortTermCount: allTimeline.length } : item));
+        setShortTermEvents(entriesForMemoryTab(timeline, "short"));
+        setSharedEvents(entriesForMemoryTab(timeline, "shared"));
         setLoading(false);
     }, []);
 
@@ -304,6 +371,7 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
             setExpandedId(null);
             loadDetailData(selectedCharId);
         }
+        return () => { timelineRequest.current?.abort(); detailRequest.current++; };
     }, [view, selectedCharId, loadDetailData]);
 
     // Reset editing prompt when leaving settings
@@ -333,6 +401,33 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
         else setLongTermEntries([]);
         loadCharacterList();
     };
+
+    const toggleTimelineCluster = useCallback((eventIds: string[]) => {
+        setSelectedTimelineIds(previous => {
+            const next = new Set(previous);
+            const allSelected = eventIds.every(id => next.has(id));
+            for (const id of eventIds) {
+                if (allSelected) next.delete(id);
+                else next.add(id);
+            }
+            return next;
+        });
+    }, []);
+
+    const cancelBulkSelect = useCallback(() => {
+        setBulkSelectMode(false);
+        setSelectedTimelineIds(new Set());
+        setConfirmBulkDelete(false);
+    }, []);
+
+    const handleBulkDeleteTimeline = useCallback(() => {
+        if (!selectedCharId || selectedTimelineIds.size === 0) return;
+        const selectedEntries = filterEvents.filter(event => selectedTimelineIds.has(getNativeTimelineEntryKey(event)));
+        const removed = hideNativeTimelineEntries(selectedCharId, selectedEntries);
+        cancelBulkSelect();
+        loadDetailData(selectedCharId);
+        onNotice?.(removed > 0 ? `已从短期记忆中删除 ${removed} 条记录` : "所选记录已不在短期记忆中");
+    }, [cancelBulkSelect, filterEvents, loadDetailData, onNotice, selectedCharId, selectedTimelineIds]);
 
     const showNotice = (msg: string) => {
         onNotice?.(msg);
@@ -563,6 +658,7 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
     };
 
     const renderMemoryEntries = (type: MemoryEntry["type"], entries: MemoryEntry[], emptyText: string) => {
+        entries = entries.filter(entry => matchesSearch(`${entry.content} ${selectedChar?.name || ""} ${type === "core" ? "核心记忆" : "长期记忆"}`));
         const label = type === "core" ? "核心记忆" : "长期记忆";
         return (
             <>
@@ -670,6 +766,10 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
     if (view === "detail" && selectedChar) {
         return (
             <div className="flex flex-col absolute inset-0 overflow-hidden" style={{ padding: "0 16px" }}>
+                {activeTab !== "calendar" && <div className="memory-search-actions"><input className="ui-input" type="search" aria-label="搜索记忆" placeholder="搜索标签、内容、昵称…" value={search} onChange={event => setSearch(event.target.value)} />
+                    {(activeTab === "short" || activeTab === "shared") && <button type="button" onClick={() => setRepairOpen(true)}>扫描遗漏／误删记忆</button>}</div>}
+                {repairOpen && (activeTab === "short" || activeTab === "shared") && <MemoryRepairDialog key={`${selectedChar.id}:${activeTab}`} characterId={selectedChar.id} characterName={selectedChar.name} scope={activeTab} current={filterEvents}
+                    onSpeakerChange={()=>{void loadDetailData(selectedChar.id); showNotice("短期记忆称呼已更新，聊天和记忆原文未改动")}} onClose={() => setRepairOpen(false)} onImported={() => { void loadDetailData(selectedChar.id); showNotice("所选记忆已按原时间恢复或导入"); }} />}
                 {/* Content */}
                 <div className="memory-detail-scroll flex-1 overflow-y-auto flex flex-col gap-2 min-h-0">
                     <MemoryDetailBoundary>
@@ -681,8 +781,12 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                         /* ── Short-term: card view ── */
                         <>
                             <MemoryTimeline
-                                events={shortTermEvents}
+                                events={searchEvents(shortTermEvents)}
                                 userName={resolveUserIdentity(selectedCharId!)?.name || "用户"}
+                                activeTags={activeTimelineTags}
+                                selectionMode={bulkSelectMode}
+                                selectedEventIds={selectedTimelineIds}
+                                onToggleCluster={toggleTimelineCluster}
                             />
                         </>
                     ) : activeTab === "shared" ? (
@@ -693,10 +797,16 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                             </p>
                         ) : (
                             <MemoryTimeline
-                                events={sharedEvents}
+                                events={searchEvents(sharedEvents)}
                                 userName={resolveUserIdentity(selectedCharId!)?.name || "用户"}
+                                activeTags={activeTimelineTags}
+                                selectionMode={bulkSelectMode}
+                                selectedEventIds={selectedTimelineIds}
+                                onToggleCluster={toggleTimelineCluster}
                             />
                         )
+                    ) : activeTab === "calendar" ? (
+                        <MemoryCalendar key={selectedChar.id} characterId={selectedChar.id} identityId={calendarIdentity} timeline={calendarTimeline} />
                     ) : activeTab === "core" ? (
                         renderMemoryEntries("core", coreEntries, "暂无核心记忆。长期记忆累计到设定条数后会自动提炼，也可以手动新增。")
                     ) : (
@@ -706,11 +816,27 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                     </MemoryDetailBoundary>
                 </div>
 
+                {bulkSelectMode ? (
+                    <div className="memory-bulk-delete-bar" role="toolbar" aria-label="批量删除短期记忆">
+                        <button type="button" className="memory-bulk-delete-cancel" onClick={cancelBulkSelect}>取消</button>
+                        <span>已选择 {selectedTimelineIds.size} 条</span>
+                        <button
+                            type="button"
+                            className="memory-bulk-delete-confirm"
+                            disabled={selectedTimelineIds.size === 0}
+                            onClick={() => setConfirmBulkDelete(true)}
+                        >
+                            删除
+                        </button>
+                    </div>
+                ) : null}
+
                 {/* Bottom tab bar — floating above bottom */}
                 <div className="chat-tab-bar" style={{ position: "absolute", bottom: 40, left: 40, right: 40, zIndex: 10, borderRadius: 28, borderTop: "none", padding: "10px 0" }}>
                     {([
                         { key: "short" as const, icon: Clock, label: "短期" },
                         { key: "shared" as const, icon: Users, label: "共享事件" },
+                        { key: "calendar" as const, icon: CalendarDays, label: "日历记忆" },
                         { key: "long" as const, icon: Archive, label: "长期" },
                         { key: "core" as const, icon: Archive, label: "核心" },
                     ]).map(tab => (
@@ -727,6 +853,63 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                         </button>
                     ))}
                 </div>
+
+                {filterOpen && timelineFilterVisible ? (
+                    <div className="modal-overlay modal-overlay-bottom" data-ui="modal" onClick={() => onFilterOpenChange?.(false)}>
+                        <div className="modal-sheet memory-timeline-filter-sheet" data-ui="modal-sheet" onClick={event => event.stopPropagation()}>
+                            <div className="modal-header" data-ui="modal-header">
+                                <span style={{ width: 28 }} />
+                                <h3 className="modal-title">筛选记忆来源</h3>
+                                <button className="modal-header-btn modal-header-btn-muted" onClick={() => onFilterOpenChange?.(false)} aria-label="关闭筛选">
+                                    <X size={18} />
+                                </button>
+                            </div>
+                            <div className="modal-body modal-body-tight" data-ui="modal-body">
+                                <div className="memory-timeline-filter-list">
+                                    <button
+                                        type="button"
+                                        className="memory-timeline-filter-option"
+                                        data-selected={activeTimelineTags.size === 0 ? "" : undefined}
+                                        onClick={() => setActiveTimelineTags(new Set())}
+                                    >
+                                        <span>全部</span>
+                                        <span className="memory-timeline-filter-option-meta">
+                                            {filterEvents.length}
+                                            {activeTimelineTags.size === 0 ? <Check size={17} /> : null}
+                                        </span>
+                                    </button>
+                                    {timelineTagCounts.map(([tag, count]) => {
+                                        const selected = activeTimelineTags.has(tag);
+                                        return (
+                                            <button
+                                                key={tag}
+                                                type="button"
+                                                className="memory-timeline-filter-option"
+                                                data-selected={selected ? "" : undefined}
+                                                aria-pressed={selected}
+                                                onClick={() => setActiveTimelineTags(prev => {
+                                                    const next = new Set(prev);
+                                                    if (next.has(tag)) next.delete(tag);
+                                                    else next.add(tag);
+                                                    return next;
+                                                })}
+                                            >
+                                                <span>{tag}</span>
+                                                <span className="memory-timeline-filter-option-meta">
+                                                    {count}
+                                                    {selected ? <Check size={17} /> : null}
+                                                </span>
+                                            </button>
+                                        );
+                                    })}
+                                    {timelineTagCounts.length === 0 ? (
+                                        <p className="memory-timeline-filter-empty">当前页面暂无可筛选的记忆事件</p>
+                                    ) : null}
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                ) : null}
 
                 {/* Manual memory editor */}
                 {memoryEditor && (() => {
@@ -796,6 +979,21 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                             setConfirmDeleteEntryId(null);
                         }}
                         onCancel={() => setConfirmDeleteEntryId(null)}
+                    />
+                )}
+
+                {confirmBulkDelete && (
+                    <ConfirmDialog
+                        title="删除短期记忆？"
+                        message={`将删除所选 ${selectedTimelineIds.size} 条短期记忆。删除后可能会导致角色记忆缺失，是否继续？`}
+                        icon={AlertCircle}
+                        variant="danger"
+                        confirmLabel="继续删除"
+                        onConfirm={() => {
+                            setConfirmBulkDelete(false);
+                            handleBulkDeleteTimeline();
+                        }}
+                        onCancel={() => setConfirmBulkDelete(false)}
                     />
                 )}
 
@@ -1039,6 +1237,10 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                         step={MEMORY_TOKEN_BUDGET_STEP.coreMemoryTokenBudget}
                         onChange={value => saveBudget("coreMemoryTokenBudget", value)}
                     />
+                    <MemorySettingsSliderItem icon={CalendarDays} color={BINDING_ACCENTS.memory}
+                        label="日历记忆" desc="重要经历索引和历史事件的独立预算，仅智能模式生效"
+                        value={config.calendarTokenBudget ?? 1000} min={100} max={10000} step={100}
+                        onChange={value => saveBudget("calendarTokenBudget", value)} />
                 </div>
 
                 {/* Summarization interval */}
@@ -1205,7 +1407,7 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
 
                     <div className="mem-picker-footer">
                         <span>OBSERVER · 记忆观察员</span>
-                        <span>{characters.length} PROFILES · {characters.reduce((s, c) => s + c.shortTermCount + c.coreCount + c.longTermCount, 0)} RECORDS</span>
+                        <span>{characters.length} PROFILES</span>
                         <span>{new Date().toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" })}</span>
                     </div>
                 </div>

@@ -12,6 +12,7 @@ import {
   Plus,
   Radio,
   Send,
+  Settings2,
   Sparkles,
   Trash2,
   X,
@@ -43,7 +44,6 @@ import {
 } from "@/lib/interview-magazine-storage";
 import {
   deleteInterviewMagazineProjectionEventForIssue,
-  recordInterviewMagazineProjectionEvent,
 } from "@/lib/interview-magazine-memory";
 import {
   INTERVIEW_MAGAZINE_DEFAULT_HOST_PROMPT,
@@ -56,9 +56,11 @@ import {
   type InterviewIssue,
   type InterviewMessage,
 } from "@/lib/interview-magazine-types";
-import { incrementEventCounter } from "@/lib/memory-storage";
-import { maybeRunSummarization } from "@/lib/memory-summarizer";
+import { InterviewMemoryPanel } from "./interview-memory-panel";
 import { loadUserIdentities, resolveUserIdentity } from "@/lib/settings-storage";
+import { InterviewAudience, InterviewLiveSession, InterviewOptionsEditor, InterviewSessionSettings } from "./interview-live-session";
+import { DEFAULT_INTERVIEW_OPTIONS, interviewGuestGroups, normalizeInterviewOptions } from "@/lib/interview-magazine-options";
+import type { InterviewOptions, InterviewLiveSnapshot } from "@/lib/interview-magazine-types";
 
 type Props = {
   onClose: () => void;
@@ -139,6 +141,10 @@ function getIssueGuestNames(issue: InterviewIssue): string[] {
 }
 
 function getIssueParticipantText(issue: InterviewIssue): string {
+  if (issue.options && !issue.transcript.some(message => message.role === "user" && message.kind !== "question")) {
+    const host = issue.transcript.some(message => message.role === "user" && message.kind === "question");
+    return `${getIssueGuestNames(issue).join("、")}${host ? ` · 主持：${issue.userName}` : ""}`;
+  }
   return `${getIssueGuestNames(issue).join("、")} · ${issue.userName || "共同受访者"}`;
 }
 
@@ -202,6 +208,15 @@ export function InterviewMagazineApp({ onClose }: Props) {
   const composeRunRef = useRef(0);
   const resumeActionRef = useRef<InterviewResumeAction | null>(null);
   const interviewRunRef = useRef(0);
+  const legacyAbortRef = useRef<AbortController | null>(null);
+  const composeAbortRef = useRef<AbortController | null>(null);
+  const [interviewOptions, setInterviewOptions] = useState<InterviewOptions>(DEFAULT_INTERVIEW_OPTIONS);
+  const [useLiveInterview, setUseLiveInterview] = useState(false);
+  const [legacySettings, setLegacySettings] = useState<InterviewLiveSnapshot>();
+  const [liveInitial, setLiveInitial] = useState<InterviewLiveSnapshot | undefined>();
+  const [liveKey, setLiveKey] = useState("");
+  const liveDraftId = useRef<string | null>(null);
+  useEffect(() => () => { interviewRunRef.current++; composeRunRef.current++; legacyAbortRef.current?.abort(); composeAbortRef.current?.abort(); }, []);
 
   useEffect(() => {
     setIssues(loadInterviewIssues());
@@ -243,6 +258,9 @@ export function InterviewMagazineApp({ onClose }: Props) {
     || characters[0]?.avatar;
 
   const resetDraft = () => {
+    setUseLiveInterview(false);
+    setLiveInitial(undefined);
+    liveDraftId.current = null;
     setTheme("");
     setMessages([]);
     setPhase("opening");
@@ -276,12 +294,16 @@ export function InterviewMagazineApp({ onClose }: Props) {
   };
 
   const startInterviewRun = () => {
+    legacyAbortRef.current?.abort();
+    legacyAbortRef.current = new AbortController();
     const runId = interviewRunRef.current + 1;
     interviewRunRef.current = runId;
     return runId;
   };
 
   const stopInterviewRun = () => {
+    legacyAbortRef.current?.abort();
+    legacyAbortRef.current = null;
     interviewRunRef.current += 1;
   };
 
@@ -344,6 +366,13 @@ export function InterviewMagazineApp({ onClose }: Props) {
     startInterviewRun();
     const action = inferDraftResumeAction(draft);
     setActiveDraftId(draft.id);
+    liveDraftId.current = draft.id;
+    setUseLiveInterview(Boolean(draft.options));
+    setInterviewOptions(normalizeInterviewOptions(draft.options));
+    setLiveInitial(draft.liveState || { messages: draft.transcript, round: draft.characterRounds,
+      userAsGuest: !draft.options || draft.options.participation === "guest", question: "",
+      phase: draft.status === "awaiting_user" ? "awaiting_user" : draft.status === "done" ? "done" : "stopped" });
+    setLiveKey(draft.id);
     setTheme(draft.theme);
     setSelectedCharacterIds(draft.characterIds);
     setUserIdentityId(draft.userIdentityId || resolveSuggestedIdentityId(draft.characterIds, userIdentities));
@@ -393,38 +422,13 @@ export function InterviewMagazineApp({ onClose }: Props) {
 
   const startInterview = async () => {
     const trimmedTheme = theme.trim();
-    if (!trimmedTheme || selectedCharacterIds.length === 0) return;
+    if (!trimmedTheme || !selectedCharacterIds.length) return;
     resetDraft();
-    const runId = startInterviewRun();
     setTheme(trimmedTheme);
+    setUseLiveInterview(true);
+    setLiveKey(`live_${Date.now()}`);
     setScreen("interview");
-    setPhase("opening");
-    setPendingLabel(`主持人 ${INTERVIEW_MAGAZINE_HOST_NAME}`);
-    armResumeAction({ type: "opening", theme: trimmedTheme });
-
-    try {
-      const opening = await generateHostOpening(trimmedTheme, selectedCharacterIds, userIdentityId);
-      if (!isInterviewRunCurrent(runId)) return;
-      const initialMessages = [
-        makeInterviewMessage("host", opening.intro, { kind: "intro" }),
-        makeInterviewMessage("host", opening.question, {
-          kind: "question",
-          target: "character",
-          targetCharacterId: opening.targetCharacterId,
-          targetCharacterName: opening.targetCharacterName,
-        }),
-      ];
-      setMessages(initialMessages);
-      await runCharacterAnswer(opening.question, initialMessages, 1, opening.targetCharacterId, undefined, trimmedTheme, runId);
-    } catch (err) {
-      if (!isInterviewRunCurrent(runId)) return;
-      setError(err instanceof Error ? err.message : String(err));
-      setPhase("error");
-    } finally {
-      if (isInterviewRunCurrent(runId)) setPendingLabel("");
-    }
   };
-
   const runCharacterAnswer = async (
     question: string,
     baseMessages: InterviewMessage[],
@@ -448,6 +452,7 @@ export function InterviewMagazineApp({ onClose }: Props) {
       currentTheme: activeTheme,
     });
     const answer = await generateCharacterInterviewAnswer({
+      signal: legacyAbortRef.current?.signal,
       theme: activeTheme,
       characterIds: selectedCharacterIds,
       characterId: answeringCharacterId,
@@ -456,7 +461,6 @@ export function InterviewMagazineApp({ onClose }: Props) {
       transcript: baseMessages,
       round,
       lastUserAnswer,
-      // @ts-ignore - legacy signature missing phase
       phase: "嘉宾回答",
     });
     if (!isInterviewRunCurrent(runId)) return;
@@ -481,6 +485,7 @@ export function InterviewMagazineApp({ onClose }: Props) {
     setPendingLabel(`主持人 ${INTERVIEW_MAGAZINE_HOST_NAME}`);
     armResumeAction({ type: "hostToUser", baseMessages: withAnswer, currentTheme: activeTheme });
     const nextQuestion = await generateHostQuestion({
+      signal: legacyAbortRef.current?.signal,
       theme: activeTheme,
       characterIds: selectedCharacterIds,
       userIdentityId,
@@ -517,6 +522,7 @@ export function InterviewMagazineApp({ onClose }: Props) {
 
     try {
       const nextQuestion = await generateHostQuestion({
+      signal: legacyAbortRef.current?.signal,
         theme,
         characterIds: selectedCharacterIds,
         userIdentityId,
@@ -576,7 +582,7 @@ export function InterviewMagazineApp({ onClose }: Props) {
         setPhase("opening");
         setPendingLabel(`主持人 ${INTERVIEW_MAGAZINE_HOST_NAME}`);
         armResumeAction(action);
-        const opening = await generateHostOpening(action.theme, selectedCharacterIds, userIdentityId);
+        const opening = await generateHostOpening(action.theme, selectedCharacterIds, userIdentityId, { signal: legacyAbortRef.current?.signal });
         const initialMessages = [
           makeInterviewMessage("host", opening.intro, { kind: "intro" }),
           makeInterviewMessage("host", opening.question, {
@@ -610,6 +616,7 @@ export function InterviewMagazineApp({ onClose }: Props) {
         setPendingLabel(`主持人 ${INTERVIEW_MAGAZINE_HOST_NAME}`);
         armResumeAction(action);
         const nextQuestion = await generateHostQuestion({
+      signal: legacyAbortRef.current?.signal,
           theme: action.currentTheme,
           characterIds: selectedCharacterIds,
           userIdentityId,
@@ -629,6 +636,7 @@ export function InterviewMagazineApp({ onClose }: Props) {
       setPendingLabel(`主持人 ${INTERVIEW_MAGAZINE_HOST_NAME}`);
       armResumeAction(action);
       const nextQuestion = await generateHostQuestion({
+      signal: legacyAbortRef.current?.signal,
         theme: action.currentTheme,
         characterIds: selectedCharacterIds,
         userIdentityId,
@@ -658,24 +666,35 @@ export function InterviewMagazineApp({ onClose }: Props) {
     }
   };
 
-  const composeArticle = async () => {
-    if (selectedCharacterIds.length === 0 || messages.length === 0) return;
+  const composeArticle = async (live?: InterviewLiveSnapshot, liveOptions = interviewOptions) => {
+    const transcript = live?.messages ?? messages;
+    if (selectedCharacterIds.length === 0 || transcript.length === 0) return;
     const composeRunId = composeRunRef.current + 1;
     composeRunRef.current = composeRunId;
+    const completedTranscript = transcript.filter(message => message.content.trim());
+    const issueCharacterIds = [...new Set([...selectedCharacterIds, ...completedTranscript.flatMap(message => message.speakerCharacterId ? [message.speakerCharacterId] : [])])].filter(id => characters.some(character => character.id === id));
+    const draftToDelete = useLiveInterview ? liveDraftId.current : activeDraftId;
+    composeAbortRef.current?.abort();
+    const composeAbort = new AbortController();
+    composeAbortRef.current = composeAbort;
     setScreen("generating");
     setError("");
     try {
       const issueNumber = getNextInterviewIssueNumber();
       const result = await composeInterviewArticle({
+        signal: composeAbort.signal,
+        options: useLiveInterview ? liveOptions : undefined,
         theme,
-        characterIds: selectedCharacterIds,
+        characterIds: issueCharacterIds,
         userIdentityId,
-        transcript: messages,
+        transcript: completedTranscript,
         issueNumber,
       });
       if (composeRunRef.current !== composeRunId) return;
       const now = new Date().toISOString();
       const issue: InterviewIssue = {
+        options: useLiveInterview ? liveOptions : undefined,
+        audienceRounds: live?.audienceRounds,
         id: `issue_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         issueNumber,
         theme,
@@ -689,32 +708,15 @@ export function InterviewMagazineApp({ onClose }: Props) {
         characterSnapshot: result.context.characterSnapshot,
         userSnapshot: result.context.userSnapshot,
         worldBookSnapshot: result.context.worldBookSnapshot,
-        transcript: messages,
+        transcript: completedTranscript,
         article: result.article,
         createdAt: now,
         updatedAt: now,
       };
       const savedIssues = saveInterviewIssue(issue);
-      recordInterviewMagazineProjectionEvent({
-        issueId: issue.id,
-        issueNumber,
-        title: issue.article.title,
-        theme,
-        characterIds: issue.characterIds || [issue.characterId],
-        characterNames: issue.characterNames || [issue.characterName],
-        userName: issue.userName,
-        summary: issue.article.memorySummary || issue.article.subtitle,
-        timestamp: now,
-      });
-      for (const guest of result.context.guests) {
-        incrementEventCounter(guest.character.id);
-        maybeRunSummarization(guest.character.id, guest.character.name).catch((summarizeError) => {
-          console.warn("[InterviewMagazine] Summarization check failed:", summarizeError);
-        });
-      }
       setIssues(savedIssues);
-      if (activeDraftId) {
-        setDrafts(deleteInterviewDraft(activeDraftId));
+      if (draftToDelete) {
+        setDrafts(deleteInterviewDraft(draftToDelete));
         setActiveDraftId(null);
       }
       clearResumeAction();
@@ -729,6 +731,7 @@ export function InterviewMagazineApp({ onClose }: Props) {
   };
 
   const cancelGenerating = () => {
+    composeAbortRef.current?.abort();
     composeRunRef.current += 1;
     setScreen("interview");
   };
@@ -752,6 +755,9 @@ export function InterviewMagazineApp({ onClose }: Props) {
 
   return (
     <div className="interview-app">
+      {legacySettings && <InterviewSessionSettings characters={characters} guestIds={selectedCharacterIds} options={interviewOptions} onClose={() => setLegacySettings(undefined)} onApply={(ids, options) => {
+        setSelectedCharacterIds(ids); setInterviewOptions(options); setLiveInitial({ ...legacySettings, ...(options.participation !== interviewOptions.participation ? { userAsGuest: options.participation === "guest", phase: legacySettings.phase === "awaiting_user" && options.participation !== "guest" ? "idle" : legacySettings.phase } : {}) }); setLiveKey(activeDraftId || `interview_${Date.now()}`); liveDraftId.current = activeDraftId; setUseLiveInterview(true); setLegacySettings(undefined);
+      }} />}
       <BackgroundLayer imageUrl={bgImageUrl} />
       <div className="interview-content">
         {screen === "setup" ? (
@@ -763,6 +769,8 @@ export function InterviewMagazineApp({ onClose }: Props) {
             theme={theme}
             hostPrompt={hostPrompt}
             memoryPrompt={memoryPrompt}
+            options={interviewOptions}
+            onOptionsChange={setInterviewOptions}
             onThemeChange={setTheme}
             onCharacterToggle={toggleCharacter}
             onUserIdentityChange={setUserIdentityId}
@@ -770,6 +778,17 @@ export function InterviewMagazineApp({ onClose }: Props) {
             onMemoryPromptSave={(nextPrompt) => setMemoryPrompt(saveInterviewMemoryPrompt(nextPrompt))}
             onBack={() => setScreen("home")}
             onStart={startInterview}
+          />
+        ) : screen === "interview" && useLiveInterview ? (
+          <InterviewLiveSession key={liveKey} theme={theme} guests={activeCharacters.map(character => ({ id: character.id, name: character.name }))}
+            userIdentityId={userIdentityId} userName={userIdentities.find(identity => identity.id === userIdentityId)?.name || "我"}
+            initialOptions={interviewOptions} initialState={liveInitial} draftId={activeDraftId}
+            characters={characters} onConfigure={(ids, options) => { setSelectedCharacterIds(ids); setInterviewOptions(options); }}
+            externalError={error}
+            onChange={(state, options) => { setMessages(state.messages); setCharacterRounds(state.round); setInterviewOptions(options); setError(""); }}
+            onDraftSaved={draft => { liveDraftId.current = draft.id; setActiveDraftId(draft.id); setDrafts(loadInterviewDrafts()); }}
+            onBack={() => { resetDraft(); setDrafts(loadInterviewDrafts()); setScreen("home"); }}
+            onCompose={(state, options) => { setLiveInitial(state); setInterviewOptions(options); void composeArticle(state, options); }}
           />
         ) : screen === "interview" ? (
           <InterviewScreen
@@ -788,7 +807,8 @@ export function InterviewMagazineApp({ onClose }: Props) {
             onSubmitUserAnswer={submitUserAnswer}
             onContinue={continueInterview}
             onPause={pauseInterview}
-            onWrap={composeArticle}
+            onSettings={() => { const snapshot: InterviewLiveSnapshot = { messages, round: characterRounds, phase: phase === "user" ? "awaiting_user" : "stopped", userAsGuest: phase === "user", question: "", userInput }; stopInterviewRun(); pauseInterview(); setLegacySettings(snapshot); }}
+            onWrap={() => { void composeArticle(); }}
             onAbort={exitInterviewToHome}
           />
         ) : screen === "generating" ? (
@@ -796,6 +816,7 @@ export function InterviewMagazineApp({ onClose }: Props) {
         ) : screen === "article" && activeIssue ? (
           <ArticleScreen
             issue={activeIssue}
+            onMemorySaved={issue => { setActiveIssue(issue); setIssues(loadInterviewIssues()); }}
             onBack={() => {
               setActiveIssue(null);
               resetDraft();
@@ -971,6 +992,7 @@ function HomeScreen({
       <div className="absolute bottom-10 right-6 z-20">
         <button
           className="w-14 h-14 rounded-full flex items-center justify-center bg-white/10 backdrop-blur-md border border-white/20 text-white shadow-lg hover:bg-white/20 hover:scale-105 transition-all"
+          type="button" aria-label="策划本期专访"
           onClick={onNewIssue}
         >
           <Plus size={24} strokeWidth={1.5} />
@@ -1050,6 +1072,8 @@ function SetupScreen({
   theme,
   hostPrompt,
   memoryPrompt,
+  options,
+  onOptionsChange,
   onThemeChange,
   onCharacterToggle,
   onUserIdentityChange,
@@ -1065,6 +1089,8 @@ function SetupScreen({
   theme: string;
   hostPrompt: string;
   memoryPrompt: string;
+  options: InterviewOptions;
+  onOptionsChange: (options: InterviewOptions) => void;
   onThemeChange: (value: string) => void;
   onCharacterToggle: (value: string) => void;
   onUserIdentityChange: (value: string) => void;
@@ -1077,6 +1103,8 @@ function SetupScreen({
   const [draftHostPrompt, setDraftHostPrompt] = useState(hostPrompt);
   const [draftMemoryPrompt, setDraftMemoryPrompt] = useState(memoryPrompt);
   const ready = characters.length > 0 && selectedCharacterIds.length > 0 && theme.trim().length > 0;
+  const picked = selectedCharacterIds.flatMap(id => characters.find(character => character.id === id) ?? []);
+  const groups = interviewGuestGroups(picked, options.guestGroups);
 
   return (
     <>
@@ -1094,11 +1122,24 @@ function SetupScreen({
       </header>
 
       <main className="interview-scroll px-5 py-6 flex flex-col gap-8">
+        <InterviewOptionsEditor options={options} onChange={onOptionsChange} />
         <section className="fade-in">
           <div className="flex items-center gap-3 mb-4">
             <span className="text-white/30 text-xs font-mono">01</span>
             <SmallCaps className="text-white/60">GUESTS // 受访嘉宾</SmallCaps>
           </div>
+          {picked.length > 1 && <section aria-label="嘉宾分组" className="interview-glass-panel p-3 mb-3 flex flex-col gap-2">
+            <strong className="text-sm text-white">嘉宾分组</strong>
+            <p className="text-white/55 text-xs">全员回答时，本轮嘉宾回答会请求 {groups.length} 次。同组使用排在最前面的嘉宾绑定。</p>
+            {picked.map(character => <label key={character.id} className="flex items-center justify-between gap-2 text-white/75 text-sm">
+              <span>{character.name}</span>
+              <select aria-label={`${character.name}的分组`} className="interview-glass-input p-2 bg-[#181818]" value={options.guestGroups?.[character.id] ?? 1}
+                onChange={event => onOptionsChange({ ...options, flow: options.flow === "turns" ? "all" : options.flow,
+                  guestGroups: { ...options.guestGroups, [character.id]: Number(event.target.value) } })}>
+                {[...new Set([...picked.map((_, index) => index + 1), options.guestGroups?.[character.id] ?? 1])].map(group => <option key={group} value={group}>第 {group} 组</option>)}
+              </select>
+            </label>)}
+          </section>}
           <div className="flex flex-col gap-3">
             {characters.map((character) => {
               const active = selectedCharacterIds.includes(character.id);
@@ -1236,6 +1277,7 @@ function InterviewScreen({
   onPause,
   onWrap,
   onAbort,
+  onSettings,
 }: {
   theme: string;
   characters: Character[];
@@ -1254,6 +1296,7 @@ function InterviewScreen({
   onPause: () => void;
   onWrap: () => void;
   onAbort: () => void;
+  onSettings: () => void;
 }) {
   const characterNameById = useMemo(
     () => Object.fromEntries(characters.map((c) => [c.id, c.name])),
@@ -1275,7 +1318,7 @@ function InterviewScreen({
           </SmallCaps>
           <div className="text-white text-xs opacity-50 font-mono mt-1">ROUND {turns}/{maxCharacterTurns}</div>
         </div>
-        <div className="w-10"></div>
+        <button type="button" className="interview-icon-btn" aria-label="在场访谈设置" onClick={onSettings}><Settings2 size={18} /></button>
       </header>
 
       <main className="interview-scroll px-4 pt-6 pb-32 scroll-smooth" ref={scrollRef}>
@@ -1450,9 +1493,11 @@ function GeneratingScreen({ onBack }: { onBack: () => void }) {
 function ArticleScreen({
   issue,
   onBack,
+  onMemorySaved,
 }: {
   issue: InterviewIssue;
   onBack: () => void;
+  onMemorySaved: (issue: InterviewIssue) => void;
 }) {
   const guestNames = getIssueGuestNames(issue);
   const guestLabel = guestNames.join("、") || issue.characterName;
@@ -1525,6 +1570,10 @@ function ArticleScreen({
               </div>
             </div>
           )}
+
+          <InterviewMemoryPanel key={issue.id} issue={issue} onSaved={onMemorySaved} />
+
+          {!!issue.audienceRounds?.length && <div className="mt-10"><InterviewAudience rounds={issue.audienceRounds} /></div>}
 
           <div className="mt-16 pt-8 border-t border-white/5">
             <SmallCaps className="text-white/30 mb-4 block">TRANSCRIPT // 原始访谈实录</SmallCaps>

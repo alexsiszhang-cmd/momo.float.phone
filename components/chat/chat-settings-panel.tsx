@@ -1,9 +1,16 @@
 "use client";
 
+import { StoryAutomationSettings } from "./story-automation-settings";
+import { ReversePhoneApp } from "@/components/checkphone/reverse-phone-app";
+import { ReversePhoneSettings } from "@/components/checkphone/reverse-phone-settings";
+import { ReversePhoneLayer } from "@/components/checkphone/reverse-phone-layer";
+import { reverseScope } from "@/lib/reverse-phone-storage";
+import { resolveStoryAutomation } from "@/lib/chat-automation";
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
     CHAT_INITIAL_VISIBLE_MESSAGE_COUNT,
     CHAT_LOAD_MORE_MESSAGE_COUNT,
+    CHAT_REQUEST_REPLY_EVENT,
     ChatSession,
     clearChatSessionMessages,
     clearChatSessionToolHistory,
@@ -17,6 +24,7 @@ import {
     normalizeVisionImagePromptLimit,
     MAX_VISION_IMAGE_PROMPT_LIMIT,
     loadChatAppSettings,
+    resolveChatCharacterAvatar,
     resolveChatUserAvatar,
     resolveVisionImagePromptLimit,
     type ChatMessage,
@@ -41,20 +49,25 @@ import { triggerDeleteFriendReaction } from "@/lib/friend-request-engine";
 import { loadCharacters, saveCharacters } from "@/lib/character-storage";
 import { isAgentComputerConfigured } from "@/lib/agent-computer";
 import { CharacterComputerPage } from "./character-computer-page";
-import { resolveUserIdentity, loadBindingConfig, loadPresets, resolveBinding } from "@/lib/settings-storage";
+import { resolveUserIdentity, loadApiConfigs, loadBindingConfig, loadPresets, resolveBinding } from "@/lib/settings-storage";
+import { resolveChatAccountUserIdentity } from "@/lib/chat-scope-storage";
+import { removeChatAltAccountFriend } from "@/lib/chat-alt-account-storage";
+import { sendLLMRequest } from "@/lib/chat-engine";
 import { clearStatusRegionConfig, getStatusRegionConfig, hasOwnStatusRegionConfig, saveStatusRegionConfig, presetSupportsStatusRegion, isCustomStatusRegionActive, STATUS_REGION_SCHEME_TARGET, STATUS_REGION_UPDATED_EVENT, type StatusRegionConfig } from "@/lib/chat-status-region";
 import { downloadFile } from "@/lib/download-utils";
 import { createChatRecordExport, importChatRecordFile } from "@/lib/chat-record-transfer";
 import { getSchemes, saveScheme, deleteScheme, type CSSScheme } from "@/lib/css-scheme-storage";
 import { CustomStatusFrame } from "@/components/chat/custom-status-frame";
 import { KeyboardAutoSendDebounceItem } from "@/components/chat/keyboard-auto-send-debounce-item";
-import { ChevronRight, Image as ImageIcon, Video, Mic, UserMinus, UserPlus, Users, Pin, MessageSquare, Search, AlertCircle, Code, Laptop, Trash2, Smile, Sparkles, X, Play, Upload, Download, Save, FolderOpen, Camera, type LucideIcon } from "lucide-react";
+import { SessionChatSoundsSection } from "@/components/chat/session-chat-sounds";
+import { ChevronRight, Image as ImageIcon, Video, Mic, UserMinus, UserPlus, Users, Pin, Ban, MessageSquare, Search, AlertCircle, Code, Laptop, Trash2, Smile, Sparkles, X, Play, Upload, Download, Save, FolderOpen, Camera, RefreshCw, type LucideIcon } from "lucide-react";
 import { BINDING_ACCENTS, CONTENT_APP_ACCENTS } from "@/lib/ui-accent-colors";
 import CSSSchemeBar from "@/components/ui/css-scheme-picker";
 import { ConfirmDialog } from "@/components/ui/modal";
 import { CHAT_SESSION_CSS_EXAMPLE } from "@/lib/css-examples";
 import { Toggle, Input } from "@/components/ui/form";
 import { PageShell } from "@/components/ui/page-shell";
+import { normalizeChineseThinkingPromptLength } from "@/lib/chinese-thinking-prompt";
 
 // 自定义状态栏预填模板：微博主页（契约=「状态栏」章节整段正文，含【逻辑】【格式】与包裹要求）
 // 预览用的默认示例数据：契约没有自带示例时兜底，字段与下面的微博模板对应
@@ -183,6 +196,7 @@ import {
     DEFAULT_OFFLINE_CHAT_BILINGUAL_PROMPT,
 } from "@/lib/bilingual-prompt-defaults";
 import { ChatFallbackAvatar } from "./chat-fallback-avatar";
+import { ChatHistoryMedia, type HistoryMediaKind } from "./chat-history-media";
 import { MessageBubble, isStandaloneHtmlPreviewContent } from "./message-bubble";
 import { ScreenEffectSettingsModal } from "./screen-effect-settings-modal";
 
@@ -322,9 +336,16 @@ export function ChatSettingsPanel({
 }: ChatSettingsPanelProps) {
     const [backgroundImage, setBackgroundImage] = useState<string>(session.backgroundImage || "");
     const [alias, setAlias] = useState<string>(session.alias || "");
+    const [characterRemarkForUser, setCharacterRemarkForUser] = useState<string>(session.characterRemarkForUser || "");
+    const [notifyAliasChange, setNotifyAliasChange] = useState(session.notifyCharacterOnAliasChange === true);
+    const [refreshingCharacterRemark, setRefreshingCharacterRemark] = useState(false);
     const [videoBackground, setVideoBackground] = useState<string>(session.videoBackground || "");
     const [voiceBackground, setVoiceBackground] = useState<string>(session.voiceBackground || "");
     const [isPinned, setIsPinned] = useState(session.isPinned || false);
+    const [automationPanel,setAutomationPanel]=useState<"story"|"reverse"|"reverse-history">();
+    const [,setAutomationRevision]=useState(0);
+    // 仿真拉黑：拉黑期间用户发出的消息会被对方拒收（仿微信红色感叹号）
+    const [isBlacklisted, setIsBlacklisted] = useState(session.isBlacklisted || false);
     // 自定义状态栏（状态区）
     const [statusRegion, setStatusRegion] = useState<StatusRegionConfig>(() => getStatusRegionConfig(session.id, !session.isGroup));
     const [statusUsesGlobal, setStatusUsesGlobal] = useState(() => !session.isGroup && !hasOwnStatusRegionConfig(session.id));
@@ -426,6 +447,9 @@ export function ChatSettingsPanel({
     const [discardInvalidStickers, setDiscardInvalidStickers] = useState(session.discardInvalidStickers === true);
     // 流式生成：按会话区分（线上/线下），存 ChatSession 字段，默认关
     const [streamOnline, setStreamOnline] = useState(session.streamOnline === true);
+    const [chineseThinkingPromptEnabled, setChineseThinkingPromptEnabled] = useState(session.chineseThinkingPromptEnabled === true);
+    const [chineseThinkingPromptLength, setChineseThinkingPromptLength] = useState(() => normalizeChineseThinkingPromptLength(session.chineseThinkingPromptLength));
+    const [showChineseThinkingSettings, setShowChineseThinkingSettings] = useState(false);
     const [streamOffline, setStreamOffline] = useState(session.streamOffline === true);
     const defaultBilingualPrompt = session.isGroup ? DEFAULT_GROUP_CHAT_BILINGUAL_PROMPT : DEFAULT_CHAT_BILINGUAL_PROMPT;
     const defaultOfflineBilingualPrompt = session.isGroup ? DEFAULT_GROUP_OFFLINE_CHAT_BILINGUAL_PROMPT : DEFAULT_OFFLINE_CHAT_BILINGUAL_PROMPT;
@@ -433,6 +457,8 @@ export function ChatSettingsPanel({
     const [bilingualPromptDraft, setBilingualPromptDraft] = useState(session.bilingualTranslationPrompt || defaultBilingualPrompt);
     const [offlineBilingualTranslationPrompt, setOfflineBilingualTranslationPrompt] = useState(session.offlineBilingualTranslationPrompt || defaultOfflineBilingualPrompt);
     const [offlineBilingualPromptDraft, setOfflineBilingualPromptDraft] = useState(session.offlineBilingualTranslationPrompt || defaultOfflineBilingualPrompt);
+    const [chatUiStyle, setChatUiStyle] = useState(session.chatUiStyle ?? "inherit");
+    const [beautyPreset, setBeautyPreset] = useState(session.beautyPreset ?? "inherit");
     const [customCSS, setCustomCSS] = useState(() => {
         // Read latest CSS from storage (in case 小卷 updated it)
         const sessions = loadChatSessions();
@@ -453,6 +479,8 @@ export function ChatSettingsPanel({
     // TA 的电脑：翻看角色云端电脑（连接了角色电脑才显示入口）
     const [showComputer, setShowComputer] = useState(false);
     const [searchQuery, setSearchQuery] = useState("");
+    const [searchMedia, setSearchMedia] = useState<HistoryMediaKind | null>(null);
+    const [mediaQuery, setMediaQuery] = useState("");
     const [submittedSearchQuery, setSubmittedSearchQuery] = useState("");
     const [searchHistoryMessages, setSearchHistoryMessages] = useState<ChatMessage[]>([]);
     const [searchHasMore, setSearchHasMore] = useState(false);
@@ -477,6 +505,8 @@ export function ChatSettingsPanel({
     const openSearchPanel = () => {
         searchRunRef.current += 1;
         setSearchQuery("");
+        setSearchMedia(null);
+        setMediaQuery("");
         setSubmittedSearchQuery("");
         setSearchResults([]);
         setIsSearching(false);
@@ -488,6 +518,8 @@ export function ChatSettingsPanel({
         searchRunRef.current += 1;
         setShowSearch(false);
         setSearchQuery("");
+        setSearchMedia(null);
+        setMediaQuery("");
         setSubmittedSearchQuery("");
         setSearchResults([]);
         setSearchHistoryMessages([]);
@@ -503,6 +535,7 @@ export function ChatSettingsPanel({
     };
 
     const runSearch = () => {
+        if (searchMedia) { setMediaQuery(searchQuery.trim()); return; }
         const rawQuery = searchQuery.trim();
         const runId = searchRunRef.current + 1;
         searchRunRef.current = runId;
@@ -553,6 +586,8 @@ export function ChatSettingsPanel({
 
     const characters = loadCharacters();
     const character = characters.find(c => c.id === session.contactId);
+    const effectiveCharacterAvatar = resolveChatCharacterAvatar(character);
+    const characterChatAvatarOnly = character?.chatAvatarEnabled === true;
 
     const characterName = session.isGroup
         ? (groupName || session.groupName || "群聊")
@@ -596,7 +631,9 @@ export function ChatSettingsPanel({
     const groupChars = session.isGroup
         ? (session.participantIds || []).map(id => characters.find(c => c.id === id)).filter(Boolean)
         : [];
-    const userIdentity = resolveUserIdentity(session.isGroup ? undefined : session.contactId, session.isGroup ? "group_chat" : "chat");
+    const userIdentity = session.isGroup
+        ? resolveUserIdentity(undefined, "group_chat")
+        : resolveChatAccountUserIdentity(session.chatAccountId, session.contactId, "chat");
     const effectiveUserAvatar = resolveChatUserAvatar(session, userIdentity?.avatarUrl);
     const [notifyAvatarChange, setNotifyAvatarChange] = useState(session.notifyCharacterOnUserAvatarChange !== false);
 
@@ -604,12 +641,19 @@ export function ChatSettingsPanel({
         const avatarUrl = await fileToAvatarDataUrl(file);
         updateSession({ userAvatarOverride: avatarUrl });
         if (notifyAvatarChange) {
+            const occurredAt = new Date();
+            const eventTime = occurredAt.toLocaleString("zh-CN", { hour12: false });
+            const userLabel = userIdentity?.name || "用户";
             pushChatMessage({
                 sessionId: session.id,
                 role: "system",
-                content: `${userIdentity?.name || "user"}更新了头像`,
                 mediaType: "system_instruction",
+                mediaData: { compactSystemInstruction: true, shortTermMemoryEvent: true },
+                content: `${userLabel}更换了头像\n<hidden-system>私聊头像更新：时间：${eventTime}；${userLabel}更换了当前私聊头像，并希望${character?.name || characterName}对此做出反应。这是需要保留的近期私聊事件。</hidden-system>`,
             });
+            window.setTimeout(() => {
+                window.dispatchEvent(new CustomEvent(CHAT_REQUEST_REPLY_EVENT, { detail: { sessionId: session.id } }));
+            }, 0);
         }
         setAvatarRevision(value => value + 1);
     };
@@ -618,7 +662,23 @@ export function ChatSettingsPanel({
         const avatar = await fileToAvatarDataUrl(file);
         const latest = loadCharacters();
         saveCharacters(latest.map(item => item.id === session.contactId
-            ? { ...item, avatar, updatedAt: new Date().toISOString() }
+            ? { ...item, chatAvatar: avatar, chatAvatarEnabled: true }
+            : item));
+        setAvatarRevision(value => value + 1);
+    };
+
+    const setCharacterChatAvatarOnly = (enabled: boolean) => {
+        const latest = loadCharacters();
+        saveCharacters(latest.map(item => item.id === session.contactId
+            ? { ...item, chatAvatarEnabled: enabled }
+            : item));
+        setAvatarRevision(value => value + 1);
+    };
+
+    const clearCharacterChatAvatar = () => {
+        const latest = loadCharacters();
+        saveCharacters(latest.map(item => item.id === session.contactId
+            ? { ...item, chatAvatar: null, chatAvatarEnabled: false }
             : item));
         setAvatarRevision(value => value + 1);
     };
@@ -661,7 +721,7 @@ export function ChatSettingsPanel({
             ...groupChars.map(c => ({
                 key: c!.id,
                 name: c!.name,
-                avatar: c!.avatar || undefined,
+                avatar: resolveChatCharacterAvatar(c!) || undefined,
                 muteMs: getGroupMuteRemainingMs(session, c!.id),
             })),
         ]
@@ -739,6 +799,95 @@ export function ChatSettingsPanel({
             saveChatSessions(sessions);
             Object.assign(session, updates);
         }
+    };
+
+    const requestCharacterRemark = async () => {
+        if (refreshingCharacterRemark || session.isGroup) return;
+        setRefreshingCharacterRemark(true);
+        try {
+            const charLabel = character?.name || characterName;
+            const userLabel = userIdentity?.name || "用户";
+            const slot = resolveBinding(loadBindingConfig(), session.contactId, "chat");
+            const config = loadApiConfigs().find(item => item.id === slot.apiConfigId);
+            if (!config) throw new Error(`请先给${charLabel}绑定聊天 API`);
+
+            const presets = loadPresets();
+            const preset = (slot.presetId ? presets.find(item => item.id === slot.presetId) : null)
+                ?? presets.find(item => item.builtIn)
+                ?? null;
+            const recentMessages = loadChatMessages(session.id)
+                .filter(msg => !msg.isRetracted && (msg.role === "user" || msg.role === "assistant"))
+                .slice(-30);
+            const historyMessages: Parameters<typeof sendLLMRequest>[2] = recentMessages.map(msg => ({
+                role: msg.role === "user" ? "user" : "assistant",
+                content: msg.content?.trim() || getChatMessagePreview(msg),
+            }));
+            const promptMessages: Parameters<typeof sendLLMRequest>[2] = [
+                {
+                    role: "system",
+                    content: `你是${charLabel}。\n\n【角色人设】\n${character?.persona?.trim() || "未填写"}`,
+                },
+                ...historyMessages,
+                {
+                    role: "user",
+                    content: `请结合你的人设、以上最近30条聊天记录和当前关系，给${userLabel}设置一个不超过20字的私聊备注。只输出备注内容，不要解释，不要模拟聊天，不要输出标签。`,
+                },
+            ];
+            const rawRemark = await sendLLMRequest(
+                config,
+                preset,
+                promptMessages,
+                [],
+                { characterName: charLabel, userName: userLabel },
+                { skipOutputRegex: true, appId: "chat-remark", debugSessionId: session.id },
+            );
+            const unwrappedRemark = rawRemark
+                .trim()
+                .replace(/^\[给用户备注[:：]\s*([\s\S]*?)\]$/, "$1")
+                .replace(/^[“\"']|[”\"']$/g, "")
+                .split(/\r?\n/, 1)[0]
+                .trim();
+            const nextRemark = Array.from(unwrappedRemark).slice(0, 20).join("");
+            if (!nextRemark) throw new Error("AI 没有生成有效备注，请重试");
+
+            const updatedAt = new Date().toISOString();
+            updateSession({
+                characterRemarkForUser: nextRemark,
+                characterRemarkForUserUpdatedAt: updatedAt,
+            });
+            setCharacterRemarkForUser(nextRemark);
+        } catch (error) {
+            alert(error instanceof Error ? error.message : "生成备注失败，请重试");
+        } finally {
+            setRefreshingCharacterRemark(false);
+        }
+    };
+
+    // 仿真拉黑：写成明确的私聊系统事件，直接进入该角色的短期记忆。
+    // 只做本地消息落库，不额外请求 AI。
+    const handleToggleBlacklist = (blocked: boolean) => {
+        setIsBlacklisted(blocked);
+        updateSession({ isBlacklisted: blocked });
+
+        const charLabel = character?.name || characterName;
+        const userLabel = userIdentity?.name || "用户";
+        const occurredAt = new Date();
+        const padTimePart = (value: number) => String(value).padStart(2, "0");
+        const occurredAtText = `${occurredAt.getFullYear()}-${padTimePart(occurredAt.getMonth() + 1)}-${padTimePart(occurredAt.getDate())} ${padTimePart(occurredAt.getHours())}:${padTimePart(occurredAt.getMinutes())}:${padTimePart(occurredAt.getSeconds())}`;
+        const eventContent = blocked
+            ? `私聊：时间：${occurredAtText}；${userLabel}把${charLabel}私聊拉黑了，${charLabel}发出的消息会被拒收`
+            : `私聊：时间：${occurredAtText}；${userLabel}解除了对${charLabel}的私聊拉黑，${charLabel}发出的消息恢复正常接收`;
+
+        pushChatMessage({
+            sessionId: session.id,
+            role: "system",
+            content: eventContent,
+            mediaData: {
+                blacklistEvent: blocked ? "block" : "unblock",
+                blacklistCharacterName: charLabel,
+                blacklistUserName: userLabel,
+            },
+        });
     };
 
     const handleClearHistory = () => {
@@ -875,8 +1024,8 @@ export function ChatSettingsPanel({
                     <div className="chat-msg-wrapper" data-role={resultRole}>
                         {resultRole === "assistant" && (
                             <div className="chat-msg-avatar w-[40px] h-[40px] rounded-[20px] bg-[var(--c-page-body-bg)] shrink-0 flex items-center justify-center overflow-hidden">
-                                {senderChar?.avatar ? (
-                                    <img src={senderChar.avatar} className="w-full h-full object-cover" alt="" />
+                                {resolveChatCharacterAvatar(senderChar) ? (
+                                    <img src={resolveChatCharacterAvatar(senderChar)} className="w-full h-full object-cover" alt="" />
                                 ) : (
                                     <ChatFallbackAvatar />
                                 )}
@@ -936,6 +1085,9 @@ export function ChatSettingsPanel({
     const searchMode = submittedSearchQuery.trim().length > 0;
     const displayedSearchMessages = searchMode ? searchResults : searchHistoryMessages;
 
+    if(automationPanel==="story")return <ReversePhoneLayer><StoryAutomationSettings session={session} onClose={()=>setAutomationPanel(undefined)} onChange={value=>{updateSession({storyAutomation:value,allowForcedOfflineStory:undefined});Object.assign(session,{storyAutomation:value,allowForcedOfflineStory:undefined});setAutomationRevision(v=>v+1);}}/></ReversePhoneLayer>;
+    if(automationPanel==="reverse-history")return <ReversePhoneLayer><ReversePhoneApp initialPanel="history" initialCharacterId={session.contactId} onClose={()=>setAutomationPanel("reverse")}/></ReversePhoneLayer>;
+    if(automationPanel==="reverse")return <ReversePhoneLayer><ReversePhoneSettings scope={reverseScope()} initialCharacterId={session.contactId} initialOwner={session.contactId} onHistory={()=>setAutomationPanel("reverse-history")} onClose={()=>setAutomationPanel(undefined)}/></ReversePhoneLayer>;
     return (
         <PageShell title="聊天信息" onBack={onClose} className="absolute inset-0 z-[100]">
             <div className="page-menu chat-info-menu">
@@ -950,22 +1102,58 @@ export function ChatSettingsPanel({
                         </div>
                     </button>
                     {!session.isGroup && (
+                        <div className="menu-item">
+                            <ChatInfoIcon icon={MessageSquare} color={CONTENT_APP_ACCENTS.chat} />
+                            <div className="menu-label-group">
+                                <span className="menu-label">更换备注后希望TA做出反应</span>
+                                <span className="menu-desc">默认关闭；开启后写入短期上下文并立即调角色 API</span>
+                            </div>
+                            <Toggle checked={notifyAliasChange} onChange={checked => {
+                                setNotifyAliasChange(checked);
+                                updateSession({ notifyCharacterOnAliasChange: checked });
+                            }} />
+                        </div>
+                    )}
+                    {!session.isGroup && (
+                        <button className="menu-item" onClick={requestCharacterRemark} disabled={refreshingCharacterRemark}>
+                            <ChatInfoIcon icon={UserPlus} color={BINDING_ACCENTS.preset} />
+                            <div className="menu-label-group">
+                                <span className="menu-label">TA 给你的备注</span>
+                                <span className="menu-desc">由角色根据人设与最近聊天决定，不可手动修改</span>
+                            </div>
+                            <div className="menu-right gap-2">
+                                <span className="menu-desc mr-1">{characterRemarkForUser || "未设置"}</span>
+                                <RefreshCw size={15} className={refreshingCharacterRemark ? "animate-spin" : ""} />
+                            </div>
+                        </button>
+                    )}
+                    {!session.isGroup && (
                         <button className="menu-item" onClick={() => setShowAvatarDialog(true)}>
                             <ChatInfoIcon icon={Camera} color={BINDING_ACCENTS.preset} />
                             <div className="menu-label-group">
                                 <span className="menu-label">设置头像</span>
-                                <span className="menu-desc">我的头像与对方头像</span>
+                                <span className="menu-desc">我的头像仅当前私聊；对方头像可仅用于聊天 APP</span>
                             </div>
                             <div className="menu-right gap-1.5">
                                 <div className="h-7 w-7 overflow-hidden rounded-full bg-[var(--c-input)] ring-2 ring-[var(--c-card-bg)]">
                                     {effectiveUserAvatar ? <img src={effectiveUserAvatar} className="h-full w-full object-cover" alt="我的头像" /> : <ChatFallbackAvatar />}
                                 </div>
                                 <div className="-ml-3 h-7 w-7 overflow-hidden rounded-full bg-[var(--c-input)] ring-2 ring-[var(--c-card-bg)]">
-                                    {character?.avatar ? <img src={character.avatar} className="h-full w-full object-cover" alt="对方头像" /> : <ChatFallbackAvatar />}
+                                    {effectiveCharacterAvatar ? <img src={effectiveCharacterAvatar} className="h-full w-full object-cover" alt="对方头像" /> : <ChatFallbackAvatar />}
                                 </div>
                                 <ChevronRight size={16} />
                             </div>
                         </button>
+                    )}
+                    {!session.isGroup && (
+                        <div className="menu-item">
+                            <ChatInfoIcon icon={Camera} color={CONTENT_APP_ACCENTS.chat} />
+                            <div className="menu-label-group">
+                                <span className="menu-label">对方头像仅用于聊天 APP</span>
+                                <span className="menu-desc">开启后不会修改角色卡、剧情及其他 APP 的头像</span>
+                            </div>
+                            <Toggle checked={characterChatAvatarOnly} onChange={setCharacterChatAvatarOnly} />
+                        </div>
                     )}
                     <button className="menu-item" onClick={openSearchPanel}>
                         <ChatInfoIcon icon={Search} color={BINDING_ACCENTS.api} />
@@ -1156,6 +1344,10 @@ export function ChatSettingsPanel({
 
                 {/* Toggles */}
                 <div className="menu-group">
+                    {!session.isGroup && <>
+                        <button className="menu-item" onClick={()=>setAutomationPanel("story")}><ChatInfoIcon icon={Sparkles} color={CONTENT_APP_ACCENTS.story}/><div className="menu-label-group"><span className="menu-label">自动进入剧情 · 细分设置</span><span className="menu-desc">主动带入／已见面检测 · {resolveStoryAutomation(session).intensity==="low"?"低":resolveStoryAutomation(session).intensity==="high"?"高":"中"}强度 · 角色设置优先</span></div><ChevronRight size={16}/></button>
+                        <button className="menu-item" onClick={()=>setAutomationPanel("reverse")}><ChatInfoIcon icon={Sparkles} color={CONTENT_APP_ACCENTS.story}/><div className="menu-label-group"><span className="menu-label">反查岗 · 触发与权限</span><span className="menu-desc">对话邀请、自主偷偷查岗、时间与应用权限</span></div><ChevronRight size={16}/></button>
+                    </>}
                     <div className="menu-item">
                         <ChatInfoIcon icon={Pin} color={BINDING_ACCENTS.preset} />
                         <div className="menu-label-group"><span className="menu-label">置顶聊天</span></div>
@@ -1163,6 +1355,19 @@ export function ChatSettingsPanel({
                             <Toggle checked={isPinned} onChange={c => { setIsPinned(c); updateSession({ isPinned: c }); }} />
                         </div>
                     </div>
+                    {/* 仿真拉黑：仅私聊提供 */}
+                    {!session.isGroup && (
+                        <div className="menu-item">
+                            <ChatInfoIcon icon={Ban} color="#e5484d" />
+                            <div className="menu-label-group">
+                                <span className="menu-label">拉黑 TA</span>
+                                <span className="menu-desc">拉黑后 TA 会知道被你拉黑并做出反应；TA 发的消息会被你拒收（TA 的消息旁显示红色感叹号），你的消息不受影响</span>
+                            </div>
+                            <div className="menu-right">
+                                <Toggle checked={isBlacklisted} onChange={handleToggleBlacklist} />
+                            </div>
+                        </div>
+                    )}
                     <div className="menu-item">
                         <ChatInfoIcon icon={ImageIcon} color={BINDING_ACCENTS.api} />
                         <div className="menu-label-group">
@@ -1270,7 +1475,7 @@ export function ChatSettingsPanel({
                             </div>
                         </div>
                         <div className="menu-item">
-                            <ChatInfoIcon icon={Sparkles} color={BINDING_ACCENTS.api} />
+                            <ChatInfoIcon icon={Sparkles} color={BINDING_ACCENTS.preset} />
                             <div className="menu-label-group">
                                 <span className="menu-label">线上流式生成</span>
                                 <span className="menu-desc">仅当前会话：线上 AI 回复边生成边显示；关闭则整段返回</span>
@@ -1330,8 +1535,34 @@ export function ChatSettingsPanel({
                     </>
                 </div>
 
+                {/* 角色专属提示音：私聊单独设置，优先于全局聊天信息 */}
+                {!session.isGroup && (
+                    <>
+                        <div className="px-4 pt-3 pb-2 ts-12 font-medium text-[var(--c-text-title)] opacity-80">角色专属提示音</div>
+                        <SessionChatSoundsSection session={session} accent={BINDING_ACCENTS.voice} onUpdate={updateSession} />
+                    </>
+                )}
+
                 {/* Backgrounds & UI */}
                 <div className="menu-group">
+                    <div className="menu-item">
+                        <ChatInfoIcon icon={Sparkles} color={BINDING_ACCENTS.preset} />
+                        <label className="menu-label-group" htmlFor={`chat-layout-${session.id}`}><span className="menu-label">消息界面风格</span><span className="menu-desc">本会话优先，切换保留自定义 CSS</span></label>
+                        <select id={`chat-layout-${session.id}`} className="ui-input" style={{width:"auto",maxWidth:"45%"}} value={chatUiStyle} onChange={event => {
+                            const value = event.target.value as "inherit" | "classic" | "imessage";
+                            setChatUiStyle(value); updateSession({chatUiStyle: value === "inherit" ? undefined : value});
+                            window.dispatchEvent(new Event("chat-app-settings-updated"));
+                        }}><option value="inherit">跟随全局</option><option value="classic">经典布局</option><option value="imessage">iMessage</option></select>
+                    </div>
+                    <div className="menu-item">
+                        <ChatInfoIcon icon={Sparkles} color={BINDING_ACCENTS.preset} />
+                        <label className="menu-label-group" htmlFor={`chat-beauty-${session.id}`}><span className="menu-label">气泡美化</span><span className="menu-desc">玻璃效果用于 iMessage 布局</span></label>
+                        <select id={`chat-beauty-${session.id}`} className="ui-input" style={{width:"auto",maxWidth:"45%"}} value={beautyPreset} onChange={event => {
+                            const value = event.target.value as "inherit" | "classic" | "glass";
+                            setBeautyPreset(value); updateSession({beautyPreset: value === "inherit" ? undefined : value, glassBubblesEnabled: undefined});
+                            window.dispatchEvent(new Event("chat-app-settings-updated"));
+                        }}><option value="inherit">跟随全局</option><option value="classic">普通气泡</option><option value="glass">Liquid Glass</option></select>
+                    </div>
                     <label className="menu-item">
                         <ChatInfoIcon icon={ImageIcon} color={BINDING_ACCENTS.api} />
                         <div className="menu-label-group"><span className="menu-label">聊天背景</span></div>
@@ -1350,7 +1581,7 @@ export function ChatSettingsPanel({
                             {groupChars.map(c => c && (
                                 <label key={c.id} className="menu-item" style={{ paddingLeft: 72 }}>
                                     <div className="w-[24px] h-[24px] rounded-full overflow-hidden bg-[var(--c-input)] shrink-0">
-                                        {c.avatar ? <img src={c.avatar} className="w-full h-full object-cover" alt="" /> : <ChatFallbackAvatar />}
+                                        {resolveChatCharacterAvatar(c) ? <img src={resolveChatCharacterAvatar(c)} className="w-full h-full object-cover" alt="" /> : <ChatFallbackAvatar />}
                                     </div>
                                     <div className="menu-label-group"><span className="menu-label">{c.name}</span></div>
                                     <div className="menu-right">
@@ -1401,6 +1632,24 @@ export function ChatSettingsPanel({
                 {/* Advanced */}
                 <div className="menu-group">
                     <KeyboardAutoSendDebounceItem sessionId={session.id} />
+                    <div className="menu-item">
+                        <ChatInfoIcon icon={Sparkles} color={BINDING_ACCENTS.api} />
+                        <div className="menu-label-group">
+                            <span className="menu-label">启用内置中文思考提示词</span>
+                            <span className="menu-desc">{loadChatAppSettings().globalChineseThinkingPromptEnabled
+                                ? "当前使用全局中文独白设置。关闭全局开关后，此会话的设置生效。"
+                                : "仅当前会话：线上回复加入中文角色独白，沿用现有思考区的字体与排版"}</span>
+                            <button type="button" className="mt-1 flex w-fit items-center gap-1 text-left ts-12 text-[var(--c-icon-active)]" onClick={() => setShowChineseThinkingSettings(true)}>
+                                详细设置 · 约 {chineseThinkingPromptLength} 字 <ChevronRight size={14} />
+                            </button>
+                        </div>
+                        <div className="menu-right">
+                            <Toggle checked={chineseThinkingPromptEnabled} onChange={checked => {
+                                setChineseThinkingPromptEnabled(checked);
+                                updateSession({ chineseThinkingPromptEnabled: checked });
+                            }} />
+                        </div>
+                    </div>
                     <button className="menu-item" onClick={() => setEditingCSS(true)}>
                         <ChatInfoIcon icon={Code} color={BINDING_ACCENTS.embedding} />
                         <div className="menu-label-group"><span className="menu-label">自定义 CSS 样式</span><span className="menu-desc">{customCSS ? "本会话覆盖全局" : "跟随全局聊天室 CSS"}</span></div>
@@ -1504,6 +1753,28 @@ export function ChatSettingsPanel({
                 </div>
             )}
 
+            {showChineseThinkingSettings && (
+                <div className="modal-overlay" onClick={() => setShowChineseThinkingSettings(false)}>
+                    <div className="modal-dialog" role="dialog" aria-modal="true" aria-label="中文独白详细设置" onClick={event => event.stopPropagation()}>
+                        <span className="modal-header-title">中文独白详细设置</span>
+                        <p className="menu-desc">仅当前会话生效。开启中文思考提示词后，下次生成按所选篇幅创作；字数为大致目标。群聊按全部独白合计，显示沿用原有思考区。</p>
+                        <div className="flex w-full flex-col gap-2" role="radiogroup" aria-label="独白篇幅">
+                            {([100, 300, 500] as const).map(length => (
+                                <button key={length} type="button" role="radio" aria-checked={chineseThinkingPromptLength === length}
+                                    className={`ui-btn w-full ${chineseThinkingPromptLength === length ? "ui-btn-primary" : "ui-btn-ghost"}`}
+                                    onClick={() => {
+                                        setChineseThinkingPromptLength(length);
+                                        updateSession({ chineseThinkingPromptLength: length });
+                                    }}>
+                                    约 {length} 字
+                                </button>
+                            ))}
+                        </div>
+                        <button type="button" className="ui-btn ui-btn-ghost w-full" onClick={() => setShowChineseThinkingSettings(false)}>完成</button>
+                    </div>
+                </div>
+            )}
+
             {/* Modal: Mute duration picker */}
             {mutePickerKey && (
                 <div className="modal-overlay" onClick={() => setMutePickerKey(null)}>
@@ -1541,7 +1812,7 @@ export function ChatSettingsPanel({
                                         onClick={() => performAdminAction("invite", c.id)}
                                     >
                                         <div className="chat-contact-avatar">
-                                            {c.avatar ? <img src={c.avatar} alt="" /> : <ChatFallbackAvatar />}
+                                            {resolveChatCharacterAvatar(c) ? <img src={resolveChatCharacterAvatar(c)} alt="" /> : <ChatFallbackAvatar />}
                                         </div>
                                         <span className="chat-contact-name">{c.name}</span>
                                     </div>
@@ -1570,7 +1841,24 @@ export function ChatSettingsPanel({
                                 if (session.isGroup) {
                                     updateSession({ groupName });
                                 } else {
-                                    updateSession({ alias });
+                                    const previousAliasValue = session.alias?.trim() || "";
+                                    const previousAlias = previousAliasValue || character?.name || "角色";
+                                    const nextAlias = alias.trim();
+                                    updateSession({ alias: nextAlias });
+                                    if (nextAlias !== previousAliasValue && notifyAliasChange) {
+                                        const userLabel = userIdentity?.name || "用户";
+                                        const nextLabel = nextAlias || character?.name || "角色";
+                                        pushChatMessage({
+                                            sessionId: session.id,
+                                            role: "system",
+                                            mediaType: "system_instruction",
+                                            mediaData: { compactSystemInstruction: true, shortTermMemoryEvent: true },
+                                            content: `${userLabel}修改了你的备注\n<hidden-system>私聊：时间：${new Date().toLocaleString("zh-CN", { hour12: false })}；${userLabel}把${character?.name || characterName}在私聊中的备注从“${previousAlias}”改成了“${nextLabel}”。</hidden-system>`,
+                                        });
+                                        window.setTimeout(() => {
+                                            window.dispatchEvent(new CustomEvent(CHAT_REQUEST_REPLY_EVENT, { detail: { sessionId: session.id } }));
+                                        }, 0);
+                                    }
                                 }
                                 setEditingAlias(false);
                             }} className="ui-btn ui-btn-success flex-1">保存</button>
@@ -1718,9 +2006,12 @@ export function ChatSettingsPanel({
                     confirmLabel="删除"
                     cancelLabel="取消"
                     onConfirm={() => {
-                        removeChatContact(session.contactId);
-                        // Fire-and-forget: AI reacts to being deleted
-                        triggerDeleteFriendReaction(session.contactId).catch(() => {});
+                        if (session.chatAccountId) removeChatAltAccountFriend(session.chatAccountId, session.contactId);
+                        else {
+                            removeChatContact(session.contactId);
+                            // Fire-and-forget: AI reacts to being deleted
+                            triggerDeleteFriendReaction(session.contactId).catch(() => {});
+                        }
                         setShowConfirmDelete(false);
                         onDeleteFriend?.();
                     }}
@@ -1773,7 +2064,6 @@ export function ChatSettingsPanel({
                     <PageShell title="查找聊天记录" onBack={closeSearchPanel}>
                         <div className="px-4 pt-2 pb-3 flex items-center gap-2">
                             <input
-                                autoFocus
                                 type="text"
                                 placeholder="搜索聊天记录..."
                                 value={searchQuery}
@@ -1797,7 +2087,20 @@ export function ChatSettingsPanel({
                                 <Search size={20} strokeWidth={2.1} />
                             </button>
                         </div>
-                        <div className="flex flex-col gap-4 px-4 pb-4">
+                        <div className="chat-history-media-tags" role="group" aria-label="聊天记录标签">
+                            {([[null, "全部"], ["image", "图片"], ["audio", "语音"]] as const).map(([kind, label]) => (
+                                <button type="button" key={label} aria-pressed={searchMedia === kind} onClick={() => {
+                                    searchRunRef.current += 1;
+                                    setIsSearching(false);
+                                    setSearchMedia(kind);
+                                    setMediaQuery("");
+                                    setSearchQuery("");
+                                    setSubmittedSearchQuery("");
+                                }}>{label}</button>
+                            ))}
+                        </div>
+                        {searchMedia ? <ChatHistoryMedia key={`${session.id}:${searchMedia}:${mediaQuery}`} session={session} kind={searchMedia}
+                            query={mediaQuery} onJump={jumpToSearchMessage} /> : <div className="flex flex-col gap-4 px-4 pb-4">
                             {!searchMode && searchHistoryMessages.length === 0 && (
                                 <div className="ui-empty">
                                     <span className="menu-desc">暂无聊天记录</span>
@@ -1828,7 +2131,7 @@ export function ChatSettingsPanel({
                                     <span className="menu-desc">仅显示最近 {SEARCH_RESULT_LIMIT} 条结果</span>
                                 </div>
                             )}
-                        </div>
+                        </div>}
                     </PageShell>
                 </div>
                 </div>
@@ -1850,28 +2153,42 @@ export function ChatSettingsPanel({
                                     {effectiveUserAvatar ? <img src={effectiveUserAvatar} className="h-full w-full object-cover" alt="我的头像" /> : <ChatFallbackAvatar />}
                                 </div>
                                 <div className="mt-3 text-center ts-14 font-medium text-[var(--c-text-title)]">我的头像</div>
-                                <div className="mt-1 text-center ts-11 opacity-50">从相册更换</div>
+                                <div className="mt-1 text-center ts-11 opacity-50">仅当前私聊</div>
                             </button>
                             <button type="button" className="rounded-2xl bg-[var(--c-card-bg)] p-4 text-left shadow-sm" onClick={() => characterAvatarInputRef.current?.click()}>
                                 <div className="mx-auto h-16 w-16 overflow-hidden rounded-full bg-[var(--c-input)]">
-                                    {character?.avatar ? <img src={character.avatar} className="h-full w-full object-cover" alt="对方头像" /> : <ChatFallbackAvatar />}
+                                    {effectiveCharacterAvatar ? <img src={effectiveCharacterAvatar} className="h-full w-full object-cover" alt="对方头像" /> : <ChatFallbackAvatar />}
                                 </div>
                                 <div className="mt-3 text-center ts-14 font-medium text-[var(--c-text-title)]">{character?.name || "对方"}的头像</div>
-                                <div className="mt-1 text-center ts-11 opacity-50">直接更换</div>
+                                <div className="mt-1 text-center ts-11 opacity-50">仅聊天 APP</div>
                             </button>
                         </div>
+
+                        <div className="mt-3 flex items-center gap-2 rounded-xl bg-[var(--c-card-bg)] px-3 py-2">
+                            <div className="min-w-0 flex-1">
+                                <div className="ts-12 font-medium text-[var(--c-text-title)]">对方头像仅用于聊天 APP</div>
+                                <div className="mt-0.5 ts-10 opacity-55">关闭后恢复显示角色卡头像；已选专用头像会保留</div>
+                            </div>
+                            <Toggle checked={characterChatAvatarOnly} onChange={setCharacterChatAvatarOnly} />
+                        </div>
+                        {character?.chatAvatar && (
+                            <button type="button" className="mt-2 w-full rounded-xl py-2 ts-12 text-[var(--c-danger)]" onClick={clearCharacterChatAvatar}>清除对方聊天专用头像</button>
+                        )}
 
                         {session.userAvatarOverride && (
                             <button type="button" className="mt-3 w-full rounded-xl py-2 ts-12 text-[var(--c-danger)]" onClick={() => { updateSession({ userAvatarOverride: "" }); setAvatarRevision(value => value + 1); }}>我的头像恢复全局设置</button>
                         )}
-                        <div className="mt-3 flex items-center gap-3 rounded-2xl bg-[var(--c-card-bg)] px-4 py-3">
+                        {session.characterAvatarOverride && (
+                            <button type="button" className="mt-1 w-full rounded-xl py-2 ts-12 text-[var(--c-danger)]" onClick={() => { updateSession({ characterAvatarOverride: "" }); setAvatarRevision(value => value + 1); }}>对方头像恢复角色资料设置</button>
+                        )}
+                        <div className="mt-2 flex items-center gap-2 rounded-xl bg-[var(--c-card-bg)] px-3 py-2">
                             <div className="min-w-0 flex-1">
-                                <div className="ts-13 font-medium text-[var(--c-text-title)]">我更换头像后希望对方做出反应</div>
-                                <div className="mt-1 ts-11 opacity-55">默认开启，关闭后不会通知对方</div>
+                                <div className="ts-12 font-medium text-[var(--c-text-title)]">我更换头像后希望对方做出反应</div>
+                                <div className="mt-0.5 ts-10 opacity-55">开启后写入短期记忆并立即通知对方</div>
                             </div>
                             <Toggle checked={notifyAvatarChange} onChange={checked => { setNotifyAvatarChange(checked); updateSession({ notifyCharacterOnUserAvatarChange: checked }); }} />
                         </div>
-                        <p className="mt-3 px-1 ts-11 leading-5 opacity-55">你也可以在聊天中发送图片并暗示对方换头像，角色会根据人设自行决定是否采用。</p>
+                        <p className="mt-2 px-1 ts-10 leading-4 opacity-50">聊天中发送图片并暗示对方换头像时，角色仍会按人设自行决定。</p>
                         <input ref={ownAvatarInputRef} type="file" accept="image/*" className="hidden" onChange={event => void handleAvatarInput(event, "own")} />
                         <input ref={characterAvatarInputRef} type="file" accept="image/*" className="hidden" onChange={event => void handleAvatarInput(event, "character")} />
                     </div>

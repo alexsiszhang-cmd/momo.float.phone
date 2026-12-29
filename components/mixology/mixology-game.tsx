@@ -5,13 +5,13 @@
 // 装饰材料的 CSS 以 <style> 注入本画面容器（认 .mix-* 官方语义类）。
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ChevronLeft, Copy, History, MoreHorizontal, Pencil, Plus, RotateCcw, Send, Sun, WandSparkles, X } from "lucide-react";
+import { ChevronLeft, Copy, History, MoreHorizontal, Pencil, Plus, RotateCcw, Send, Settings2, Square, Sun, WandSparkles, X } from "lucide-react";
 import { continueMix, editMixTurn, generateMixReply, canReplayMixFrom, MIX_STORE_SNAPSHOT_TURNS, mixTurnRawText, recordMixPanelStore, refreshMixOpening, regenerateMixTail, rerollMixReply, rerunMixFilters, runMixEditSync, runMixSessionEnd, truncateMixAfterTurn } from "@/lib/mixology/engine";
 import { findMixConnector, getMixMaterial, getMixSession, isMixBuiltinId, listMixPickables, MIX_CABINET_UPDATED_EVENT, resolveMixRecipeMaterials, saveMixMaterial, saveMixSession } from "@/lib/mixology/storage";
 import { applyMixMacros, MIX_DEFAULT_USER_NAME } from "@/lib/mixology/assembler";
 import { buildMixConditionContext, pickActiveMixMaterials } from "@/lib/mixology/state";
 import { scopeMixCss } from "@/lib/mixology/css-scope";
-import { MIX_KIND_LABELS, MIX_SLOT_ORDER, mixEncoreRenderHtml, mixPanelLayoutOf, mixPanelSlotOf, mixSlotEntries, mixTurnEncoreBlocks, mixTurnTicketBlocks, type MixCharacterCard, type MixFilterRule, type MixMaterial, type MixMaterialKind, type MixMechanismMaterial, type MixPanelLayout, type MixSession, type MixSlotEntry, type MixState, type MixTicketMaterial, type MixTurn } from "@/lib/mixology/types";
+import { MIX_KIND_LABELS, MIX_SLOT_ORDER, mixEncoreRenderHtml, mixPanelLayoutOf, mixPanelSlotOf, mixSlotEntries, mixTurnEncoreBlocks, mixTurnTicketBlocks, type MixCharacterCard, type MixFilterRule, type MixMaterial, type MixMaterialKind, type MixMechanismMaterial, type MixPanelLayout, type MixSession, type MixSlotEntry, type MixState, type MixTicketMaterial, type MixTurn, type MixDialogueButton } from "@/lib/mixology/types";
 import { applyMixFilterRules, mixStreamText } from "@/lib/mixology/prose";
 import { MixProseView } from "./prose-view";
 import { MixRichText } from "./rich-text";
@@ -136,6 +136,7 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
     const [session, setSession] = useState<MixSession | null>(() => getMixSession(sessionId));
     const [input, setInput] = useState("");
     const [busy, setBusy] = useState(false);
+    const [stopping, setStopping] = useState(false);
     /**
      * 正在写的那一段。模型每吐一小段就回调一次，一个 token 重渲染一次太浪费，
      * 所以先攒在 ref 里，按帧合批推给界面。
@@ -346,10 +347,10 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
     }, [panels]);
 
     /**
-     * 回传轮数：默认不限（全部历史都发给模型），玩家在修改方案弹窗里调了才裁。
+     * 回传轮数默认不限，按对局保存。
      * 只裁请求内容，存储与界面回放完整；随对局保存。
      */
-    const [histOpen, setHistOpen] = useState(false);
+    const [dialogueSettingsOpen, setDialogueSettingsOpen] = useState(false);
     const setHistoryLimit = useCallback((limit: number | undefined) => {
         const current = getMixSession(sessionId);
         if (!current) return;
@@ -376,11 +377,26 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
      * 点击把这句话递进它的界面（sendMixDialogue），界面用 mix.mark 回报状态改图标。
      * 按钮位（header/inputbar-*）的面板关着时收不到，先替玩家打开再递。
      */
+    // 代码里登记的对白按钮（mix.dialogueButton）：materialId → 图标/提示。进局先拿上一次记住的，
+    // 代码跑起来重新登记后覆盖；按钮位面板关着代码没跑时，靠记住的那份先把按钮画出来
+    const [runtimeButtons, setRuntimeButtons] = useState<Record<string, MixDialogueButton>>(() => ({ ...(getMixSession(sessionId)?.dialogueButtons ?? {}) }));
+    const handleDialogueButton = useCallback((materialId: string, button: MixDialogueButton | null) => {
+        setRuntimeButtons((prev) => {
+            const same = button ? prev[materialId]?.icon === button.icon && (prev[materialId]?.title ?? "") === (button.title ?? "") : !prev[materialId];
+            if (same) return prev;
+            const next = { ...prev };
+            if (button) next[materialId] = button; else delete next[materialId];
+            const current = getMixSession(sessionId);
+            if (current) saveMixSession({ ...current, dialogueButtons: Object.keys(next).length ? next : undefined });
+            return next;
+        });
+    }, [sessionId]);
     const dialogueActions = useMemo(
         () => activeMechanisms
-            .filter((material) => material.dialogueButton?.icon && (material.trusted ? material.script?.trim() : material.panelHtml?.trim()))
-            .map((material) => ({ key: material.id, icon: material.dialogueButton!.icon, title: material.dialogueButton!.title || material.name })),
-        [activeMechanisms],
+            .map((material) => ({ material, button: runtimeButtons[material.id] ?? material.dialogueButton }))
+            .filter(({ material, button }) => button?.icon && (material.trusted ? material.script?.trim() : material.panelHtml?.trim()))
+            .map(({ material, button }) => ({ key: material.id, icon: button!.icon, title: button!.title || material.name })),
+        [activeMechanisms, runtimeButtons],
     );
     const [dialogueStates, setDialogueStates] = useState<Record<string, string>>({});
     const handlePanelMark = useCallback((materialId: string, id: string, state: string) => {
@@ -660,6 +676,7 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
         say: (text) => { const t = text.trim().slice(0, 2000); if (t) handlePanelSay(t); },
         toast: (text) => { const t = text.trim().slice(0, 120); if (t) onToast(t); },
         mark: (materialId, id, state) => handlePanelMark(materialId, id, state),
+        dialogueButton: (materialId, button) => handleDialogueButton(materialId, button),
         call: async (materialId, name, params) => {
             const material = getMixMaterial(materialId);
             const declared = material?.kind === "mechanism" ? material.connectors ?? [] : [];
@@ -686,7 +703,7 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
         stop: () => stopMixAudio(),
         charName: () => getMixSession(sessionId)?.charName ?? "",
         userName: () => getMixSession(sessionId)?.userName || MIX_DEFAULT_USER_NAME,
-    }), [sessionId, handlePanelStore, handlePanelState, handlePanelSay, handlePanelMark, onToast]);
+    }), [sessionId, handlePanelStore, handlePanelState, handlePanelSay, handlePanelMark, onToast, handleDialogueButton]);
 
     // 进对局建实例（材料改过会重建），离开时收掉
     useEffect(() => {
@@ -713,7 +730,7 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
     }
 
     const run = async (action: (signal: AbortSignal, commit: () => void, onDelta: (chunk: string) => void) => Promise<unknown>) => {
-        if (busy) return;
+        if (busyRef.current) return;
         const controller = new AbortController();
         abortRef.current = controller;
         setBusy(true);
@@ -722,6 +739,7 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
         setLive("");
         const commit = () => setSession(getMixSession(sessionId));
         const onDelta = (chunk: string) => {
+            if (controller.signal.aborted) return;
             liveRef.current += chunk;
             if (liveFrameRef.current) return;
             liveFrameRef.current = window.requestAnimationFrame(() => {
@@ -731,8 +749,7 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
         };
         try {
             const pending = action(controller.signal, commit, onDelta);
-            // 重说/回溯那几条在第一个 await 之前就落库了，立刻回读让界面先变；
-            // 发送那条的落库晚于这一拍（落杯前钩子是异步的），由引擎回调 commit 补上
+            // 玩家发言在落杯前钩子结束后落库，由引擎回调 commit 立即显示。
             commit();
             await pending;
             commit();
@@ -747,19 +764,39 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
             }
             liveRef.current = "";
             setLive("");
+            abortRef.current = null;
             busyRef.current = false;
             setBusy(false);
+            setStopping(false);
         }
     };
 
+    const stopGeneration = () => {
+        const controller = abortRef.current;
+        if (!controller || controller.signal.aborted) return;
+        setStopping(true);
+        controller.abort();
+    };
+
     const handleSend = () => {
+        if (busyRef.current) return;
         const text = input.trim();
         if (!text) return;
         setInput("");
         // 一开口就把落点钉到底：用户那一轮要等落杯前钩子跑完才落库，
         // 这中间界面还是「没人开过口」的样子，不钉住就会被拽回扉页顶上
         stickRef.current = "bottom";
-        void run((signal, commit, onDelta) => generateMixReply(sessionId, text, signal, commit, onDelta));
+        void run(async (signal, commit, onDelta) => {
+            let sent = false;
+            try {
+                await generateMixReply(sessionId, text, signal, () => {
+                    sent = true;
+                    commit();
+                }, onDelta);
+            } finally {
+                if (signal.aborted && !sent) setInput(text);
+            }
+        });
     };
 
     sayRef.current = (text: string) => {
@@ -1050,6 +1087,9 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                 <button type="button" className="mix-icon-btn" onClick={() => setBgTuneOpen((v) => !v)} aria-label="背景观感" title="背景观感">
                     <Sun size={19} />
                 </button>
+                <button type="button" className="mix-icon-btn" onClick={() => setDialogueSettingsOpen(true)} disabled={busy} aria-label="对话设置" title="对话设置">
+                    <Settings2 size={19} />
+                </button>
                 <button type="button" className="mix-icon-btn" onClick={() => setRecipeOpen(true)} disabled={busy} aria-label="修改方案" title="修改方案">
                     <MoreHorizontal size={20} />
                 </button>
@@ -1101,6 +1141,7 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                             onSay={handlePanelSay}
                             connectors={material.connectors}
                             onMark={handlePanelMark}
+                            onDialogueButton={handleDialogueButton}
                             onToast={onToast}
                         />
                     ))}
@@ -1135,6 +1176,7 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                             onSay={handlePanelSay}
                             connectors={material.connectors}
                             onMark={handlePanelMark}
+                            onDialogueButton={handleDialogueButton}
                             onToast={onToast}
                         />
                     </div>
@@ -1212,6 +1254,7 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                             onSay={handlePanelSay}
                             connectors={material.connectors}
                             onMark={handlePanelMark}
+                            onDialogueButton={handleDialogueButton}
                             onToast={onToast}
                         />
                     </div>
@@ -1238,6 +1281,7 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                             onSay={handlePanelSay}
                             connectors={material.connectors}
                             onMark={handlePanelMark}
+                            onDialogueButton={handleDialogueButton}
                             onToast={onToast}
                         />
                     ))}
@@ -1266,6 +1310,7 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                             onSay={handlePanelSay}
                             connectors={material.connectors}
                             onMark={handlePanelMark}
+                            onDialogueButton={handleDialogueButton}
                             onToast={onToast}
                             onBox={handlePanelBox}
                         />
@@ -1288,6 +1333,7 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                             onSay={handlePanelSay}
                             connectors={material.connectors}
                             onMark={handlePanelMark}
+                            onDialogueButton={handleDialogueButton}
                             onToast={onToast}
                         />
                     ))}
@@ -1354,10 +1400,43 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                         {layout.icon || "◈"}
                     </button>
                 ))}
-                <button type="button" className="mix-send-btn" onClick={handleSend} disabled={busy || !input.trim()} aria-label="发送">
-                    <Send size={16} />
-                </button>
+                {busy
+                    ? <button type="button" className="mix-send-btn" onClick={stopGeneration} disabled={stopping}
+                        aria-label={stopping ? "正在停止" : "停止生成"} title={stopping ? "正在停止" : "停止生成"}>
+                        <Square size={14} fill="currentColor" />
+                    </button>
+                    : <button type="button" className="mix-send-btn" onClick={handleSend} disabled={!input.trim()} aria-label="发送">
+                        <Send size={16} />
+                    </button>}
             </div>
+
+            {dialogueSettingsOpen && (
+                <div className="mix-sheet-mask" onClick={() => setDialogueSettingsOpen(false)}>
+                    <section className="mix-sheet" role="dialog" aria-modal="true" aria-label="对话设置"
+                        onClick={event => event.stopPropagation()} onKeyDown={event => {
+                            if (event.key === "Escape") setDialogueSettingsOpen(false);
+                        }}>
+                        <div className="mix-sheet-head">
+                            <div className="mix-sheet-title">对话设置</div>
+                            <button type="button" className="mix-icon-btn" onClick={() => setDialogueSettingsOpen(false)} aria-label="关闭" autoFocus>
+                                <X size={18} />
+                            </button>
+                        </div>
+                        <div className="mix-sheet-body">
+                            <div className="mix-histlimit">
+                                <label htmlFor="mix-history-limit">回传轮数</label>
+                                <input id="mix-history-limit" type="range" min={2} max={100} step={1}
+                                    value={session.historyLimit ?? 20} aria-valuetext={session.historyLimit ? `最近 ${session.historyLimit} 轮` : "全部"}
+                                    onChange={event => setHistoryLimit(Number(event.target.value))} />
+                                <b>{session.historyLimit ? `${session.historyLimit} 轮` : "全部"}</b>
+                                <button type="button" className="mix-dock-chip" aria-pressed={!session.historyLimit}
+                                    onClick={() => setHistoryLimit(undefined)}>全部</button>
+                            </div>
+                            <div className="mix-struct-note">此设置只影响本局发给模型的历史轮数，从下一次生成起生效。</div>
+                        </div>
+                    </section>
+                </div>
+            )}
 
             {/* 修改方案：换本局的槽位材料 */}
             {recipeOpen ? (
@@ -1380,35 +1459,12 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                                         </button>
                                     </>
                                 ) : null}
-                                <button
-                                    type="button"
-                                    className="mix-dock-chip"
-                                    data-on={session.historyLimit || histOpen ? "true" : undefined}
-                                    onClick={() => setHistOpen((v) => !v)}
-                                >
-                                    {session.historyLimit ? `回传近 ${session.historyLimit} 轮` : "回传全部历史"}
-                                </button>
                                 {mixSlotEntries(session.recipe.slots, "filter").length ? (
                                     <button type="button" className="mix-dock-chip" disabled={busy} onClick={() => setConfirm({ type: "refilter" })}>
                                         对历史重跑滤网
                                     </button>
                                 ) : null}
                             </div>
-                            {histOpen ? (
-                                <div className="mix-histlimit">
-                                    <span>回传轮数</span>
-                                    <input
-                                        type="range"
-                                        min={2}
-                                        max={60}
-                                        step={1}
-                                        value={session.historyLimit ?? 60}
-                                        onChange={(e) => setHistoryLimit(Number(e.target.value))}
-                                    />
-                                    <b>{session.historyLimit ?? "不限"}</b>
-                                    <button type="button" className="mix-dock-chip" onClick={() => setHistoryLimit(undefined)}>不限</button>
-                                </div>
-                            ) : null}
                             <div className="mix-bar-hint">左右滑动切换槽位 · 点击槽位整理材料、顺序与生效条件</div>
                             <div className="mix-wheel" ref={wheelRef} onScroll={handleWheelScroll}>
                                 {MIX_SLOT_ORDER.map((kind) => {

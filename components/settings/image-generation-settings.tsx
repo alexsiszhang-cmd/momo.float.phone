@@ -1,14 +1,20 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
-import { AlertCircle, Camera, ChevronDown, Image, Info, Plus, Power, RefreshCw, Save, ScanFace, Sparkles, Trash2, Upload } from "lucide-react";
+import { AlertCircle, Camera, ChevronDown, Image, Info, Plus, Power, RefreshCw, ScanFace, Sparkles, Trash2, Upload, UserRound } from "lucide-react";
 import type { ImageGenerationSettings as ImageGenerationSettingsType, NovelAiPreset, OpenAiImagePreset } from "@/lib/settings-types";
 import {
     DEFAULT_IMAGE_GENERATION_SETTINGS,
     DEFAULT_NOVELAI_PRESET,
+    loadApiConfigs,
     loadImageGenerationSettings,
+    loadUserIdentities,
     saveImageGenerationSettings,
 } from "@/lib/settings-storage";
+import { determineBaseUrl } from "@/lib/api-helpers";
+import type { UserIdentity } from "@/components/settings/user-identity";
+import { CHAT_ALT_ACCOUNTS_UPDATED_EVENT, loadChatAltAccounts, resolveChatAltAccountIdentity } from "@/lib/chat-alt-account-storage";
+import { resolveFaceCrop, normalizeFaceCrop, type FaceCrop } from "@/lib/face-crop";
 import { loadCharacters } from "@/lib/character-storage";
 import type { Character } from "@/lib/character-types";
 import { getChatImageFromIndexedDB, saveChatImageToIndexedDB } from "@/lib/chat-asset-storage";
@@ -22,6 +28,7 @@ import { Alert } from "@/components/ui/feedback";
 import { Input, Select, Textarea, Toggle } from "@/components/ui/form";
 import { ConfirmDialog, ContentDialog } from "@/components/ui/modal";
 import {
+    getNovelAiResolution,
     NOVELAI_COMMON_MODELS,
     NOVELAI_NOISE_SCHEDULE_OPTIONS,
     NOVELAI_RESOLUTION_OPTIONS,
@@ -66,12 +73,17 @@ type Status = { success: boolean; message: string };
 export function ImageGenerationSettings() {
     const [settings, setSettings] = useState<ImageGenerationSettingsType>(DEFAULT_IMAGE_GENERATION_SETTINGS);
     const [characters, setCharacters] = useState<Character[]>([]);
+    const [userIdentities, setUserIdentities] = useState<UserIdentity[]>([]);
     const [referencePreviews, setReferencePreviews] = useState<Record<string, string>>({});
+    const [userReferencePreviews, setUserReferencePreviews] = useState<Record<string, string>>({});
+    const [anchorPreviews, setAnchorPreviews] = useState<Record<string, string>>({});
     const [selectedCharacterId, setSelectedCharacterId] = useState<string | null>(null);
     const [cropCharacterId, setCropCharacterId] = useState<string | null>(null);
-    const [cropDraft, setCropDraft] = useState({ x: 0.27, y: 0.12, size: 0.46 });
+    const [cropUserIdentityId, setCropUserIdentityId] = useState<string | null>(null);
+    const [cropDraft, setCropDraft] = useState<FaceCrop>({ x: 0.27, y: 0.12, size: 0.46 });
     const [cropViewport, setCropViewport] = useState({ width: 0, height: 0 });
     const cropContainerRef = useRef<HTMLDivElement | null>(null);
+    const cropRectangle = resolveFaceCrop(cropDraft, cropViewport.width || 1, cropViewport.height || 1);
     const cropDragRef = useRef<{ pointerId: number; startX: number; startY: number; cropX: number; cropY: number } | null>(null);
     const characterListRef = useRef<HTMLDivElement | null>(null);
     const characterScrollDragRef = useRef<{
@@ -92,27 +104,23 @@ export function ImageGenerationSettings() {
     const [testPreviewUrl, setTestPreviewUrl] = useState<string | null>(null);
     const [pendingDeletePresetId, setPendingDeletePresetId] = useState<string | null>(null);
     const [pendingDeleteOpenAiPresetId, setPendingDeleteOpenAiPresetId] = useState<string | null>(null);
-    const [openAiDraft, setOpenAiDraft] = useState<OpenAiImagePreset | null>(null);
-    const openaiPresets = settings.openaiPresets?.length ? settings.openaiPresets : [{
-        id: "preset_openai_default",
-        name: "默认方案",
-        requestMode: settings.requestMode,
-        apiKey: settings.apiKey,
-        baseUrl: settings.baseUrl,
-        model: settings.model,
-        size: settings.size,
-        quality: settings.quality,
-        extraPrompt: settings.extraPrompt,
-    } satisfies OpenAiImagePreset];
+    const openaiPresets = useMemo<OpenAiImagePreset[]>(() => (
+        settings.openaiPresets?.length ? settings.openaiPresets : [{
+            id: "preset_openai_default",
+            name: "默认方案",
+            requestMode: settings.requestMode,
+            apiKey: settings.apiKey,
+            baseUrl: settings.baseUrl,
+            model: settings.model,
+            size: settings.size,
+            quality: settings.quality,
+            extraPrompt: settings.extraPrompt,
+        }]
+    ), [settings]);
     const activeOpenAiPresetId = settings.activeOpenAiPresetId && openaiPresets.some(p => p.id === settings.activeOpenAiPresetId)
         ? settings.activeOpenAiPresetId
         : openaiPresets[0].id;
     const activeOpenAiPreset = openaiPresets.find(p => p.id === activeOpenAiPresetId) || openaiPresets[0];
-    const editableOpenAiPreset = openAiDraft?.id === activeOpenAiPresetId ? openAiDraft : activeOpenAiPreset;
-    const isOpenAiPresetDirty = useMemo(
-        () => JSON.stringify(editableOpenAiPreset) !== JSON.stringify(activeOpenAiPreset),
-        [activeOpenAiPreset, editableOpenAiPreset],
-    );
 
     useEffect(() => {
         // Sync the ratio hint to the saved size on load, so the hint is present
@@ -141,14 +149,29 @@ export function ImageGenerationSettings() {
             const next = { ...loaded, openaiPresets: nextPresets, activeOpenAiPresetId: loadedActiveId, extraPrompt: syncedExtra };
             saveImageGenerationSettings(next);
             setSettings(next);
-            setOpenAiDraft({ ...nextPresets.find(preset => preset.id === loadedActiveId)! });
         } else {
             setSettings(loaded);
-            setOpenAiDraft({ ...loadedActivePreset });
         }
         const loadedCharacters = loadCharacters();
         setCharacters(loadedCharacters);
         setSelectedCharacterId(loadedCharacters[0]?.id || null);
+    }, []);
+
+    useEffect(() => {
+        const syncIdentities = () => setUserIdentities([
+            ...loadUserIdentities(),
+            ...loadChatAltAccounts().flatMap(account => {
+                const identity = account.deletedAt ? null : resolveChatAltAccountIdentity(account.id);
+                return identity ? [{ ...identity, name: `${identity.name}（小号）` }] : [];
+            }),
+        ]);
+        syncIdentities();
+        window.addEventListener("user-identities-updated", syncIdentities);
+        window.addEventListener(CHAT_ALT_ACCOUNTS_UPDATED_EVENT, syncIdentities);
+        return () => {
+            window.removeEventListener("user-identities-updated", syncIdentities);
+            window.removeEventListener(CHAT_ALT_ACCOUNTS_UPDATED_EVENT, syncIdentities);
+        };
     }, []);
 
     useEffect(() => {
@@ -164,6 +187,42 @@ export function ImageGenerationSettings() {
                 if (dataUrl) next[characterId] = dataUrl;
             }
             setReferencePreviews(next);
+        });
+        return () => { cancelled = true; };
+    }, [settings.characterReferences]);
+
+    useEffect(() => {
+        let cancelled = false;
+        const refs = settings.userReferences || {};
+        Promise.all(Object.entries(refs).map(async ([identityId, ref]) => {
+            const dataUrl = ref.assetId ? await getChatImageFromIndexedDB(ref.assetId) : null;
+            return [identityId, dataUrl] as const;
+        })).then(entries => {
+            if (cancelled) return;
+            const next: Record<string, string> = {};
+            for (const [identityId, dataUrl] of entries) {
+                if (dataUrl) next[identityId] = dataUrl;
+            }
+            setUserReferencePreviews(next);
+        });
+        return () => { cancelled = true; };
+    }, [settings.userReferences]);
+
+    useEffect(() => {
+        let cancelled = false;
+        const anchors = Object.values(settings.characterReferences || {})
+            .flatMap(reference => reference.anchors || [])
+            .filter(anchor => Boolean(anchor.assetId));
+        Promise.all(anchors.map(async anchor => {
+            const dataUrl = anchor.assetId ? await getChatImageFromIndexedDB(anchor.assetId) : null;
+            return [anchor.id, dataUrl] as const;
+        })).then(entries => {
+            if (cancelled) return;
+            const next: Record<string, string> = {};
+            for (const [anchorId, dataUrl] of entries) {
+                if (dataUrl) next[anchorId] = dataUrl;
+            }
+            setAnchorPreviews(next);
         });
         return () => { cancelled = true; };
     }, [settings.characterReferences]);
@@ -202,50 +261,43 @@ export function ImageGenerationSettings() {
         persist({ ...settings, ...patch });
     }, [persist, settings]);
 
-    const updateOpenAiDraft = useCallback((patch: Partial<OpenAiImagePreset>) => {
-        setOpenAiDraft(current => ({
-            ...(current?.id === activeOpenAiPresetId ? current : activeOpenAiPreset),
-            ...patch,
-        }));
-        setStatus(null);
-    }, [activeOpenAiPreset, activeOpenAiPresetId]);
-
-    const saveOpenAiPreset = useCallback(() => {
-        const savedPreset: OpenAiImagePreset = {
-            ...editableOpenAiPreset,
-            name: editableOpenAiPreset.name.trim() || "未命名预设",
-        };
-        const nextPresets = openaiPresets.map(preset => preset.id === activeOpenAiPresetId ? savedPreset : preset);
-        persist({ ...settings, openaiPresets: nextPresets, activeOpenAiPresetId, requestMode: savedPreset.requestMode, apiKey: savedPreset.apiKey, baseUrl: savedPreset.baseUrl, model: savedPreset.model, size: savedPreset.size, quality: savedPreset.quality, extraPrompt: savedPreset.extraPrompt });
-        setOpenAiDraft({ ...savedPreset });
-        setStatus({ success: true, message: `预设“${savedPreset.name}”已保存。` });
-    }, [activeOpenAiPresetId, editableOpenAiPreset, openaiPresets, persist, settings]);
+    const updateOpenAiPreset = useCallback((patch: Partial<OpenAiImagePreset>) => {
+        const nextPresets = openaiPresets.map(preset => preset.id === activeOpenAiPresetId ? { ...preset, ...patch } : preset);
+        const active = nextPresets.find(preset => preset.id === activeOpenAiPresetId) || nextPresets[0];
+        persist({ ...settings, openaiPresets: nextPresets, activeOpenAiPresetId, requestMode: active.requestMode, apiKey: active.apiKey, baseUrl: active.baseUrl, model: active.model, size: active.size, quality: active.quality, extraPrompt: active.extraPrompt });
+    }, [activeOpenAiPresetId, openaiPresets, persist, settings]);
 
     const addOpenAiPreset = useCallback(() => {
         const newId = `preset_openai_${Date.now()}`;
-        const newPreset = { ...editableOpenAiPreset, id: newId, name: `${editableOpenAiPreset.name || "默认方案"}（副本）` };
+        const newPreset = { ...activeOpenAiPreset, id: newId, name: `${activeOpenAiPreset.name || "默认方案"}（副本）` };
         persist({ ...settings, openaiPresets: [...openaiPresets, newPreset], activeOpenAiPresetId: newId, requestMode: newPreset.requestMode, apiKey: newPreset.apiKey, baseUrl: newPreset.baseUrl, model: newPreset.model, size: newPreset.size, quality: newPreset.quality, extraPrompt: newPreset.extraPrompt });
-        setOpenAiDraft({ ...newPreset });
-        setStatus({ success: true, message: `已新建预设“${newPreset.name}”。` });
-    }, [editableOpenAiPreset, openaiPresets, persist, settings]);
+    }, [activeOpenAiPreset, openaiPresets, persist, settings]);
 
-    const deleteOpenAiPreset = useCallback((presetId: string) => {
+    const importTextApiPreset = (configId: string) => {
+        const config = loadApiConfigs().find(item => item.id === configId);
+        if (!config || ["Google", "Anthropic"].includes(config.provider)) return;
+        const baseUrl = determineBaseUrl(config).trim().replace(/\/chat\/completions\/?$/i, "");
+        if (!baseUrl || !config.apiKey.trim()) return;
+        const preset: OpenAiImagePreset = {
+            id: `preset_openai_${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`}`,
+            name: `${config.name || config.provider} · 生图`,
+            baseUrl, apiKey: config.apiKey, model: "", requestMode: "server", size: "auto", quality: "auto", extraPrompt: "",
+        };
+        const { id: _id, name: _name, ...connection } = preset;
+        persist({ ...settings, ...connection, openaiPresets: [...openaiPresets, preset], activeOpenAiPresetId: preset.id });
+    };
+
+    const deleteOpenAiPreset = useCallback(() => {
         if (openaiPresets.length <= 1) return;
-        const deletedIndex = openaiPresets.findIndex(preset => preset.id === presetId);
-        if (deletedIndex < 0) return;
-        const next = openaiPresets.filter(preset => preset.id !== presetId);
-        const active = next[Math.min(deletedIndex, next.length - 1)];
+        const next = openaiPresets.filter(preset => preset.id !== activeOpenAiPresetId);
+        const active = next[0];
         persist({ ...settings, openaiPresets: next, activeOpenAiPresetId: active.id, requestMode: active.requestMode, apiKey: active.apiKey, baseUrl: active.baseUrl, model: active.model, size: active.size, quality: active.quality, extraPrompt: active.extraPrompt });
-        setOpenAiDraft({ ...active });
-        setStatus({ success: true, message: "预设已删除。" });
-    }, [openaiPresets, persist, settings]);
+    }, [activeOpenAiPresetId, openaiPresets, persist, settings]);
 
     const selectOpenAiPreset = useCallback((id: string) => {
         const active = openaiPresets.find(preset => preset.id === id);
         if (!active) return;
         persist({ ...settings, activeOpenAiPresetId: id, requestMode: active.requestMode, apiKey: active.apiKey, baseUrl: active.baseUrl, model: active.model, size: active.size, quality: active.quality, extraPrompt: active.extraPrompt });
-        setOpenAiDraft({ ...active });
-        setStatus(null);
     }, [openaiPresets, persist, settings]);
 
     // NovelAI 预设管理与状态
@@ -256,6 +308,8 @@ export function ImageGenerationSettings() {
         return {
             apiKey: nai?.apiKey || "",
             requestMode: nai?.requestMode || settings.requestMode,
+            customUrlEnabled: nai?.customUrlEnabled === true,
+            customUrl: nai?.customUrl || "",
             activePresetId: activePreset.id,
             presets,
             activePreset,
@@ -268,6 +322,8 @@ export function ImageGenerationSettings() {
             novelai: {
                 apiKey: naiSettings.apiKey,
                 requestMode: naiSettings.requestMode,
+                customUrlEnabled: naiSettings.customUrlEnabled,
+                customUrl: naiSettings.customUrl,
                 activePresetId: naiSettings.activePresetId,
                 presets: naiSettings.presets,
                 ...patch,
@@ -324,13 +380,13 @@ export function ImageGenerationSettings() {
 
     const fetchModels = async () => {
         setStatus(null);
-        if (!editableOpenAiPreset.apiKey.trim() || !editableOpenAiPreset.baseUrl.trim()) {
+        if (!activeOpenAiPreset.apiKey.trim() || !activeOpenAiPreset.baseUrl.trim()) {
             setStatus({ success: false, message: "请先填写 Base URL 和 API Key。" });
             return;
         }
         setIsFetchingModels(true);
         try {
-            const fetched = await fetchImageGenerationModels(editableOpenAiPreset);
+            const fetched = await fetchImageGenerationModels(activeOpenAiPreset);
             setModels(fetched);
             setStatus({
                 success: true,
@@ -369,26 +425,11 @@ export function ImageGenerationSettings() {
         setStatus(null);
         setIsTesting(true);
         try {
-            const testSettings: ImageGenerationSettingsType = settings.provider === "novelai"
-                ? { ...settings, enabled: true }
-                : {
-                    ...settings,
-                    enabled: true,
-                    requestMode: editableOpenAiPreset.requestMode,
-                    apiKey: editableOpenAiPreset.apiKey,
-                    baseUrl: editableOpenAiPreset.baseUrl,
-                    model: editableOpenAiPreset.model,
-                    size: editableOpenAiPreset.size,
-                    quality: editableOpenAiPreset.quality,
-                    extraPrompt: editableOpenAiPreset.extraPrompt,
-                    openaiPresets: openaiPresets.map(preset => preset.id === activeOpenAiPresetId ? editableOpenAiPreset : preset),
-                    activeOpenAiPresetId,
-                };
             const result = await generateImageFromConfiguredApi({
                 description: settings.provider === "novelai"
                     ? "1girl, solo, upper body, white coffee cup on the wooden table, soft window light"
                     : "一张放在桌面上的白色咖啡杯，柔和自然光，真实照片风格",
-                settings: testSettings,
+                settings: { ...settings, enabled: true },
             });
             if (!result) throw new Error("图像生成未返回结果。");
             if (testPreviewUrl) URL.revokeObjectURL(testPreviewUrl);
@@ -414,13 +455,52 @@ export function ImageGenerationSettings() {
                     assetId,
                     updatedAt: Date.now(),
                     enabled: true,
-                    selfieOnly: current?.selfieOnly !== false,
                     faceCrop,
                 },
             },
         });
         setCropDraft(faceCrop);
         setCropCharacterId(characterId);
+    };
+
+    const uploadUserReference = async (identityId: string, file: File) => {
+        const assetId = await saveChatImageToIndexedDB(file);
+        const current = settings.userReferences?.[identityId];
+        const faceCrop = current?.faceCrop || { x: 0.27, y: 0.12, size: 0.46 };
+        persist({
+            ...settings,
+            userReferences: {
+                ...(settings.userReferences || {}),
+                [identityId]: {
+                    ...current,
+                    assetId,
+                    updatedAt: Date.now(),
+                    enabled: true,
+                    faceCrop,
+                },
+            },
+        });
+        setCropDraft(faceCrop);
+        setCropViewport({ width: 0, height: 0 });
+        setCropUserIdentityId(identityId);
+    };
+
+    const updateUserReference = (
+        identityId: string,
+        patch: Partial<NonNullable<ImageGenerationSettingsType["userReferences"]>[string]>,
+    ) => {
+        const current = settings.userReferences?.[identityId];
+        persist({
+            ...settings,
+            userReferences: {
+                ...(settings.userReferences || {}),
+                [identityId]: {
+                    ...current,
+                    ...patch,
+                    updatedAt: Date.now(),
+                },
+            },
+        });
     };
 
     const updateCharacterReference = (
@@ -441,6 +521,42 @@ export function ImageGenerationSettings() {
         });
     };
 
+    type CharacterAnchor = NonNullable<ImageGenerationSettingsType["characterReferences"][string]["anchors"]>[number];
+
+    const updateCharacterAnchors = (characterId: string, anchors: CharacterAnchor[]) => {
+        updateCharacterReference(characterId, { anchors });
+    };
+
+    const addCharacterAnchor = (characterId: string) => {
+        const current = settings.characterReferences?.[characterId];
+        const anchors = current?.anchors || [];
+        updateCharacterAnchors(characterId, [...anchors, {
+            id: `anchor_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            name: "新锚点",
+            category: "accessory",
+            description: "",
+            enabled: true,
+            updatedAt: Date.now(),
+        }]);
+    };
+
+    const updateCharacterAnchor = (characterId: string, anchorId: string, patch: Partial<CharacterAnchor>) => {
+        const anchors = settings.characterReferences?.[characterId]?.anchors || [];
+        updateCharacterAnchors(characterId, anchors.map(anchor => anchor.id === anchorId
+            ? { ...anchor, ...patch, updatedAt: Date.now() }
+            : anchor));
+    };
+
+    const deleteCharacterAnchor = (characterId: string, anchorId: string) => {
+        const anchors = settings.characterReferences?.[characterId]?.anchors || [];
+        updateCharacterAnchors(characterId, anchors.filter(anchor => anchor.id !== anchorId));
+    };
+
+    const uploadCharacterAnchor = async (characterId: string, anchorId: string, file: File) => {
+        const assetId = await saveChatImageToIndexedDB(file);
+        updateCharacterAnchor(characterId, anchorId, { assetId, enabled: true });
+    };
+
     const openFaceCrop = (characterId: string) => {
         const crop = settings.characterReferences?.[characterId]?.faceCrop || { x: 0.27, y: 0.12, size: 0.46 };
         setCropDraft(crop);
@@ -448,10 +564,25 @@ export function ImageGenerationSettings() {
         setCropCharacterId(characterId);
     };
 
-    const updateCropViewport = () => {
-        const rect = cropContainerRef.current?.getBoundingClientRect();
-        if (rect) setCropViewport({ width: rect.width, height: rect.height });
+    const openUserFaceCrop = (identityId: string) => {
+        const crop = settings.userReferences?.[identityId]?.faceCrop || { x: 0.27, y: 0.12, size: 0.46 };
+        setCropDraft(crop);
+        setCropViewport({ width: 0, height: 0 });
+        setCropUserIdentityId(identityId);
     };
+
+    const updateCropViewport = () => {
+        const element = cropContainerRef.current;
+        if (element) setCropViewport({ width: element.clientWidth, height: element.clientHeight });
+    };
+
+    useEffect(() => {
+        const element = cropContainerRef.current;
+        if (!element || typeof ResizeObserver === "undefined") return;
+        const observer = new ResizeObserver(updateCropViewport);
+        observer.observe(element);
+        return () => observer.disconnect();
+    }, [cropCharacterId, cropUserIdentityId]);
 
     const handleCropPointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
         event.preventDefault();
@@ -460,21 +591,19 @@ export function ImageGenerationSettings() {
             pointerId: event.pointerId,
             startX: event.clientX,
             startY: event.clientY,
-            cropX: cropDraft.x,
-            cropY: cropDraft.y,
+            cropX: cropRectangle.x,
+            cropY: cropRectangle.y,
         };
     };
 
     const handleCropPointerMove = (event: ReactPointerEvent<HTMLButtonElement>) => {
         const drag = cropDragRef.current;
         if (!drag || drag.pointerId !== event.pointerId || !cropViewport.width || !cropViewport.height) return;
-        const side = cropDraft.size * Math.min(cropViewport.width, cropViewport.height);
-        const maxX = Math.max(0, 1 - side / cropViewport.width);
-        const maxY = Math.max(0, 1 - side / cropViewport.height);
-        setCropDraft(current => ({
-            ...current,
-            x: Math.max(0, Math.min(maxX, drag.cropX + (event.clientX - drag.startX) / cropViewport.width)),
-            y: Math.max(0, Math.min(maxY, drag.cropY + (event.clientY - drag.startY) / cropViewport.height)),
+        const rect = cropContainerRef.current?.getBoundingClientRect();
+        if (!rect?.width || !rect.height) return;
+        setCropDraft(normalizeFaceCrop({ ...cropRectangle,
+            x: drag.cropX + (event.clientX - drag.startX) / rect.width,
+            y: drag.cropY + (event.clientY - drag.startY) / rect.height,
         }));
     };
 
@@ -597,6 +726,32 @@ export function ImageGenerationSettings() {
                             )}
                         </div>
 
+                        <div className="flex flex-col gap-2">
+                            <label className="menu-desc ml-1">接口地址</label>
+                            <Select
+                                value={naiSettings.customUrlEnabled ? "custom" : "official"}
+                                onChange={(event) => {
+                                    updateNovelAi({ customUrlEnabled: event.target.value === "custom" });
+                                    setNaiTokenStatus(null);
+                                }}
+                            >
+                                <option value="official">NovelAI 官方地址</option>
+                                <option value="custom">自定义 URL</option>
+                            </Select>
+                            {naiSettings.customUrlEnabled && (
+                                <Input
+                                    type="url"
+                                    value={naiSettings.customUrl}
+                                    onChange={(event) => {
+                                        updateNovelAi({ customUrl: event.target.value });
+                                        setNaiTokenStatus(null);
+                                    }}
+                                    placeholder="https://example.com/ai/generate-image"
+                                />
+                            )}
+                            <span className="menu-desc ml-1">自定义 URL 需兼容 NovelAI 生图请求格式；分辨率、采样器、CFG、正负提示词及质量设置继续共用下方当前预设。</span>
+                        </div>
+
                         {/* 预设管理栏 */}
                         <div className="flex flex-col gap-2 rounded-xl bg-[var(--c-input)]/40 p-3 border border-[var(--c-card-border)]">
                             <div className="flex flex-col items-stretch gap-2 sm:flex-row sm:items-center sm:justify-between">
@@ -699,10 +854,57 @@ export function ImageGenerationSettings() {
                                 value={naiSettings.activePreset.resolution}
                                 onChange={(event) => updateActivePreset({ resolution: event.target.value })}
                             >
+                                {!NOVELAI_RESOLUTION_OPTIONS.some(opt => opt.value === naiSettings.activePreset.resolution) && (
+                                    <option value={naiSettings.activePreset.resolution}>
+                                        {naiSettings.activePreset.resolution}（自定义）
+                                    </option>
+                                )}
                                 {NOVELAI_RESOLUTION_OPTIONS.map(opt => (
                                     <option key={opt.value} value={opt.value}>{opt.label}</option>
                                 ))}
                             </Select>
+                            {naiSettings.customUrlEnabled && (() => {
+                                const current = getNovelAiResolution(naiSettings.activePreset.resolution);
+                                const updateDimension = (field: "width" | "height", rawValue: string) => {
+                                    const parsed = Number.parseInt(rawValue, 10);
+                                    if (!Number.isFinite(parsed)) return;
+                                    const value = Math.max(64, Math.min(4096, parsed));
+                                    const width = field === "width" ? value : current.width;
+                                    const height = field === "height" ? value : current.height;
+                                    updateActivePreset({ resolution: `${width}x${height}` });
+                                };
+                                return (
+                                    <div className="mt-2 grid grid-cols-2 gap-3 rounded-xl border border-[var(--c-card-border)] bg-[var(--c-input)]/35 p-3">
+                                        <div className="flex flex-col gap-1">
+                                            <label className="menu-desc ml-1">自定义宽度</label>
+                                            <Input
+                                                key={`nai-width-${current.width}`}
+                                                type="number"
+                                                min={64}
+                                                max={4096}
+                                                step={64}
+                                                defaultValue={current.width}
+                                                onBlur={(event) => updateDimension("width", event.target.value)}
+                                                onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
+                                            />
+                                        </div>
+                                        <div className="flex flex-col gap-1">
+                                            <label className="menu-desc ml-1">自定义高度</label>
+                                            <Input
+                                                key={`nai-height-${current.height}`}
+                                                type="number"
+                                                min={64}
+                                                max={4096}
+                                                step={64}
+                                                defaultValue={current.height}
+                                                onBlur={(event) => updateDimension("height", event.target.value)}
+                                                onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
+                                            />
+                                        </div>
+                                        <span className="menu-desc col-span-2 ml-1">自定义 URL 模式会按这里填写的宽高原样发送；建议使用 64 的倍数。</span>
+                                    </div>
+                                );
+                            })()}
                         </div>
 
                         <div className="grid grid-cols-2 gap-3">
@@ -810,12 +1012,21 @@ export function ImageGenerationSettings() {
                         <div className="flex flex-col gap-2 rounded-xl bg-[var(--c-input)]/40 p-3 border border-[var(--c-card-border)]">
                             <div className="flex flex-col items-stretch gap-2 sm:flex-row sm:items-center sm:justify-between">
                                 <label className="menu-label text-sm font-semibold">OpenAI API 配置预设</label>
-                                <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
+                                <div className="grid grid-cols-2 gap-2 sm:flex">
                                     <button type="button" onClick={addOpenAiPreset} className="ui-btn ui-btn-soft-action min-h-11 !px-3 !py-2 text-xs flex items-center gap-1"><Plus size={14} />新建预设</button>
-                                    <button type="button" onClick={saveOpenAiPreset} disabled={!isOpenAiPresetDirty} className="ui-btn ui-btn-primary min-h-11 !px-3 !py-2 text-xs flex items-center gap-1"><Save size={14} />保存预设</button>
                                     {openaiPresets.length > 1 && <button type="button" onClick={() => setPendingDeleteOpenAiPresetId(activeOpenAiPresetId)} className="ui-btn ui-btn-danger min-h-11 !px-3 !py-2 text-xs flex items-center gap-1"><Trash2 size={14} />删除预设</button>}
                                 </div>
                             </div>
+                            <label className="flex flex-col gap-1">
+                                <span className="menu-desc">从文字 API 方案新建生图预设</span>
+                                <Select value="" onChange={event => importTextApiPreset(event.target.value)}>
+                                    <option value="">选择文字 API 方案</option>
+                                    {loadApiConfigs().filter(item => !["Google", "Anthropic"].includes(item.provider)
+                                        && determineBaseUrl(item).trim() && item.apiKey.trim())
+                                        .map(item => <option key={item.id} value={item.id}>{item.name || item.provider}</option>)}
+                                </Select>
+                                <small className="menu-desc">复制地址和密钥到独立预设，再选择支持生图的模型。</small>
+                            </label>
                             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                                 <div className="flex flex-col gap-1">
                                     <span className="menu-desc ml-1">当前预设</span>
@@ -825,17 +1036,14 @@ export function ImageGenerationSettings() {
                                 </div>
                                 <div className="flex flex-col gap-1">
                                     <span className="menu-desc ml-1">预设备注</span>
-                                    <Input type="text" value={editableOpenAiPreset.name} onChange={(event) => updateOpenAiDraft({ name: event.target.value })} placeholder="未命名预设" />
+                                    <Input type="text" value={activeOpenAiPreset.name} onChange={(event) => updateOpenAiPreset({ name: event.target.value })} placeholder="未命名预设" />
                                 </div>
                             </div>
-                            <p className={`menu-desc ${isOpenAiPresetDirty ? "text-amber-600" : "opacity-70"}`}>
-                                {isOpenAiPresetDirty ? "当前有未保存的修改，请点击“保存预设”。" : "当前预设已保存。"}
-                            </p>
                         </div>
 
                         <div className="flex flex-col gap-1">
                             <label className="menu-desc ml-1">请求方式</label>
-                            <Select value={editableOpenAiPreset.requestMode} onChange={(event) => updateOpenAiDraft({ requestMode: event.target.value as ImageGenerationSettingsType["requestMode"] })}>
+                            <Select value={activeOpenAiPreset.requestMode} onChange={(event) => updateOpenAiPreset({ requestMode: event.target.value as ImageGenerationSettingsType["requestMode"] })}>
                                 <option value="server">服务端转发（推荐，可避免跨域报错）</option>
                                 <option value="direct">浏览器直连（需接口允许 CORS 跨域）</option>
                             </Select>
@@ -845,8 +1053,8 @@ export function ImageGenerationSettings() {
                             <label className="menu-desc ml-1">Base URL</label>
                             <Input
                                 type="url"
-                                value={editableOpenAiPreset.baseUrl}
-                                onChange={(event) => updateOpenAiDraft({ baseUrl: event.target.value })}
+                                value={activeOpenAiPreset.baseUrl}
+                                onChange={(event) => updateOpenAiPreset({ baseUrl: event.target.value })}
                                 placeholder="https://api.example.com/v1"
                             />
                         </div>
@@ -855,8 +1063,8 @@ export function ImageGenerationSettings() {
                             <label className="menu-desc ml-1">API Key</label>
                             <Input
                                 type="password"
-                                value={editableOpenAiPreset.apiKey}
-                                onChange={(event) => updateOpenAiDraft({ apiKey: event.target.value })}
+                                value={activeOpenAiPreset.apiKey}
+                                onChange={(event) => updateOpenAiPreset({ apiKey: event.target.value })}
                                 placeholder="sk-..."
                             />
                         </div>
@@ -867,8 +1075,8 @@ export function ImageGenerationSettings() {
                                 <div className="relative flex-1">
                                     <Input
                                         type="text"
-                                        value={editableOpenAiPreset.model}
-                                        onChange={(event) => updateOpenAiDraft({ model: event.target.value })}
+                                        value={activeOpenAiPreset.model}
+                                        onChange={(event) => updateOpenAiPreset({ model: event.target.value })}
                                         placeholder="gpt-image-2 / image2 / chatgpt-image-latest"
                                         className={likelyModels.length > 0 ? "w-full pr-9" : "w-full"}
                                     />
@@ -879,7 +1087,7 @@ export function ImageGenerationSettings() {
                                                 aria-label="选择拉取到的模型"
                                                 value=""
                                                 onChange={(event) => {
-                                                    if (event.target.value) updateOpenAiDraft({ model: event.target.value });
+                                                    if (event.target.value) updateOpenAiPreset({ model: event.target.value });
                                                 }}
                                                 className="absolute inset-y-0 right-0 w-10 cursor-pointer opacity-0"
                                             >
@@ -904,16 +1112,16 @@ export function ImageGenerationSettings() {
                         <div className="grid grid-cols-2 gap-3">
                             <div className="flex flex-col gap-1">
                                 <label className="menu-desc ml-1">尺寸</label>
-                                <Select value={editableOpenAiPreset.size} onChange={(event) => {
+                                <Select value={activeOpenAiPreset.size} onChange={(event) => {
                                         const size = event.target.value;
-                                        updateOpenAiDraft({ size, extraPrompt: withRatioHint(editableOpenAiPreset.extraPrompt, size) });
+                                        updateOpenAiPreset({ size, extraPrompt: withRatioHint(activeOpenAiPreset.extraPrompt, size) });
                                     }}>
                                     {SIZE_OPTIONS.map(option => <option key={option} value={option}>{option}</option>)}
                                 </Select>
                             </div>
                             <div className="flex flex-col gap-1">
                                 <label className="menu-desc ml-1">质量</label>
-                                <Select value={editableOpenAiPreset.quality} onChange={(event) => updateOpenAiDraft({ quality: event.target.value })}>
+                                <Select value={activeOpenAiPreset.quality} onChange={(event) => updateOpenAiPreset({ quality: event.target.value })}>
                                     {QUALITY_OPTIONS.map(option => <option key={option} value={option}>{option}</option>)}
                                 </Select>
                             </div>
@@ -922,8 +1130,8 @@ export function ImageGenerationSettings() {
                         <div className="flex flex-col gap-1">
                             <label className="menu-desc ml-1">补充提示词</label>
                             <Textarea
-                                value={editableOpenAiPreset.extraPrompt}
-                                onChange={(event) => updateOpenAiDraft({ extraPrompt: event.target.value })}
+                                value={activeOpenAiPreset.extraPrompt}
+                                onChange={(event) => updateOpenAiPreset({ extraPrompt: event.target.value })}
                                 placeholder="会和角色输出的图片描述一起发送给生图模型。"
                                 rows={4}
                             />
@@ -1060,6 +1268,89 @@ export function ImageGenerationSettings() {
             </div>
 
             <div className="flex flex-col gap-2">
+                <p className="settings-menu-section-title">User Identity Reference</p>
+                <div className="menu-group p-4 flex flex-col gap-3">
+                    <div>
+                        <div className="menu-label">用户参考图</div>
+                        <div className="menu-desc mt-1">角色生成合照、用户照片或共同自拍时，会按角色当前绑定的用户身份自动读取对应参考图。</div>
+                    </div>
+                    {userIdentities.length === 0 ? (
+                        <div className="ui-empty py-6">
+                            <UserRound size={22} />
+                            <span className="menu-desc">请先在“用户身份”中创建身份。</span>
+                        </div>
+                    ) : userIdentities.map(identity => {
+                        const reference = settings.userReferences?.[identity.id];
+                        const preview = userReferencePreviews[identity.id];
+                        return (
+                            <div key={identity.id} className="rounded-2xl border border-[var(--c-card-border)] bg-[var(--c-input)]/45 p-3">
+                                <div className="flex items-center gap-3">
+                                    <span className="h-12 w-12 shrink-0 overflow-hidden rounded-xl bg-[var(--c-page-body-bg)]">
+                                        {preview ? (
+                                            <img src={preview} alt="" className="h-full w-full object-cover" />
+                                        ) : identity.avatarUrl ? (
+                                            <img src={identity.avatarUrl} alt="" className="h-full w-full object-cover" />
+                                        ) : (
+                                            <span className="grid h-full w-full place-items-center text-[var(--c-icon)]"><UserRound size={20} /></span>
+                                        )}
+                                    </span>
+                                    <span className="min-w-0 flex-1">
+                                        <span className="menu-label block truncate">{identity.name || "未命名身份"}</span>
+                                        <span className="menu-desc block truncate">
+                                            {preview ? (reference?.enabled === false ? "参考图已关闭" : "参考图已启用") : "未上传独立参考图"}
+                                        </span>
+                                    </span>
+                                    {preview && (
+                                        <button
+                                            type="button"
+                                            className={`ui-btn !px-3 ${reference?.enabled === false ? "ui-btn-primary" : "ui-btn-outline"}`}
+                                            onClick={() => updateUserReference(identity.id, { enabled: reference?.enabled === false })}
+                                        >
+                                            <Power size={15} />
+                                        </button>
+                                    )}
+                                </div>
+                                <div className="mt-3 flex gap-2">
+                                    <button
+                                        type="button"
+                                        className="ui-btn ui-btn-soft-action flex-1"
+                                        onClick={() => {
+                                            const input = document.createElement("input");
+                                            input.type = "file";
+                                            input.accept = "image/*";
+                                            input.onchange = async () => {
+                                                const file = input.files?.[0];
+                                                if (file) await uploadUserReference(identity.id, file);
+                                            };
+                                            input.click();
+                                        }}
+                                    >
+                                        <Upload size={15} />
+                                        {preview ? "更换" : "上传参考图"}
+                                    </button>
+                                    {preview && (
+                                        <button type="button" className="ui-btn ui-btn-outline" onClick={() => updateUserReference(identity.id, { assetId: undefined })}>
+                                            <Trash2 size={15} />
+                                        </button>
+                                    )}
+                                </div>
+                                {preview && (
+                                    <button
+                                        type="button"
+                                        className="ui-btn ui-btn-outline mt-2 w-full"
+                                        onClick={() => openUserFaceCrop(identity.id)}
+                                    >
+                                        <ScanFace size={15} />
+                                        选取面部
+                                    </button>
+                                )}
+                            </div>
+                        );
+                    })}
+                </div>
+            </div>
+
+            <div className="flex flex-col gap-2">
                 <p className="settings-menu-section-title">Character Identity</p>
                 {settings.provider === "novelai" && (
                     <Alert variant="info">
@@ -1160,19 +1451,21 @@ export function ImageGenerationSettings() {
                             <span className="menu-desc ml-1">生成该角色图片时自动追加，OpenAI 与 NovelAI 均生效。</span>
                         </div>
 
-                        <div className="menu-item !px-0 !py-0">
-                            <span className="settings-tools-menu-copy">
-                                <span className="menu-label appearance-menu-item-label">非自拍照不使用参考图</span>
-                                <span className="menu-desc settings-tools-menu-desc">默认开启；合照、他拍、风景或物件图仅使用文字特征。</span>
-                            </span>
-                            <span className="menu-right settings-tools-menu-toggle">
-                                <Toggle
-                                    checked={selectedReference?.selfieOnly !== false}
-                                    onChange={(selfieOnly) => updateCharacterReference(selectedCharacter.id, { selfieOnly })}
-                                    className="settings-toggle-control"
-                                />
-                            </span>
-                        </div>
+                        {settings.provider === "novelai" && (
+                            <div className="menu-item !px-0 !py-0">
+                                <span className="settings-tools-menu-copy">
+                                    <span className="menu-label appearance-menu-item-label">NovelAI 使用人物专属提示词</span>
+                                    <span className="menu-desc settings-tools-menu-desc">关闭后 NAI 只使用当前画面描述与预设，不追加上方人物特征。</span>
+                                </span>
+                                <span className="menu-right settings-tools-menu-toggle">
+                                    <Toggle
+                                        checked={selectedReference?.novelAiFeaturePromptEnabled !== false}
+                                        onChange={(novelAiFeaturePromptEnabled) => updateCharacterReference(selectedCharacter.id, { novelAiFeaturePromptEnabled })}
+                                        className="settings-toggle-control"
+                                    />
+                                </span>
+                            </div>
+                        )}
 
                         {settings.provider !== "novelai" && (
                             <div className="flex gap-2">
@@ -1201,26 +1494,106 @@ export function ImageGenerationSettings() {
                                 )}
                             </div>
                         )}
+
+                        <div className="border-t border-[var(--c-card-border)] pt-4">
+                            <div className="mb-3 flex items-center justify-between gap-3">
+                                <div>
+                                    <div className="menu-label">特定锚点</div>
+                                    <div className="menu-desc mt-1">为角色固定重要配饰、衣物或外貌特征；图片与说明会一起用于生图。</div>
+                                </div>
+                                <button type="button" className="ui-btn ui-btn-outline shrink-0" onClick={() => addCharacterAnchor(selectedCharacter.id)}>
+                                    <Plus size={15} />
+                                    增加
+                                </button>
+                            </div>
+
+                            {(selectedReference?.anchors || []).length === 0 ? (
+                                <div className="rounded-xl bg-[var(--c-input)] px-3 py-5 text-center menu-desc">暂未添加锚点</div>
+                            ) : (
+                                <div className="flex flex-col gap-3">
+                                    {(selectedReference?.anchors || []).map(anchor => (
+                                        <div key={anchor.id} className="rounded-2xl border border-[var(--c-card-border)] bg-[var(--c-input)]/45 p-3">
+                                            <div className="flex items-start gap-3">
+                                                <button
+                                                    type="button"
+                                                    className="grid h-14 w-14 shrink-0 place-items-center overflow-hidden rounded-xl bg-[var(--c-page-body-bg)] text-[var(--c-icon)]"
+                                                    onClick={() => {
+                                                        const input = document.createElement("input");
+                                                        input.type = "file";
+                                                        input.accept = "image/*";
+                                                        input.onchange = async () => {
+                                                            const file = input.files?.[0];
+                                                            if (file) await uploadCharacterAnchor(selectedCharacter.id, anchor.id, file);
+                                                        };
+                                                        input.click();
+                                                    }}
+                                                >
+                                                    {anchorPreviews[anchor.id] ? (
+                                                        <img src={anchorPreviews[anchor.id]} alt="" className="h-full w-full object-cover" />
+                                                    ) : <Upload size={18} />}
+                                                </button>
+                                                <div className="min-w-0 flex-1 space-y-2">
+                                                    <Input
+                                                        value={anchor.name}
+                                                        onChange={event => updateCharacterAnchor(selectedCharacter.id, anchor.id, { name: event.target.value })}
+                                                        placeholder="锚点名称"
+                                                    />
+                                                    <Select
+                                                        value={anchor.category}
+                                                        onChange={event => updateCharacterAnchor(selectedCharacter.id, anchor.id, { category: event.target.value as CharacterAnchor["category"] })}
+                                                    >
+                                                        <option value="accessory">重要配饰</option>
+                                                        <option value="clothing">固定衣物</option>
+                                                        <option value="feature">身体/外貌特征</option>
+                                                        <option value="other">其他</option>
+                                                    </Select>
+                                                </div>
+                                                <button type="button" className="ui-bare-btn p-2 text-[var(--c-danger,#e5484d)]" onClick={() => deleteCharacterAnchor(selectedCharacter.id, anchor.id)}>
+                                                    <Trash2 size={17} />
+                                                </button>
+                                            </div>
+                                            <Textarea
+                                                value={anchor.description}
+                                                onChange={event => updateCharacterAnchor(selectedCharacter.id, anchor.id, { description: event.target.value })}
+                                                placeholder="说明这个锚点，例如：银色蛇形戒指，始终戴在右手食指，不要改变款式。"
+                                                rows={3}
+                                                className="mt-3"
+                                            />
+                                            <div className="mt-3 flex items-center justify-between gap-3">
+                                                <span className="menu-desc">{anchor.assetId ? "已上传图片" : "可只填文字说明，也可上传图片"}</span>
+                                                <Toggle
+                                                    checked={anchor.enabled !== false}
+                                                    onChange={enabled => updateCharacterAnchor(selectedCharacter.id, anchor.id, { enabled })}
+                                                    className="settings-toggle-control"
+                                                />
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
                     </div>
                 )}
             </div>
 
-            {cropCharacterId && referencePreviews[cropCharacterId] && (
+            {((cropCharacterId && referencePreviews[cropCharacterId]) || (cropUserIdentityId && userReferencePreviews[cropUserIdentityId])) && (
                 <ContentDialog
                     title="选取脸部锁定区域"
                     confirmLabel="保存选区"
                     cancelLabel="取消"
-                    onCancel={() => setCropCharacterId(null)}
+                    onCancel={() => { setCropCharacterId(null); setCropUserIdentityId(null); }}
                     onConfirm={() => {
-                        updateCharacterReference(cropCharacterId, { faceCrop: cropDraft, enabled: true });
+                        if (cropCharacterId) updateCharacterReference(cropCharacterId, { faceCrop: cropDraft, enabled: true });
+                        if (cropUserIdentityId) updateUserReference(cropUserIdentityId, { faceCrop: cropDraft, enabled: true });
                         setCropCharacterId(null);
+                        setCropUserIdentityId(null);
                     }}
                 >
                     <div className="flex flex-col gap-3">
-                        <p className="menu-desc">拖动方框覆盖角色脸部；发送参考图时只会截取这个区域，减少服装和背景干扰。</p>
+                        <p className="menu-desc">拖动选区覆盖{cropUserIdentityId ? "用户" : "角色"}脸部；宽度和高度可分别调整，不锁定比例。发送参考图时只截取该区域。</p>
                         <div ref={cropContainerRef} className="relative mx-auto w-fit max-h-[52vh] max-w-full overflow-hidden rounded-xl bg-black/80">
                             <img
-                                src={referencePreviews[cropCharacterId]}
+                                src={cropUserIdentityId ? userReferencePreviews[cropUserIdentityId] : referencePreviews[cropCharacterId!]}
                                 alt="参考图脸部选取"
                                 draggable={false}
                                 className="block max-h-[52vh] max-w-full select-none object-contain"
@@ -1232,10 +1605,10 @@ export function ImageGenerationSettings() {
                                     aria-label="拖动脸部选区"
                                     className="absolute cursor-move touch-none border-2 border-white bg-white/10 shadow-[0_0_0_999px_rgba(0,0,0,0.42)]"
                                     style={{
-                                        left: cropDraft.x * cropViewport.width,
-                                        top: cropDraft.y * cropViewport.height,
-                                        width: cropDraft.size * Math.min(cropViewport.width, cropViewport.height),
-                                        height: cropDraft.size * Math.min(cropViewport.width, cropViewport.height),
+                                        left: cropRectangle.x * cropViewport.width,
+                                        top: cropRectangle.y * cropViewport.height,
+                                        width: cropRectangle.width * cropViewport.width,
+                                        height: cropRectangle.height * cropViewport.height,
                                     }}
                                     onPointerDown={handleCropPointerDown}
                                     onPointerMove={handleCropPointerMove}
@@ -1246,21 +1619,39 @@ export function ImageGenerationSettings() {
                                 </button>
                             )}
                         </div>
-                        <label className="flex items-center gap-3 menu-desc">
-                            选区大小
-                            <input
-                                type="range"
-                                min="18"
-                                max="80"
-                                value={Math.round(cropDraft.size * 100)}
-                                onChange={(event) => setCropDraft(current => ({ ...current, size: Number(event.target.value) / 100 }))}
-                                className="flex-1"
-                            />
-                        </label>
+                        {(["width", "height"] as const).map(dimension => (
+                            <label key={dimension} className="flex items-center gap-3 menu-desc">
+                                选区{dimension === "width" ? "宽度" : "高度"}
+                                <input type="range" min="5" max="100" step="1" className="min-w-0 flex-1"
+                                    value={Math.round(cropRectangle[dimension] * 100)}
+                                    onChange={event => setCropDraft(normalizeFaceCrop({ ...cropRectangle, [dimension]: Number(event.target.value) / 100 }))} />
+                                <input type="number" aria-label={dimension === "width" ? "选区宽度百分比" : "选区高度百分比"}
+                                    min="5" max="100" step="1" className="ui-input" style={{ width: 70 }}
+                                    key={`${dimension}-${cropRectangle[dimension]}`}
+                                    defaultValue={Math.round(cropRectangle[dimension] * 100)}
+                                    onBlur={event => { if (event.target.value) setCropDraft(normalizeFaceCrop({ ...cropRectangle, [dimension]: Number(event.target.value) / 100 })); }}
+                                    onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); }} />％
+                            </label>
+                        ))}
                     </div>
                 </ContentDialog>
             )}
 
+            {pendingDeleteOpenAiPresetId && (
+                <ConfirmDialog
+                    title="确认删除预设？"
+                    message={`预设“${openaiPresets.find(p => p.id === pendingDeleteOpenAiPresetId)?.name || "未命名预设"}”删除后无法恢复，其中的 API Key 也会一起删除。`}
+                    icon={Trash2}
+                    variant="danger"
+                    confirmLabel="确认删除"
+                    cancelLabel="取消"
+                    onConfirm={() => {
+                        deleteOpenAiPreset();
+                        setPendingDeleteOpenAiPresetId(null);
+                    }}
+                    onCancel={() => setPendingDeleteOpenAiPresetId(null)}
+                />
+            )}
             {pendingDeletePresetId && (
                 <ConfirmDialog
                     title="确认删除预设？"
@@ -1286,7 +1677,7 @@ export function ImageGenerationSettings() {
                     confirmLabel="确认删除"
                     cancelLabel="取消"
                     onConfirm={() => {
-                        deleteOpenAiPreset(pendingDeleteOpenAiPresetId);
+                        deleteOpenAiPreset();
                         setPendingDeleteOpenAiPresetId(null);
                     }}
                     onCancel={() => setPendingDeleteOpenAiPresetId(null)}

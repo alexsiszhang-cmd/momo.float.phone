@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useContext, useCallback, useMemo } from "react";
-import { Plus, Upload, Download, Trash2, RotateCcw, ChevronLeft, ChevronDown, GripVertical, MessageSquare, AlertCircle, Maximize2, Copy, Replace, CheckSquare, Check, Filter, MoreHorizontal } from "lucide-react";
+import { Plus, Upload, Download, Trash2, RotateCcw, ChevronLeft, ChevronDown, GripVertical, MessageSquare, AlertCircle, Maximize2, Copy, Replace, CheckSquare, Check, Combine, Filter, MoreHorizontal } from "lucide-react";
 import {
     loadPresets,
     savePresets,
@@ -140,6 +140,41 @@ type PromptRenderItem =
     | { type: "item"; prompt: Prompt }
     | { type: "collapsed"; prompts: Prompt[]; groupKey: string; label: string }
     | { type: "collapse-header"; groupKey: string; label: string; count: number };
+
+/**
+ * 拖拽落点是「折叠行」或「展开组标题」时，换算成完整顺序里的目标下标。
+ * 这两种行不是条目本身：折叠行代表一整组条目，组标题下方紧跟的 count 行才是组内条目。
+ * 往下拖越过折叠行 → 落在这组之后；往上拖，或落在组标题上 → 落在这组第一条之前。
+ * 返回值沿用条目拖拽的约定：目标在拖动条目之后表示落在它后面，在之前表示落在它前面。
+ * 组内没有可作为落点的条目时返回 -1。
+ */
+function resolveGroupRowDropIndex(
+    renderItems: PromptRenderItem[],
+    fromRenderIndex: number,
+    toRenderIndex: number,
+    displayed: Prompt[],
+    fromIndex: number,
+    isMoving: (prompt: Prompt) => boolean,
+): number {
+    const target = renderItems[toRenderIndex];
+    if (!target || target.type === "item") return -1;
+    const members = target.type === "collapsed"
+        ? target.prompts
+        : renderItems
+            .slice(toRenderIndex + 1, toRenderIndex + 1 + target.count)
+            .flatMap(item => (item.type === "item" ? [item.prompt] : []));
+    const memberIndices = members
+        .filter(prompt => !isMoving(prompt))
+        .map(prompt => displayed.findIndex(entry => entry.identifier === prompt.identifier))
+        .filter(index => index >= 0);
+    if (memberIndices.length === 0) return -1;
+    if (target.type === "collapsed" && toRenderIndex > fromRenderIndex) {
+        const last = Math.max(...memberIndices);
+        return last > fromIndex ? last : last + 1;
+    }
+    const first = Math.min(...memberIndices);
+    return first < fromIndex ? first : first - 1;
+}
 
 function buildPromptRenderItems(
     preset: PresetConfig,
@@ -300,6 +335,10 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
     const [selectionPresetId, setSelectionPresetId] = useState<string | null>(null);
     const [confirmDeleteSelected, setConfirmDeleteSelected] = useState(false);
+    const [stitchOpen, setStitchOpen] = useState(false);
+    const [stitchSourcePresetId, setStitchSourcePresetId] = useState("");
+    const [stitchSelectedIds, setStitchSelectedIds] = useState<Set<string>>(new Set());
+    const [stitchInsertAfter, setStitchInsertAfter] = useState("__end__");
 
     // ── 按 App 筛选（高亮/仅显示/仅折叠/同类折叠） ──
     const [appFilterOpen, setAppFilterOpen] = useState(false);
@@ -536,6 +575,7 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
                             });
                         }
                         const prompt = { ...prompts[promptIdx] };
+                        const previousIdentifier = prompt.identifier;
                         if (subfield === "identifier") {
                             prompt.identifier = value;
                             handled = true;
@@ -584,8 +624,24 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
                         for (let pi = 0; pi < prompts.length; pi++) {
                             prompts[pi] = { ...prompts[pi], system_prompt: pi === firstSystemIdx };
                         }
-                        // Auto-generate prompt_order from array order
-                        preset.prompt_order = prompts.filter(p => p.identifier && !p.identifier.startsWith("_placeholder")).map(p => ({ identifier: p.identifier, enabled: true }));
+                        // 顺序表保留现有顺序与开关：被改名的条目映射到新 identifier，新条目追加到
+                        // 末尾，已不存在或仍是占位符的剔除。不能按数组顺序重建，否则用户拖好的顺序
+                        // 会被打回创建顺序，开关状态也会全部变成开启。
+                        const validIds = new Set(prompts.filter(p => p.identifier && !p.identifier.startsWith("_placeholder")).map(p => p.identifier));
+                        const seenIds = new Set<string>();
+                        const nextOrder: PromptOrderEntry[] = [];
+                        for (const entry of preset.prompt_order ?? []) {
+                            const id = entry.identifier === previousIdentifier ? prompt.identifier : entry.identifier;
+                            if (!validIds.has(id) || seenIds.has(id)) continue;
+                            seenIds.add(id);
+                            nextOrder.push({ identifier: id, enabled: entry.enabled !== false });
+                        }
+                        for (const p of prompts) {
+                            if (!validIds.has(p.identifier) || seenIds.has(p.identifier)) continue;
+                            seenIds.add(p.identifier);
+                            nextOrder.push({ identifier: p.identifier, enabled: true });
+                        }
+                        preset.prompt_order = nextOrder;
                     }
                 }
 
@@ -629,6 +685,74 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
         setEditingId(copy.id);
         setViewMode("detail");
     }, [persist, presets]);
+
+    const openStitching = useCallback((targetPresetId: string) => {
+        const source = presets.find((preset) => preset.id !== targetPresetId);
+        setStitchSourcePresetId(source?.id || "");
+        setStitchSelectedIds(new Set());
+        setStitchInsertAfter("__end__");
+        setStitchOpen(true);
+    }, [presets]);
+
+    const toggleStitchPrompt = (promptIdentifier: string) => {
+        setStitchSelectedIds((previous) => {
+            const next = new Set(previous);
+            if (next.has(promptIdentifier)) next.delete(promptIdentifier);
+            else next.add(promptIdentifier);
+            return next;
+        });
+    };
+
+    const importStitchedPrompts = () => {
+        const target = presets.find((preset) => preset.id === editingId);
+        const source = presets.find((preset) => preset.id === stitchSourcePresetId);
+        if (!target || !source) {
+            window.alert("请选择要导入条目的来源预设。");
+            return;
+        }
+        if (!stitchSelectedIds.size) {
+            window.alert("请至少选择一个要导入的条目。");
+            return;
+        }
+        const usedIdentifiers = new Set(target.prompts.map((prompt) => prompt.identifier));
+        const importedPrompts: Prompt[] = [];
+        const importedOrder: PromptOrderEntry[] = [];
+        for (const original of buildDisplayedPrompts(source)) {
+            if (!stitchSelectedIds.has(original.identifier)) continue;
+            const sourceOrder = source.prompt_order?.find((item) => item.identifier === original.identifier);
+            if (original.marker && usedIdentifiers.has(original.identifier)) {
+                window.alert(`当前预设已经有标记条目“${original.name || original.identifier}”，不能重复导入。`);
+                return;
+            }
+            let identifier = original.identifier;
+            if (usedIdentifiers.has(identifier)) {
+                const suffix = source.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+                identifier = `${identifier}__${suffix}`;
+                let counter = 2;
+                while (usedIdentifiers.has(identifier)) identifier = `${original.identifier}__${suffix}_${counter++}`;
+            }
+            usedIdentifiers.add(identifier);
+            importedPrompts.push({ ...JSON.parse(JSON.stringify(original)) as Prompt, identifier, system_prompt: false });
+            importedOrder.push({ identifier, enabled: sourceOrder?.enabled ?? original.enabled });
+        }
+
+        const baseOrder: PromptOrderEntry[] = target.prompt_order?.map((entry) => ({ ...entry }))
+            || target.prompts.map((prompt) => ({ identifier: prompt.identifier, enabled: prompt.enabled }));
+        for (const prompt of target.prompts) {
+            if (!baseOrder.some((entry) => entry.identifier === prompt.identifier)) {
+                baseOrder.push({ identifier: prompt.identifier, enabled: prompt.enabled });
+            }
+        }
+        const insertIndex = stitchInsertAfter === "__start__"
+            ? 0
+            : stitchInsertAfter === "__end__"
+                ? baseOrder.length
+                : Math.max(0, baseOrder.findIndex((entry) => entry.identifier === stitchInsertAfter) + 1);
+        const nextOrder = [...baseOrder];
+        nextOrder.splice(insertIndex, 0, ...importedOrder);
+        updatePreset(target.id, { prompts: [...target.prompts, ...importedPrompts], prompt_order: nextOrder });
+        setStitchOpen(false);
+    };
 
     useEffect(() => {
         if (viewMode !== "list") {
@@ -699,19 +823,30 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
         if (!preset) return;
         const fromRenderItem = promptRenderItems[fromRenderIndex];
         const toRenderItem = promptRenderItems[toRenderIndex];
-        if (fromRenderItem?.type !== "item" || toRenderItem?.type !== "item") return;
+        if (fromRenderItem?.type !== "item" || !toRenderItem) return;
 
         // DOM 索引来自当前筛选/折叠视图；先按 identifier 映射回完整顺序，避免拖错条目。
         const displayed = buildDisplayedPrompts(preset);
         const fromIndex = displayed.findIndex(prompt => prompt.identifier === fromRenderItem.prompt.identifier);
-        const toIndex = displayed.findIndex(prompt => prompt.identifier === toRenderItem.prompt.identifier);
-        if (fromIndex < 0 || toIndex < 0) return;
+        if (fromIndex < 0) return;
         const dragged = displayed[fromIndex];
-
-        let newDisplayed: Prompt[];
         const isBulk = selectMode
             && actionableSelectedIds.size > 1
             && actionableSelectedIds.has(dragged.identifier);
+        // 落在折叠行 / 展开组标题上时，它们不是条目，要换算成完整顺序里的位置，否则这次拖拽会被丢弃。
+        const toIndex = toRenderItem.type === "item"
+            ? displayed.findIndex(prompt => prompt.identifier === toRenderItem.prompt.identifier)
+            : resolveGroupRowDropIndex(
+                promptRenderItems,
+                fromRenderIndex,
+                toRenderIndex,
+                displayed,
+                fromIndex,
+                prompt => (isBulk ? actionableSelectedIds.has(prompt.identifier) : prompt.identifier === dragged.identifier),
+            );
+        if (toIndex < 0) return;
+
+        let newDisplayed: Prompt[];
         if (isBulk) {
             // 整组选中条目一起移动（选中集内部相对顺序保持不变）
             const selected = displayed.filter(p => actionableSelectedIds.has(p.identifier));
@@ -912,14 +1047,18 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
             injection_depth: 0,
             enabled: true,
         };
-        const newPrompts = [...(preset.prompts || []), newPrompt];
-        const newOrder = newPrompts.map(p => ({
+        // 顺序表以当前显示顺序为基础追加，不能按 prompts 数组重建：拖动排序只改
+        // prompt_order、不动数组，按数组重建会把用户拖好的顺序打回创建顺序。
+        const displayed = buildDisplayedPrompts(preset);
+        const newOrder = [...displayed, newPrompt].map(p => ({
             identifier: p.identifier,
-            enabled: preset.prompt_order
-                ? (preset.prompt_order.find(o => o.identifier === p.identifier)?.enabled ?? p.enabled)
-                : p.enabled,
+            enabled: p.identifier === newPrompt.identifier
+                ? true
+                : (preset.prompt_order
+                    ? (preset.prompt_order.find(o => o.identifier === p.identifier)?.enabled ?? p.enabled)
+                    : p.enabled),
         }));
-        updatePreset(preset.id, { prompts: newPrompts, prompt_order: newOrder });
+        updatePreset(preset.id, { prompts: [...(preset.prompts || []), newPrompt], prompt_order: newOrder });
     };
 
     const appendImportedPrompts = (preset: PresetConfig, raws: unknown[]) => {
@@ -940,11 +1079,15 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
             return { ...p, identifier: id };
         });
         const newPrompts = [...(preset.prompts || []), ...appended];
-        const newOrder = newPrompts.map(p => ({
+        // 同 createPromptAtEnd：以显示顺序为基础追加，保住用户拖好的顺序
+        const appendedIds = new Set(appended.map(p => p.identifier));
+        const newOrder = [...buildDisplayedPrompts(preset), ...appended].map(p => ({
             identifier: p.identifier,
-            enabled: preset.prompt_order
-                ? (preset.prompt_order.find(o => o.identifier === p.identifier)?.enabled ?? p.enabled)
-                : p.enabled,
+            enabled: appendedIds.has(p.identifier)
+                ? p.enabled
+                : (preset.prompt_order
+                    ? (preset.prompt_order.find(o => o.identifier === p.identifier)?.enabled ?? p.enabled)
+                    : p.enabled),
         }));
         updatePreset(preset.id, { prompts: newPrompts, prompt_order: newOrder });
         if (appended.length === 1) setEditingPromptId(appended[0].identifier);
@@ -1115,7 +1258,16 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
                         const enabledGenerationParameters = resolveEnabledGenerationParameters(preset);
                         return (
                             <div key={preset.id} className="flex flex-col gap-4 pb-[24px]">
-                                <div className="flex justify-center gap-2">
+                                <div className="flex flex-wrap justify-center gap-2">
+                                    <button
+                                        type="button"
+                                        onClick={() => openStitching(preset.id)}
+                                        disabled={presets.length < 2}
+                                        className="inline-flex h-10 items-center justify-center gap-1.5 rounded-[20px] border border-black/10 bg-white px-4 text-xs font-bold text-gray-800 shadow-sm transition-all hover:bg-gray-50 hover:shadow-md active:scale-95 disabled:cursor-not-allowed disabled:opacity-40"
+                                    >
+                                        <Combine size={15} strokeWidth={1.8} />
+                                        <span>缝合预设</span>
+                                    </button>
                                     <button
                                         type="button"
                                         onClick={() => duplicatePreset(preset)}
@@ -2069,6 +2221,70 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
                     </div>
                 </BottomSheet>
             )}
+
+            {stitchOpen && editingId && (() => {
+                const target = presets.find((preset) => preset.id === editingId);
+                const sourceChoices = presets.filter((preset) => preset.id !== editingId);
+                const source = sourceChoices.find((preset) => preset.id === stitchSourcePresetId) || sourceChoices[0];
+                if (!target) return null;
+                const sourcePrompts = source ? buildDisplayedPrompts(source) : [];
+                const targetPrompts = buildDisplayedPrompts(target);
+                return (
+                    <BottomSheet title={`缝合到“${target.name}”`} onClose={() => setStitchOpen(false)}>
+                        <div className="flex max-h-[72vh] flex-col gap-4 overflow-y-auto pb-2">
+                            <label className="flex flex-col gap-2">
+                                <span className="menu-label ts-12">从其他预设导入</span>
+                                <select className="ui-select" value={source?.id || ""} onChange={(event) => {
+                                    setStitchSourcePresetId(event.target.value);
+                                    setStitchSelectedIds(new Set());
+                                }}>
+                                    {sourceChoices.map((preset) => <option key={preset.id} value={preset.id}>{preset.name}</option>)}
+                                </select>
+                            </label>
+
+                            <div className="flex flex-col gap-2">
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className="menu-label ts-12">选择要导入的条目</span>
+                                    <span className="flex gap-2">
+                                        <button type="button" className="text-[11px] font-bold text-gray-600" onClick={() => setStitchSelectedIds(new Set(sourcePrompts.map((prompt) => prompt.identifier)))}>全选</button>
+                                        <button type="button" className="text-[11px] font-bold text-gray-400" onClick={() => setStitchSelectedIds(new Set())}>清空</button>
+                                    </span>
+                                </div>
+                                <div className="flex flex-col rounded-xl border border-black/10 bg-white px-2 py-2">
+                                    {sourcePrompts.map((prompt) => {
+                                        const checked = stitchSelectedIds.has(prompt.identifier);
+                                        const order = source?.prompt_order?.find((item) => item.identifier === prompt.identifier);
+                                        const enabled = order?.enabled ?? prompt.enabled;
+                                        return (
+                                            <label key={prompt.identifier} className="flex cursor-pointer items-start gap-2 rounded-lg px-2 py-2 hover:bg-black/[0.03]">
+                                                <input className="mt-0.5 accent-black" type="checkbox" checked={checked} onChange={() => toggleStitchPrompt(prompt.identifier)} />
+                                                <span className="min-w-0 flex-1">
+                                                    <span className="block truncate text-xs font-semibold text-gray-800">{prompt.name || prompt.identifier}</span>
+                                                    <span className="menu-desc ts-10 !mt-0">{prompt.marker ? "结构标记" : getPromptTagsInlineLabel(prompt)} · {enabled ? "导入后开启" : "导入后关闭"}</span>
+                                                </span>
+                                            </label>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+
+                            <label className="flex flex-col gap-2">
+                                <span className="menu-label ts-12">插入位置</span>
+                                <select className="ui-select" value={stitchInsertAfter} onChange={(event) => setStitchInsertAfter(event.target.value)}>
+                                    <option value="__start__">放在当前预设最前面</option>
+                                    {targetPrompts.map((prompt) => <option key={prompt.identifier} value={prompt.identifier}>放在“{prompt.name || prompt.identifier}”后面</option>)}
+                                    <option value="__end__">放在当前预设最后面</option>
+                                </select>
+                                <span className="menu-desc !mt-0">导入条目会保持它们在来源预设中的原有顺序。</span>
+                            </label>
+
+                            <button type="button" className="ui-btn ui-btn-primary w-full" onClick={importStitchedPrompts} disabled={!source || stitchSelectedIds.size === 0}>
+                                <Combine size={16} />导入所选 {stitchSelectedIds.size} 个条目
+                            </button>
+                        </div>
+                    </BottomSheet>
+                );
+            })()}
 
             {expandTarget && editingId && (() => {
                 const preset = presets.find(p => p.id === editingId);

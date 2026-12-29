@@ -172,16 +172,17 @@ export async function detectElementTone(el: HTMLElement): Promise<"light" | "dar
  * 按优先级查找当前可见的背景元素。
  * 更具体的（如聊天室）优先于更通用的（如 app 外壳）。
  */
-function findBgElements(shell: HTMLElement, activeApp: string | null): HTMLElement[] {
+function* findBgElements(shell: HTMLElement, activeApp: string | null): Generator<HTMLElement> {
   if (!activeApp) {
     // 主页 → 壁纸
     const wallpaper = shell.querySelector(".phone-wallpaper") as HTMLElement | null;
-    return wallpaper ? [wallpaper] : [];
+    if (wallpaper) yield wallpaper;
+    return;
   }
 
   // 按优先级：具体子页面 > app 容器 > workspace 兜底
   const selectors = [
-    '[class*="session-"]',        // 聊天室（z-20，最上层）
+    '.chat-room-wrapper, .story-app-shell', // Avoid matching every session name/time in the chat list.
     '.qa-app-shell',               // 工坊
     '.reading-app-surface',        // 阅读书架/阅读器（暖黄色背景）
     '.page-body',                  // 页面内容底色（page-shell 自身通常透明）
@@ -191,16 +192,15 @@ function findBgElements(shell: HTMLElement, activeApp: string | null): HTMLEleme
     '.phone-app-pane > *',        // 任何 app 最外层容器（改进 fallback）
   ];
 
-  const found: HTMLElement[] = [];
+  const seen = new Set<HTMLElement>();
   for (const sel of selectors) {
-    const elements = Array.from(shell.querySelectorAll(sel)) as HTMLElement[];
-    for (const el of elements) {
+    for (const el of shell.querySelectorAll<HTMLElement>(sel)) {
+      if (seen.has(el)) continue;
+      seen.add(el);
       const style = getComputedStyle(el);
-      const visible = style.display !== "none" && style.visibility !== "hidden" && el.getClientRects().length > 0;
-      if (visible && !found.includes(el)) found.push(el);
+      if (style.display !== "none" && style.visibility !== "hidden" && el.getClientRects().length) yield el;
     }
   }
-  return found;
 }
 
 let latestToneUpdate = 0;
@@ -222,10 +222,10 @@ export async function updateStatusBarTone(shell: HTMLElement, activeApp: string 
   const resolvedColor = color || { r: 248, g: 247, b: 242 };
   const tone = colorBrightness(resolvedColor) < 128 ? "dark" : "light";
 
-  shell.style.setProperty(
-    "--status-bar-color",
-    tone === "dark" ? "rgba(255,255,255,0.9)" : "#1a1a1a"
-  );
+  const foreground = tone === "dark" ? "rgba(255,255,255,0.9)" : "#1a1a1a";
+  if (shell.style.getPropertyValue("--status-bar-color") !== foreground) {
+    shell.style.setProperty("--status-bar-color", foreground);
+  }
 
   // Drive the browser/PWA status-bar background to follow the actual page color.
   // Chrome/Edge use this meta tag for the Android status bar in standalone/minimal-ui.
@@ -236,6 +236,7 @@ export async function updateStatusBarTone(shell: HTMLElement, activeApp: string 
       meta.name = "theme-color";
       document.head.appendChild(meta);
     }
-    meta.content = toHex(resolvedColor);
+    const value = toHex(resolvedColor);
+    if (meta.content !== value) meta.content = value;
   }
 }

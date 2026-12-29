@@ -1,4 +1,5 @@
 "use client";
+import { activityFor, hideWidget, observeActivity, registerPluginWidget } from "./floating-extensions";
 
 // lib/chat-plugin-runtime.ts
 // 聊天插件系统 · 运行时：加载执行、免刷新启停、ctx 构建、UI 坑位注册表、安全模式。
@@ -323,6 +324,8 @@ class ChatPluginRuntime {
             return once;
         };
 
+        const owner = {kind:"plugin" as const,id:pluginId,name:activePlugin.installed.manifest.name,
+            permissions:activePlugin.installed.manifest.permissions ?? []};
         const ctx: ChatPluginContext = {
             meta: {
                 id: pluginId,
@@ -392,6 +395,10 @@ class ChatPluginRuntime {
             },
 
             ui: {
+                registerFloating: spec => track(registerPluginWidget(owner,spec)),
+                hideFloating: () => hideWidget(owner),
+                getActivity: () => activityFor(owner),
+                onActivity: fn => track(observeActivity(owner,fn)),
                 toast: (text, opts) => {
                     const id = `t_${++this.toastSeq}`;
                     emitDom(CHAT_PLUGIN_TOAST_EVENT, { id, text: String(text), durationMs: opts?.durationMs });

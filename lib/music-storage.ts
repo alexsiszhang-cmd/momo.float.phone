@@ -10,6 +10,7 @@ export type MusicTrack = {
     duration: number;        // seconds
     coverUrl?: string;       // data URL or blob URL
     lyrics?: string;         // LRC format or plain text
+    tlyrics?: string;        // Translation LRC format
     liked: boolean;
     addedAt: string;         // ISO timestamp
     lastPlayedAt?: string;   // ISO timestamp
@@ -102,6 +103,7 @@ export async function updateTrackMeta(trackId: string, updates: Partial<MusicTra
 
 export async function markTrackPlayed(trackId: string, playedAt = new Date().toISOString()): Promise<void> {
     await updateTrackMeta(trackId, { lastPlayedAt: playedAt });
+    if (typeof window !== "undefined") window.dispatchEvent(new Event("music-library-updated"));
 }
 
 export async function toggleLike(trackId: string): Promise<boolean> {

@@ -1,5 +1,7 @@
 // lib/llm-prompt-assembler.ts
 
+import { listeningRoomPrompt, CHARACTER_LISTENING_INVITE_PROTOCOL } from "./listen-together";
+import { MUSIC_LISTENING_INSTRUCTION } from "./music-listening";
 import { Character } from "./character-types";
 import { ChatMessage } from "./chat-storage";
 import type { StateValue } from "./chat-storage";
@@ -100,8 +102,10 @@ export interface AssemblerInput {
     phoneAppLabel?: string;
     phoneSnapshotSummary?: string;
     phoneLastRefreshAt?: string;
-    characterRelations?: string;          // formatted world-group relationship marker
-    dwellingContext?: string;               // formatted dwelling layout snapshot for cross-app reference
+    /** null = explicitly disable the automatic relationship lookup (used by isolated story branches). */
+    characterRelations?: string | null;   // formatted world-group relationship marker
+    /** null = explicitly disable the automatic dwelling lookup (used by isolated story branches). */
+    dwellingContext?: string | null;      // formatted dwelling layout snapshot for cross-app reference
     dwellingRoom?: string;
     dwellingFurniture?: string;
     dwellingItem?: string;
@@ -413,8 +417,8 @@ function getMarkerContent(
     longTermMemories?: string,
     regexGroups?: RegexConfig[],
     regexCtx?: RegexContext,
-    characterRelations?: string,
-    dwellingContext?: string,
+    characterRelations?: string | null,
+    dwellingContext?: string | null,
 ): string | null {
     switch (identifier) {
         case "charDescription":
@@ -440,10 +444,12 @@ function getMarkerContent(
         case "memoryLongTerm":
             return longTermMemories?.trim() || null;
         case "characterRelations": {
+            if (characterRelations === null) return null;
             const relations = characterRelations?.trim() || formatCharacterRelationsForPrompt(character.id).trim();
             return relations || null;
         }
         case "dwellingContext": {
+            if (dwellingContext === null) return null;
             if (dwellingContext?.trim()) return dwellingContext;
             // Auto-load from in-memory cache if not explicitly provided
             const cached = readDwellingLayoutCache(character.id);
@@ -889,6 +895,13 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     // 仅在完全未选择预设时保持注入兜底。
     const historyInjectionEnabled = !preset
         || (historyMarkerPrompt ? isPromptEnabled(historyMarkerPrompt, preset.prompt_order) : false);
+    // Only suppress a repeated summary when it is actually in an enabled prompt block.
+    // Keep the calendar date and leave stored memories untouched.
+    const calendarLine = (text:string) => text.split("\n").map(line=>{
+        const match=line.match(/^(?:重要经历索引 )?(\d{4}-\d\d-\d\d) (.{5,})$/);
+        if(!match || !blocks.some(block=>typeof block.text==="string" && block.text.includes(match[2])))return line;
+        return match[1]+" "+match[2].slice(0,4)+"…（见上文记忆）";
+    }).join("\n");
     const useChronologicalShortTerm = Boolean(input.unifiedRecentItems && input.unifiedRecentItems.length > 0);
 
     if (!historyInjectionEnabled) {
@@ -896,7 +909,8 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     } else if (useChronologicalShortTerm) {
         pushChronologicalShortTermBlocks({
             blocks,
-            items: input.unifiedRecentItems!,
+            items: input.unifiedRecentItems!.map(item=>item.kind==="event"&&item.sourceTag==="memory_calendar"
+                ? {...item,text:calendarLine(item.text)}:item),
             history,
             resolvedUserName,
             characterName: character.name,
@@ -907,7 +921,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         });
     } else if (preset) {
         // Wrap chat history section in XML tags with per-feature recent blocks
-        const rb = input.recentBlocks ?? [];
+        const rb = (input.recentBlocks ?? []).map(b=>b.tag==="memory_calendar"?{...b,content:calendarLine(b.content)}:b);
         const lastBlock = rb.length > 0 ? rb[rb.length - 1] : null;
         // The last block wraps history (if it has empty content); others are complete blocks
         const historyWrapperTag = lastBlock && !lastBlock.content ? lastBlock.tag : null;
@@ -1011,6 +1025,13 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
                 } else {
                     body = formatRichMediaForHistory(msg, resolvedUserName, character?.name || "对方");
                 }
+            }
+
+            // 仿真拉黑：被用户拒收的角色消息在提示词历史里显式标注，
+            // 模型每轮都能看到自己消息被拒收的直接证据，持续保持被拉黑的知情状态
+            if (msg.role === "assistant" && msg.status === "rejected") {
+                const rejectedMark = "[系统标注：这条消息已发出，但被对方拒收了]";
+                body = body.trim() ? `${body}\n${rejectedMark}` : rejectedMark;
             }
 
             if (!body.trim() && !imageUrl) return;
@@ -1130,6 +1151,17 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         }
     }
 
+    if (appId === "chat" && activeTags.includes("text") && history.at(-1)?.sessionId) {
+        finalPayload.push({ role: "system", content: CHARACTER_LISTENING_INVITE_PROTOCOL, _debugMeta: { marker: "character_listening_invite" } });
+    }
+    const together = appId === "chat" ? (typeof listeningRoomPrompt === "function" ? listeningRoomPrompt(character.id, history.at(-1)?.sessionId) : "") : "";
+    if (together || history.some(message => message.listeningContext || message.mediaType === "music_share" || message.mediaType === "music")) {
+        finalPayload.push({ role: "system", content: MUSIC_LISTENING_INSTRUCTION, _debugMeta: { marker: "music_listening" } });
+    }
+    if (appId === "chat" && together) {
+        finalPayload.push({ role: "system", content: together, _debugMeta: { marker: "listen_together" } });
+    }
+
     return finalPayload;
 }
 
@@ -1159,13 +1191,21 @@ export function formatRichMediaForHistory(msg: ChatMessage, userName: string, ch
                 ? `[礼物:${giftName}:${d.recipientName}]`
                 : `[礼物:${giftName}]`;
         }
+        case "listening_invite": {
+            const invite = d?.listeningInvite;
+            const songDesc = invite?.title ? `《${invite.title}》${invite.artist ? " · " + invite.artist : ""}` : "";
+            const actionDesc = invite?.response === "accepted" ? "已接受" : invite?.response === "declined" ? "已婉拒" : "等待回应";
+            return `[一起听邀请${songDesc ? ":" + songDesc : ""} (${actionDesc})]`;
+        }
         case "payment_request":
-            return formatShoppingPaymentRequestHistory({
-                amount: d?.amount,
-                amountLabel: d?.paymentRequestAmountLabel,
-                items: d?.paymentRequestItems,
-                itemsText: d?.paymentRequestItemsText,
-            });
+            return typeof formatShoppingPaymentRequestHistory === "function"
+                ? formatShoppingPaymentRequestHistory({
+                    amount: d?.amount,
+                    amountLabel: d?.paymentRequestAmountLabel,
+                    items: d?.paymentRequestItems,
+                    itemsText: d?.paymentRequestItemsText,
+                })
+                : "[代付请求]";
         case "contact_card":
             return `[名片:${d?.contactCardName || d?.label || "联系人"}]`;
         case "app_card": {
@@ -1208,7 +1248,8 @@ export function formatRichMediaForHistory(msg: ChatMessage, userName: string, ch
         }
         case "music_share": {
             const mTitle = d?.musicTitle || "未知歌曲";
-            return `[音乐分享:${mTitle}]`;
+            const context = msg.listeningContext ?? d?.listeningContext;
+            return `[音乐分享:${mTitle}]${context?.reference?.text ? `\n用户分享的歌词：“${context.reference.text}”` : ""}${msg.content.trim() ? `\n附言：${msg.content.trim()}` : ""}`;
         }
         case "xiaohongshu_note_share":
             return formatXiaohongshuShareForPrompt({

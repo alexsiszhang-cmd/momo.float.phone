@@ -1,12 +1,22 @@
+import { startActivity } from "./runtime-activity";
+import { imageCallServerResult, loadImageCalls, markImageCall, startImageCall } from "./image-call-log";
 import type { ImageGenerationSettings, NovelAiPreset } from "./settings-types";
-import { loadBindingConfig, loadImageGenerationSettings, resolveBinding, DEFAULT_NOVELAI_PRESET } from "./settings-storage";
+import { loadBindingConfig, loadImageGenerationSettings, loadUserIdentities, resolveBinding, DEFAULT_NOVELAI_PRESET } from "./settings-storage";
 import { applyImageGenerationBinding } from "./image-generation-binding";
+import { loadChatScope } from "./chat-scope-storage";
+import type { UserIdentity } from "@/components/settings/user-identity";
 import JSZip from "jszip";
 import { getChatImageFromIndexedDB } from "./chat-asset-storage";
 import { storeMediaBlob } from "./media-cache-storage";
 import { throwIfAborted } from "./abort-utils";
+import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { sha256TextHex } from "./sha256-stream";
+import { faceCropPixels, type FaceCrop } from "./face-crop";
+import { descriptionNeedsUserReference } from "./image-reference-selection";
+import { cleanImageBase64, extractGeneratedImage, readImageStreamResult } from "./image-generation-response";
 import {
   NOVELAI_COMMON_MODELS,
+  NOVELAI_DEFAULT_RESOLUTION,
   getNovelAiResolution,
   normalizeNovelAiModel,
   normalizeNovelAiNoiseSchedule,
@@ -22,18 +32,69 @@ export type ImageGenerationResult = {
   mimeType: string;
   prompt: string;
   usedReferenceImage: boolean;
+  requestId?: string;
   revisedPrompt?: string;
 };
-
-type ExtractedImage =
-  | { kind: "b64"; b64: string; mimeType?: string; revisedPrompt?: string }
-  | { kind: "url"; url: string; revisedPrompt?: string };
 
 type ImageGenerationApiResponse = {
   b64: string;
   mimeType?: string;
   revisedPrompt?: string;
 };
+
+const PENDING_IMAGE_RESULTS_KEY = "ai_phone_pending_image_results_v1";
+registerKvMigration(PENDING_IMAGE_RESULTS_KEY);
+type PendingImageResult = { url: string; revisedPrompt?: string; logId?: string };
+const pendingImageResults = new Map<string, PendingImageResult>();
+
+async function imageResultKey(params: { settings: ImageGenerationSettings; prompt: string; referenceImageDataUrl: string | null }): Promise<string> {
+  // Only the digest is persisted; credentials and reference pictures are never stored here.
+  const { settings, prompt, referenceImageDataUrl } = params;
+  const input = JSON.stringify([settings.baseUrl, settings.apiKey, settings.model, settings.size, settings.quality, prompt, referenceImageDataUrl]);
+  if (!globalThis.crypto?.subtle) return sha256TextHex(input);
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function pendingResult(key: string): PendingImageResult | undefined {
+  if (pendingImageResults.has(key)) return pendingImageResults.get(key);
+  try {
+    const saved = JSON.parse(kvGet(PENDING_IMAGE_RESULTS_KEY) || "{}") as Record<string, PendingImageResult>;
+    return saved[key];
+  } catch { return undefined; }
+}
+
+function savePendingResult(key: string, result?: PendingImageResult): void {
+  if (result) pendingImageResults.set(key, result);
+  else pendingImageResults.delete(key);
+  try {
+    const saved = JSON.parse(kvGet(PENDING_IMAGE_RESULTS_KEY) || "{}") as Record<string, PendingImageResult>;
+    if (result) saved[key] = result;
+    else delete saved[key];
+    kvSet(PENDING_IMAGE_RESULTS_KEY, JSON.stringify(saved));
+  } catch { /* Keep the in-memory copy if local persistence is unavailable. */ }
+}
+
+async function recoverImageResult(key: string, result: PendingImageResult, signal?: AbortSignal): Promise<ImageGenerationApiResponse> {
+  savePendingResult(key, result);
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(onAbort, 60_000);
+  try {
+    throwIfAborted(signal);
+    const downloaded = await fetchImageUrlAsBase64(result.url, controller.signal);
+    savePendingResult(key);
+    return { ...downloaded, revisedPrompt: result.revisedPrompt };
+  } catch (error) {
+    throwIfAborted(signal);
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`图片已生成，但下载失败：${detail}。保持相同配置和提示词重试将只下载原图，不会重新生图；若地址已过期，请先到 API 后台保存原图。`);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
 
 const IMAGE_MODEL_HINTS = [
   "image",
@@ -97,7 +158,7 @@ function loadDataUrlImage(dataUrl: string): Promise<HTMLImageElement> {
 
 async function normalizeReferenceImageForEdit(
   dataUrl: string,
-  crop?: { x: number; y: number; size: number },
+  crop?: FaceCrop,
 ): Promise<string> {
   if (!crop && dataUrlMimeType(dataUrl) === "image/png") return dataUrl;
   if (typeof document === "undefined") return dataUrl;
@@ -109,20 +170,13 @@ async function normalizeReferenceImageForEdit(
     if (!width || !height) return dataUrl;
 
     const canvas = document.createElement("canvas");
-    const normalizedSize = crop ? Math.max(0.18, Math.min(1, crop.size)) : 1;
-    const sourceSize = Math.max(1, Math.round(Math.min(width, height) * normalizedSize));
-    const sourceX = crop
-      ? Math.round(Math.max(0, Math.min(width - sourceSize, crop.x * width)))
-      : 0;
-    const sourceY = crop
-      ? Math.round(Math.max(0, Math.min(height - sourceSize, crop.y * height)))
-      : 0;
-    canvas.width = crop ? sourceSize : width;
-    canvas.height = crop ? sourceSize : height;
+    const region = crop ? faceCropPixels(crop, width, height) : { x: 0, y: 0, width, height };
+    canvas.width = region.width;
+    canvas.height = region.height;
     const context = canvas.getContext("2d");
     if (!context) return dataUrl;
     if (crop) {
-      context.drawImage(image, sourceX, sourceY, sourceSize, sourceSize, 0, 0, sourceSize, sourceSize);
+      context.drawImage(image, region.x, region.y, region.width, region.height, 0, 0, region.width, region.height);
     } else {
       context.drawImage(image, 0, 0, width, height);
     }
@@ -132,8 +186,65 @@ async function normalizeReferenceImageForEdit(
   }
 }
 
-function isLikelySelfieDescription(description: string): boolean {
-  return /(自拍|自拍照|对镜|镜子前|手机前置|前置镜头|举着手机|selfie|mirror\s*selfie|front[- ]facing)/i.test(description);
+async function combineReferenceImagesForEdit(
+  references: Array<{ dataUrl: string; label: string }>,
+  requireAll = false,
+): Promise<string | null> {
+  if (references.length === 0) return null;
+  if (references.length > 12) throw new Error("本张画面的参考图超过12张，请减少出镜角色或选择纯文字生图。");
+  if (references.length === 1) return references[0].dataUrl;
+  try {
+    const items = await Promise.all(references.map(async reference => ({
+      ...reference,
+      image: await loadDataUrlImage(reference.dataUrl),
+    })));
+    const columns = Math.min(2, items.length);
+    const rows = Math.ceil(items.length / columns);
+    const cell = 512;
+    const labelHeight = 46;
+    const gap = 12;
+    const canvas = document.createElement("canvas");
+    canvas.width = columns * cell + (columns + 1) * gap;
+    canvas.height = rows * (cell + labelHeight) + (rows + 1) * gap;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("无法创建参考图画布");
+    context.fillStyle = "#f5f5f5";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    items.forEach((item, index) => {
+      const column = index % columns;
+      const row = Math.floor(index / columns);
+      const x = gap + column * cell;
+      const y = gap + row * (cell + labelHeight);
+      context.fillStyle = "#ffffff";
+      context.fillRect(x, y, cell, cell + labelHeight);
+      const width = item.image.naturalWidth || item.image.width;
+      const height = item.image.naturalHeight || item.image.height;
+      const scale = Math.min(cell / width, cell / height);
+      const drawWidth = width * scale;
+      const drawHeight = height * scale;
+      context.drawImage(item.image, x + (cell - drawWidth) / 2, y + (cell - drawHeight) / 2, drawWidth, drawHeight);
+      context.fillStyle = "#111111";
+      context.font = "600 24px sans-serif";
+      context.textAlign = "center";
+      context.textBaseline = "middle";
+      context.fillText(item.label, x + cell / 2, y + cell + labelHeight / 2, cell - 24);
+    });
+    return canvas.toDataURL("image/png");
+  } catch {
+    if (requireAll) throw new Error("参考图读取或合成失败，请检查各角色图片，或选择纯文字生图。");
+    return references[0].dataUrl;
+  }
+}
+
+function resolveGenerationUserIdentityId(characterId?: string, appId?: string): string | null {
+  const scopedIdentityId = appId && ["chat", "moments", "group_chat"].includes(appId)
+    ? loadChatScope().userIdentityId
+    : null;
+  if (scopedIdentityId) return scopedIdentityId;
+  const identities = loadUserIdentities();
+  if (identities.length === 0) return null;
+  const boundId = resolveBinding(loadBindingConfig(), characterId, appId).userIdentityId;
+  return boundId && identities.some(identity => identity.id === boundId) ? boundId : identities[0].id;
 }
 
 function imageExtension(mimeType: string): string {
@@ -162,57 +273,6 @@ function buildModelsUrl(baseUrl: string): string {
   const trimmed = baseUrl.trim().replace(/\/+$/, "");
   if (/\/models$/i.test(trimmed)) return trimmed;
   return `${normalizeBaseUrl(trimmed)}/models`;
-}
-
-function cleanBase64(value: string): { b64: string; mimeType?: string } {
-  const match = /^data:([^;]+);base64,([\s\S]+)$/.exec(value.trim());
-  if (match) return { mimeType: match[1], b64: match[2] };
-  return { b64: value.trim() };
-}
-
-function extractFromObject(data: unknown): ExtractedImage | null {
-  if (!data || typeof data !== "object") return null;
-  const record = data as Record<string, unknown>;
-  const revisedPrompt = typeof record.revised_prompt === "string" ? record.revised_prompt : undefined;
-
-  for (const key of ["b64_json", "base64", "b64", "image", "result"]) {
-    const value = record[key];
-    if (typeof value === "string" && value.trim()) {
-      if (/^https?:\/\//i.test(value.trim())) return { kind: "url", url: value.trim(), revisedPrompt };
-      const cleaned = cleanBase64(value);
-      return { kind: "b64", ...cleaned, revisedPrompt };
-    }
-  }
-
-  for (const key of ["url", "image_url"]) {
-    const value = record[key];
-    if (typeof value === "string" && /^https?:\/\//i.test(value.trim())) {
-      return { kind: "url", url: value.trim(), revisedPrompt };
-    }
-    if (value && typeof value === "object") {
-      const nested = (value as Record<string, unknown>).url;
-      if (typeof nested === "string" && /^https?:\/\//i.test(nested.trim())) {
-        return { kind: "url", url: nested.trim(), revisedPrompt };
-      }
-    }
-  }
-
-  for (const key of ["data", "images", "output", "content"]) {
-    const value = record[key];
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        if (typeof item === "string" && item.trim()) {
-          if (/^https?:\/\//i.test(item.trim())) return { kind: "url", url: item.trim(), revisedPrompt };
-          const cleaned = cleanBase64(item);
-          return { kind: "b64", ...cleaned, revisedPrompt };
-        }
-        const nested = extractFromObject(item);
-        if (nested) return { ...nested, revisedPrompt: nested.revisedPrompt || revisedPrompt };
-      }
-    }
-  }
-
-  return null;
 }
 
 function extractModels(data: unknown): string[] {
@@ -244,51 +304,88 @@ function extractModels(data: unknown): string[] {
 }
 
 async function fetchImageUrlAsBase64(url: string, signal?: AbortSignal): Promise<{ b64: string; mimeType: string }> {
-  throwIfAborted(signal);
-  const res = await fetch(url, { signal });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`图片 URL 下载失败 ${res.status}: ${text.slice(0, 160)}`);
+  async function readImage(response: Response) {
+    if (!response.ok) throw new Error(`图片下载 HTTP ${response.status}`);
+    const blob = await response.blob();
+    if (!blob.size) throw new Error("图片内容为空");
+    if (!blob.type.startsWith("image/") && blob.type !== "application/octet-stream") {
+      throw new Error("图片地址没有返回图片内容");
+    }
+    const image = blob.type.startsWith("image/") ? blob : blob.slice(0, blob.size, "image/png");
+    const cleaned = cleanImageBase64(await blobToDataUrl(image));
+    return { b64: cleaned.b64, mimeType: cleaned.mimeType || image.type };
   }
-  const blob = await res.blob();
-  const dataUrl = await blobToDataUrl(blob);
-  const cleaned = cleanBase64(dataUrl);
-  return { b64: cleaned.b64, mimeType: cleaned.mimeType || blob.type || "image/png" };
+
+  throwIfAborted(signal);
+  const direct = new AbortController();
+  const abortDirect = () => direct.abort();
+  const directTimer = setTimeout(abortDirect, 12_000);
+  signal?.addEventListener("abort", abortDirect, { once: true });
+  try {
+    return await readImage(await fetch(url, { signal: direct.signal }));
+  } catch {
+    throwIfAborted(signal);
+  } finally {
+    clearTimeout(directTimer);
+    signal?.removeEventListener("abort", abortDirect);
+  }
+
+  // A CDN can return headers and still fail when the browser reads the body.
+  // This route only downloads the existing URL and never receives API credentials.
+  const response = await fetch("/api/image-generation/download", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url }), signal,
+  });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => null);
+    throw new Error(typeof detail?.error === "string" ? detail.error : `图片下载 HTTP ${response.status}`);
+  }
+  return readImage(response);
 }
 
-async function parseImageGenerationResponse(res: Response, signal?: AbortSignal): Promise<ImageGenerationApiResponse> {
-  throwIfAborted(signal);
+async function parseImageGenerationResponse(res: Response, controller: AbortController, resultKey: string, signal?: AbortSignal, logId?: string): Promise<ImageGenerationApiResponse> {
+  throwIfAborted(controller.signal);
   const contentType = (res.headers.get("content-type") || "").toLowerCase();
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`生图 API 错误 ${res.status}: ${text.slice(0, 600)}`);
-  }
 
-  if (contentType.startsWith("image/")) {
+  if (res.ok && contentType.startsWith("image/")) {
     const blob = await res.blob();
-    throwIfAborted(signal);
-    const dataUrl = await blobToDataUrl(blob);
-    const cleaned = cleanBase64(dataUrl);
-    return { b64: cleaned.b64, mimeType: cleaned.mimeType || contentType };
+    throwIfAborted(controller.signal);
+    if (!blob.size) throw new Error("接口返回的图片内容为空");
+    return cleanImageBase64(await blobToDataUrl(blob));
   }
 
-  const json = await res.json();
-  throwIfAborted(signal);
-  const extracted = extractFromObject(json);
-  if (!extracted) {
-    throw new Error(`生图 API 返回中没有找到图片字段：${JSON.stringify(Object.keys(json || {})).slice(0, 200)}`);
+  if (!res.ok && !contentType.includes("json")) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`生图 API 错误 ${res.status}: ${text.slice(0, 160)}`);
   }
-
-  if (extracted.kind === "url") {
-    const downloaded = await fetchImageUrlAsBase64(extracted.url, signal);
-    return { ...downloaded, revisedPrompt: extracted.revisedPrompt };
+  const data = contentType.includes("text/plain")
+    ? await readImageStreamResult(res, controller)
+    : await res.json().catch(error => {
+      if (error instanceof TypeError) throw error;
+      throw new Error(`生图接口未返回可读取的图片结果（HTTP ${res.status}）`);
+    });
+  throwIfAborted(controller.signal);
+  const extracted = extractGeneratedImage(data);
+  if (extracted?.kind === "url" && (data?.generationCompleted === true || (res.ok && !data?.error))) {
+    // Keep the URL before touching the CDN, and give downloading its own timeout.
+    markImageCall(logId, { stage: "generated", recoverable: true });
+    try {
+      const result = await recoverImageResult(resultKey, extracted, signal);
+      return result;
+    } catch (error) {
+      markImageCall(logId, { stage: "download_failed" });
+      throw error;
+    }
   }
-
-  return {
-    b64: extracted.b64,
-    mimeType: extracted.mimeType || "image/png",
-    revisedPrompt: extracted.revisedPrompt,
-  };
+  if (!res.ok || data?.error || data?.httpStatus >= 400) {
+    const detail = typeof data?.error === "string" ? data.error : data?.error?.message;
+    const message = typeof detail === "string" ? detail : `生图 API 错误 ${data?.httpStatus ?? res.status}`;
+    throw new Error(message);
+  }
+  if (extracted?.kind !== "b64") {
+    throw new Error(`生图 API 返回中没有找到图片字段：${JSON.stringify(Object.keys(data || {})).slice(0, 200)}`);
+  }
+  return { b64: extracted.b64, mimeType: extracted.mimeType || "image/png", revisedPrompt: extracted.revisedPrompt };
 }
 
 export function filterLikelyImageModels(models: string[]): string[] {
@@ -345,11 +442,15 @@ async function generateImageDirect(params: {
   prompt: string;
   referenceImageDataUrl: string | null;
   signal?: AbortSignal;
+  logId?: string;
   /** 走通用代理:请求发往代理地址,真实上游放进 x-upstream-base-url 头 */
   proxyBaseUrl?: string;
 }): Promise<ImageGenerationApiResponse> {
   const { settings, prompt, referenceImageDataUrl, signal, proxyBaseUrl } = params;
   throwIfAborted(signal);
+  const resultKey = await imageResultKey(params);
+  const pending = pendingResult(resultKey);
+  if (pending) return recoverImageResult(resultKey, pending, signal);
   const hasReference = Boolean(referenceImageDataUrl);
   const url = buildImageUrl(proxyBaseUrl || settings.baseUrl, hasReference ? "edits" : "generations");
   const headers: Record<string, string> = { Authorization: `Bearer ${settings.apiKey}` };
@@ -383,13 +484,17 @@ async function generateImageDirect(params: {
   if (signal) signal.addEventListener("abort", onOuterAbort, { once: true });
   const totalTimer = setTimeout(() => controller.abort(), 360_000);
   try {
-    return await parseImageGenerationResponse(await fetch(url, { method: "POST", headers, body, signal: controller.signal }), signal);
+    const res = await fetch(url, { method: "POST", headers, body, signal: controller.signal });
+    return await parseImageGenerationResponse(res, controller, resultKey, signal, params.logId);
   } catch (error) {
-    if (controller.signal.aborted && !signal?.aborted) {
-      throw new Error(proxyBaseUrl ? "生图代理超时（360 秒未返回）" : "生图请求超时（360 秒未返回）");
+    throwIfAborted(signal);
+    if (controller.signal.aborted && !pendingResult(resultKey)) {
+      throw new Error("生图结果传输超时。上游可能已经生成图片，请先查看 API 后台，避免重复计费。");
     }
     if (error instanceof TypeError) {
-      throw new Error(proxyBaseUrl ? "生图代理连接失败" : "浏览器直连失败：该 API 可能未允许跨域请求。");
+      throw new Error(proxyBaseUrl
+        ? "生图代理连接或响应读取失败；上游可能已经生成图片，请先检查 API 后台，避免重复计费。"
+        : "生图请求连接或响应读取失败，可能受到跨域或网络限制；上游可能已经生成图片，请先检查 API 后台，避免重复计费。");
     }
     throw error;
   } finally {
@@ -401,42 +506,17 @@ async function generateImageDirect(params: {
 // 「代理中转」模式:配置了通用代理(CF Worker)就只走它——用户选择什么模式就走什么链路,
 // 不做隐藏回落(不再兜底到 Netlify 函数,那会消耗站点额度且有 60s 上限)。
 // 常量未配置时保留旧的 Netlify 心跳流式路由(自部署无 Worker 的场景)。
-//
-// Netlify 心跳路由是站点额度的最大计算开销之一(每张图占用函数 30~120s),而不少
-// 选了「服务端转发」的用户,其生图 API 其实允许跨域。因此走 Netlify 前先试一次
-// 浏览器直连:直连因 CORS 失败(预检被拒,真实请求未发出,上游不会计费)才回落
-// 到服务端,并按 baseUrl 记住失败结果,本次会话内不再重复探测。
-const directCorsFailedBaseUrls = new Set<string>();
+// 生成 POST 无法判断是否已经计费，因此禁止跨链路自动重发。
 
 async function generateImageViaServerOrProxy(params: {
   settings: ImageGenerationSettings;
   prompt: string;
   referenceImageDataUrl: string | null;
   signal?: AbortSignal;
+  logId?: string;
 }): Promise<ImageGenerationApiResponse> {
   if (IMAGE_GEN_PROXY_URL) {
-    try {
-      return await generateImageDirect({ ...params, proxyBaseUrl: IMAGE_GEN_PROXY_URL });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (message.includes("生图代理连接失败")) {
-        throw new Error("生图代理连接失败:当前网络可能无法访问代理服务器(部分地区需开启代理),或稍后重试。");
-      }
-      throw error;
-    }
-  }
-  const baseUrlKey = normalizeBaseUrl(params.settings.baseUrl);
-  if (!directCorsFailedBaseUrls.has(baseUrlKey)) {
-    try {
-      return await generateImageDirect(params);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      // 只有连接层失败(CORS/断网)才回落;API 自身的错误(密钥无效、余额不足等)
-      // 说明直连是通的,换服务端转发也会得到同样错误,直接抛出避免重复计费。
-      if (!message.includes("浏览器直连失败")) throw error;
-      throwIfAborted(params.signal);
-      directCorsFailedBaseUrls.add(baseUrlKey);
-    }
+    return generateImageDirect({ ...params, proxyBaseUrl: IMAGE_GEN_PROXY_URL });
   }
   return generateImageViaServer(params);
 }
@@ -446,9 +526,14 @@ async function generateImageViaServer(params: {
   prompt: string;
   referenceImageDataUrl: string | null;
   signal?: AbortSignal;
+  logId?: string;
 }): Promise<ImageGenerationApiResponse> {
   const { settings, prompt, referenceImageDataUrl, signal } = params;
   throwIfAborted(signal);
+  const resultKey = await imageResultKey(params);
+  const pending = pendingResult(resultKey);
+  if (pending) return recoverImageResult(resultKey, pending, signal);
+  markImageCall(params.logId, { server: true });
   // 防"无限卡住":函数被平台中途击杀时流可能既不关闭也不报错。
   // 总超时 180s + 断流检测(心跳每 3s 一个字节,超过 25s 没有任何字节视为断流)。
   const controller = new AbortController();
@@ -460,7 +545,7 @@ async function generateImageViaServer(params: {
     // 避免托管平台对缓冲响应的 10~26s 超时把慢生图(30~120s)掐成 504。
     const res = await fetch("/api/image-generation", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "x-stream-heartbeat": "1" },
+      headers: { "Content-Type": "application/json", "x-stream-heartbeat": "1", "x-image-result-url": "1", ...(params.logId ? { "x-image-request-id": params.logId } : {}) },
       signal: controller.signal,
       body: JSON.stringify({
         apiKey: settings.apiKey,
@@ -474,55 +559,16 @@ async function generateImageViaServer(params: {
     });
     throwIfAborted(signal);
 
-    type ServerImagePayload = { httpStatus?: number; b64?: string; mimeType?: string; revisedPrompt?: string; error?: string };
-    const contentType = (res.headers.get("content-type") || "").toLowerCase();
-    let data: ServerImagePayload;
-    if (contentType.includes("text/plain")) {
-      let text = "";
-      if (res.body) {
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let idleTimer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          for (;;) {
-            idleTimer = setTimeout(() => controller.abort(), 25_000);
-            const { done, value } = await reader.read();
-            clearTimeout(idleTimer);
-            if (done) break;
-            text += decoder.decode(value, { stream: true });
-          }
-          text += decoder.decode();
-        } catch (err) {
-          clearTimeout(idleTimer);
-          if (controller.signal.aborted && !signal?.aborted) {
-            throw new Error("生图请求失败（服务器连接中断,超过 25 秒没有响应）");
-          }
-          throw err;
-        }
-      } else {
-        text = await res.text();
-      }
-      const marker = "@@RESULT@@";
-      const idx = text.lastIndexOf(marker);
-      if (idx < 0) throw new Error(`生图请求失败 ${res.status}（流式响应中断,未收到结果）`);
-      try {
-        data = JSON.parse(text.slice(idx + marker.length)) as ServerImagePayload;
-      } catch {
-        throw new Error("生图请求失败（流式结果解析出错）");
-      }
-      throwIfAborted(signal);
-      if (data.error || !data.b64) {
-        throw new Error(data.error || `生图请求失败 ${data.httpStatus ?? res.status}`);
-      }
-    } else {
-      // 非流式回退(旧服务端等)
-      data = await res.json().catch(() => ({})) as ServerImagePayload;
-      throwIfAborted(signal);
-      if (!res.ok || data.error || !data.b64) {
-        throw new Error(data.error || `生图请求失败 ${res.status}`);
-      }
+    return await parseImageGenerationResponse(res, controller, resultKey, signal, params.logId);
+  } catch (error) {
+    throwIfAborted(signal);
+    if (controller.signal.aborted && !pendingResult(resultKey)) {
+      throw new Error("生图结果传输超时。上游可能已经生成图片，请先查看 API 后台，避免重复计费。");
     }
-    return { b64: data.b64, mimeType: data.mimeType, revisedPrompt: data.revisedPrompt };
+    if (error instanceof TypeError) {
+      throw new Error("生图结果连接中断。上游可能已经生成图片，请先查看 API 后台，避免重复计费。", { cause: error });
+    }
+    throw error;
   } finally {
     clearTimeout(totalTimer);
     if (signal) signal.removeEventListener("abort", onOuterAbort);
@@ -531,16 +577,17 @@ async function generateImageViaServer(params: {
 
 async function generateNovelAiDirect(params: {
   apiKey: string;
+  customUrl?: string;
   preset: NovelAiPreset;
   prompt: string;
   signal?: AbortSignal;
 }): Promise<ImageGenerationApiResponse> {
-  const { apiKey, preset, prompt, signal } = params;
+  const { apiKey, customUrl, preset, prompt, signal } = params;
   throwIfAborted(signal);
 
   const { width, height } = getNovelAiResolution(preset.resolution);
 
-  const url = "https://image.novelai.net/ai/generate-image";
+  const url = customUrl?.trim() || "https://image.novelai.net/ai/generate-image";
   const headers: Record<string, string> = {
     Authorization: `Bearer ${apiKey}`,
     "Content-Type": "application/json",
@@ -605,10 +652,10 @@ async function generateNovelAiDirect(params: {
     return { b64: btoa(binary), mimeType: res.headers.get("content-type") || "image/png" };
   } catch (error) {
     if (controller.signal.aborted && !signal?.aborted) {
-      throw new Error("NovelAI 直连请求超时（180 秒未返回）");
+      throw new Error("NovelAI 结果传输超时。上游可能已经生成图片，请先查看 API 后台，避免重复计费。");
     }
     if (error instanceof TypeError) {
-      throw new Error("NovelAI 浏览器直连失败：可能受到浏览器跨域 (CORS) 限制，请在生图设置中将请求方式切换为「服务端转发」。");
+      throw new Error("NovelAI 浏览器直连未收到结果。上游可能已经生成图片，请先查看 API 后台。后续可使用「服务端转发」避开浏览器跨域限制。");
     }
     throw error;
   } finally {
@@ -619,11 +666,13 @@ async function generateNovelAiDirect(params: {
 
 async function generateNovelAiViaServer(params: {
   apiKey: string;
+  customUrl?: string;
   preset: NovelAiPreset;
   prompt: string;
   signal?: AbortSignal;
+  logId?: string;
 }): Promise<ImageGenerationApiResponse> {
-  const { apiKey, preset, prompt, signal } = params;
+  const { apiKey, customUrl, preset, prompt, signal } = params;
   throwIfAborted(signal);
 
   const controller = new AbortController();
@@ -631,15 +680,17 @@ async function generateNovelAiViaServer(params: {
   if (signal) signal.addEventListener("abort", onOuterAbort, { once: true });
   const totalTimer = setTimeout(() => controller.abort(), 180_000);
 
+  markImageCall(params.logId, { server: true });
   try {
     const resolution = getNovelAiResolution(preset.resolution);
     const res = await fetch("/api/image-generation", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "x-stream-heartbeat": "1" },
+      headers: { "Content-Type": "application/json", "x-stream-heartbeat": "1", ...(params.logId ? { "x-image-request-id": params.logId } : {}) },
       signal: controller.signal,
       body: JSON.stringify({
         provider: "novelai",
         apiKey,
+        baseUrl: customUrl?.trim() || undefined,
         model: normalizeNovelAiModel(preset.model),
         prompt,
         size: resolution.value,
@@ -655,55 +706,21 @@ async function generateNovelAiViaServer(params: {
     });
     throwIfAborted(signal);
 
-    type ServerImagePayload = { httpStatus?: number; b64?: string; mimeType?: string; revisedPrompt?: string; error?: string };
     const contentType = (res.headers.get("content-type") || "").toLowerCase();
-    let data: ServerImagePayload;
-
-    if (contentType.includes("text/plain")) {
-      let text = "";
-      if (res.body) {
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let idleTimer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          for (;;) {
-            idleTimer = setTimeout(() => controller.abort(), 25_000);
-            const { done, value } = await reader.read();
-            clearTimeout(idleTimer);
-            if (done) break;
-            text += decoder.decode(value, { stream: true });
-          }
-          text += decoder.decode();
-        } catch (err) {
-          clearTimeout(idleTimer);
-          if (controller.signal.aborted && !signal?.aborted) {
-            throw new Error("NovelAI 请求失败（服务器连接中断，超过 25 秒没有响应）");
-          }
-          throw err;
-        }
-      } else {
-        text = await res.text();
-      }
-      const marker = "@@RESULT@@";
-      const idx = text.lastIndexOf(marker);
-      if (idx < 0) throw new Error(`NovelAI 请求失败 ${res.status}（流式响应中断，未收到结果）`);
-      try {
-        data = JSON.parse(text.slice(idx + marker.length)) as ServerImagePayload;
-      } catch {
-        throw new Error("NovelAI 请求失败（流式结果解析出错）");
-      }
-      throwIfAborted(signal);
-      if (data.error || !data.b64) {
-        throw new Error(data.error || `NovelAI 请求失败 ${data.httpStatus ?? res.status}`);
-      }
-    } else {
-      data = await res.json().catch(() => ({})) as ServerImagePayload;
-      throwIfAborted(signal);
-      if (!res.ok || data.error || !data.b64) {
-        throw new Error(data.error || `NovelAI 请求失败 ${res.status}`);
-      }
+    const streamed = contentType.includes("text/plain");
+    const data = streamed ? await readImageStreamResult(res, controller) : await res.json().catch(() => ({}));
+    throwIfAborted(controller.signal);
+    const extracted = extractGeneratedImage(data);
+    if (!res.ok || data?.error || data?.httpStatus >= 400 || extracted?.kind !== "b64") {
+      throw new Error(typeof data?.error === "string" ? data.error : `NovelAI 请求失败 ${data?.httpStatus ?? res.status}`);
     }
-    return { b64: data.b64, mimeType: data.mimeType, revisedPrompt: data.revisedPrompt };
+    return extracted;
+  } catch (error) {
+    throwIfAborted(signal);
+    if (controller.signal.aborted || error instanceof TypeError) {
+      throw new Error("NovelAI 图片结果传输中断。上游可能已经生成图片，请先查看 API 后台，避免重复计费。", { cause: error });
+    }
+    throw error;
   } finally {
     clearTimeout(totalTimer);
     if (signal) signal.removeEventListener("abort", onOuterAbort);
@@ -744,57 +761,130 @@ export async function fetchNovelAiModels(apiKey: string): Promise<string[]> {
   }
 }
 
-export async function generateImageFromConfiguredApi(params: {
+export type ImageReferenceSelection = { character: boolean; user: boolean; identity?: UserIdentity | null };
+
+export function resolveConfiguredImageGenerationSettings(characterId?: string, appId?: string): ImageGenerationSettings {
+  return applyImageGenerationBinding(loadImageGenerationSettings(), resolveBinding(loadBindingConfig(), characterId, appId).imageConfigId);
+}
+
+type ImageGenerationInput = {
   description: string;
   characterId?: string;
   /** 内容所属 APP；用于按“角色 > APP > 全局”解析生图方案。 */
   appId?: string;
   useReferenceImage?: boolean;
+  /** 强制是否加入角色当前绑定用户的参考图；未传时根据合照/用户照片语义自动判断。 */
+  includeUserReferenceImage?: boolean;
+  referenceSelection?: ImageReferenceSelection;
+  explicitReferenceImage?: string;
+  explicitReferenceImages?: readonly { dataUrl: string; label: string }[];
+  composition?: "no-people" | "explicit-people" | "character-required";
+  portraitOutput?: boolean;
+  landscapeOutput?: boolean;
+  /** Caller owns blob persistence (e.g. facing assets). */
+  persistResult?: boolean;
   settings?: ImageGenerationSettings;
   signal?: AbortSignal;
-}): Promise<ImageGenerationResult | null> {
-  const storedSettings = params.settings ?? loadImageGenerationSettings();
-  // 显式传入 settings 的配置测试/工具调用保持原样；正常业务调用才读取绑定。
-  const settings = params.settings
-    ? storedSettings
-    : applyImageGenerationBinding(
-        storedSettings,
-        resolveBinding(loadBindingConfig(), params.characterId, params.appId).imageConfigId,
-      );
+};
+
+export async function generateImageFromConfiguredApi(params: ImageGenerationInput): Promise<ImageGenerationResult | null> {
+  const settings = params.settings ?? resolveConfiguredImageGenerationSettings(params.characterId, params.appId);
+  if (!settings.enabled || !params.description.trim()) return null;
+  const config = settings.provider === "novelai" ? undefined : settings.openaiPresets?.find(item => item.id === settings.activeOpenAiPresetId);
+  const logId = startImageCall({
+    model: settings.provider === "novelai" ? "NovelAI" : (config?.model || settings.model),
+    source: params.appId || "生图",
+    mode: settings.provider === "novelai" ? (settings.novelai?.requestMode || settings.requestMode) : (config?.requestMode || settings.requestMode),
+  });
+  const finish = startActivity("image", params.signal);
+  try {
+    const result = await runConfiguredImage({ ...params, settings }, logId);
+    markImageCall(logId, { stage: result ? (params.persistResult === false ? "received" : "saved") : "failed" });
+    finish(result ? "completed" : "failed");
+    return result ? { ...result, requestId: logId } : null;
+  } catch (cause) {
+    finish("failed");
+    const stage = loadImageCalls().find(item => item.id === logId)?.stage;
+    if (stage !== "download_failed") {
+      const message = cause instanceof Error ? cause.message : "";
+      markImageCall(logId, { stage: /中断|超时|上游可能|跨域|abort/i.test(message) ? "unknown" : "failed" });
+    }
+    throw cause;
+  }
+}
+
+async function runConfiguredImage(params: ImageGenerationInput, logId: string): Promise<ImageGenerationResult | null> {
+
+  const settings = params.settings ?? resolveConfiguredImageGenerationSettings(params.characterId, params.appId);
+  const selection = params.referenceSelection;
   if (!settings.enabled) return null;
 
   const description = params.description.trim();
   if (!description) return null;
+  const composition = params.composition === "character-required"
+    ? "【最高优先级构图要求】发帖角色本人必须出镜，脸部清晰可见，外貌与角色参考图一致。将场景和物品作为角色身边的环境或道具。忽略与角色出镜冲突的构图要求。"
+    : params.composition === "no-people"
+    ? "【构图要求】这是无人空景。只画描述中的场景与物件，不出现人物、脸、身体局部、倒影或剪影。此要求优先于风格预设。"
+    : params.composition === "explicit-people"
+      ? "【构图要求】只画画面描述明确要求出镜的人，不要根据拍摄者、发帖者、文案或风格预设添加任何人；人物未被明确要求出镜时只画景物。"
+      : "";
 
   // NovelAI 模式
   if (settings.provider === "novelai") {
+    if (params.explicitReferenceImage || params.explicitReferenceImages?.length || (selection && (selection.character || selection.user))) {
+      throw new Error("当前 NovelAI 生图方式无法使用参考图，请改选文字生图。");
+    }
     const naiApiKey = settings.novelai?.apiKey?.trim();
     if (!naiApiKey) return null;
 
     const presets = settings.novelai?.presets && settings.novelai.presets.length > 0
       ? settings.novelai.presets
       : [DEFAULT_NOVELAI_PRESET];
-    const activePreset = presets.find(p => p.id === settings.novelai?.activePresetId) || presets[0];
+    const selectedPreset = presets.find(p => p.id === settings.novelai?.activePresetId) || presets[0];
+    const { width, height } = getNovelAiResolution(selectedPreset.resolution);
+    const activePreset = params.portraitOutput && width >= height
+      ? { ...selectedPreset, resolution: width > height ? `${height}x${width}` : NOVELAI_DEFAULT_RESOLUTION }
+      : selectedPreset;
 
-    const positiveParts: string[] = [];
-    if (activePreset.positivePrompt?.trim()) positiveParts.push(activePreset.positivePrompt.trim());
-    const characterFeaturePrompt = params.characterId
-      ? settings.characterReferences?.[params.characterId]?.featurePrompt?.trim()
+    // 本轮画面描述必须排在最前面。NovelAI 对提示词顺序较敏感；此前把预设、
+    // 人物外观和锚点放在描述前面，长提示词下会让聊天/朋友圈的当前场景失去权重。
+    const positiveParts: string[] = [description];
+    const novelAiCharacterReference = params.characterId && !selection
+      ? settings.characterReferences?.[params.characterId]
+      : undefined;
+    const characterFeaturePrompt = novelAiCharacterReference?.novelAiFeaturePromptEnabled !== false
+      ? novelAiCharacterReference?.featurePrompt?.trim()
       : "";
     if (characterFeaturePrompt) positiveParts.push(characterFeaturePrompt);
-    if (description) positiveParts.push(description);
+    const anchorPrompt = (novelAiCharacterReference?.anchors || [])
+      .filter(anchor => anchor.enabled !== false && anchor.description.trim())
+      .map(anchor => `${anchor.name}: ${anchor.description.trim()}`)
+      .join(", ");
+    if (anchorPrompt) positiveParts.push(anchorPrompt);
+    if (activePreset.positivePrompt?.trim()) positiveParts.push(activePreset.positivePrompt.trim());
+    if (composition) positiveParts.push(composition);
     const fullPrompt = positiveParts.join(", ");
+    const requestPreset = params.composition === "no-people"
+      ? { ...activePreset, negativePrompt: [activePreset.negativePrompt, "person, people, human, 1girl, 1boy, face, human silhouette"].filter(Boolean).join(", ") }
+      : activePreset;
 
     const novelAiRequestMode = settings.novelai?.requestMode || settings.requestMode;
+    markImageCall(logId, { model: requestPreset.model, mode: novelAiRequestMode });
+    const novelAiCustomUrl = settings.novelai?.customUrlEnabled
+      ? settings.novelai.customUrl?.trim()
+      : undefined;
+    if (settings.novelai?.customUrlEnabled && !novelAiCustomUrl) {
+      throw new Error("请填写 NovelAI 自定义 URL。");
+    }
     const data = novelAiRequestMode === "direct"
-      ? await generateNovelAiDirect({ apiKey: naiApiKey, preset: activePreset, prompt: fullPrompt, signal: params.signal })
-      : await generateNovelAiViaServer({ apiKey: naiApiKey, preset: activePreset, prompt: fullPrompt, signal: params.signal });
+      ? await generateNovelAiDirect({ apiKey: naiApiKey, customUrl: novelAiCustomUrl, preset: requestPreset, prompt: fullPrompt, signal: params.signal })
+      : await generateNovelAiViaServer({ apiKey: naiApiKey, customUrl: novelAiCustomUrl, preset: requestPreset, prompt: fullPrompt, signal: params.signal, logId });
 
     throwIfAborted(params.signal);
     const mimeType = data.mimeType || "image/png";
     const blob = base64ToBlob(data.b64, mimeType);
     throwIfAborted(params.signal);
-    const mediaRef = await storeMediaBlob(blob, mimeType, "image");
+    const mediaRef = params.persistResult === false ? "" : await storeMediaBlob(blob, mimeType, "image");
     throwIfAborted(params.signal);
     return {
       mediaRef,
@@ -810,39 +900,91 @@ export async function generateImageFromConfiguredApi(params: {
   // OpenAI 兼容模式：使用当前激活预设（旧配置由存储层迁移后仍保持兼容）
   const openaiPreset = settings.openaiPresets?.find(preset => preset.id === settings.activeOpenAiPresetId)
     || settings.openaiPresets?.[0];
-  const openaiSettings = openaiPreset ? { ...settings, ...openaiPreset } : settings;
+  const selectedSettings = openaiPreset ? { ...settings, ...openaiPreset } : settings;
+  const dimensions = /^(\d+)x(\d+)$/.exec(selectedSettings.size);
+  let openaiSettings = selectedSettings;
+  if (params.portraitOutput && (!dimensions || Number(dimensions[1]) >= Number(dimensions[2]))) {
+    openaiSettings = { ...selectedSettings, size: "1024x1536" };
+  } else if (params.landscapeOutput && (!dimensions || Number(dimensions[1]) <= Number(dimensions[2]))) {
+    openaiSettings = { ...selectedSettings, size: "1536x1024" };
+  }
   if (!openaiSettings.apiKey.trim() || !openaiSettings.baseUrl.trim() || !openaiSettings.model.trim()) return null;
 
   const reference = params.characterId ? settings.characterReferences?.[params.characterId] : undefined;
+  // 「非自拍不使用参考图」开关已从生图设置页删除：参考图启用后始终参与生成
   const shouldUseReference = Boolean(
-    params.useReferenceImage
+    (selection?.character ?? params.useReferenceImage)
     && reference?.assetId
-    && reference.enabled !== false
-    && (reference.selfieOnly === false || isLikelySelfieDescription(description)),
+    && reference.enabled !== false,
   );
-  const rawReferenceImageDataUrl = shouldUseReference && reference?.assetId
-    ? await getChatImageFromIndexedDB(reference.assetId)
-    : null;
+  const referenceInputs: Array<{ dataUrl: string; label: string }> = [];
+  if (params.explicitReferenceImage) {
+    referenceInputs.push({ dataUrl: await normalizeReferenceImageForEdit(params.explicitReferenceImage), label: "本次选用的参考图" });
+  }
+  for (const reference of params.explicitReferenceImages ?? []) {
+    referenceInputs.push({ ...reference, dataUrl: await normalizeReferenceImageForEdit(reference.dataUrl) });
+  }
+  if (shouldUseReference && reference?.assetId) {
+    const raw = await getChatImageFromIndexedDB(reference.assetId);
+    if (raw) referenceInputs.push({
+      dataUrl: await normalizeReferenceImageForEdit(raw, reference.faceCrop),
+      label: "角色参考",
+    });
+  }
+  if (selection?.character && referenceInputs.length === 0) throw new Error("角色参考图未设置、未启用或无法读取。");
+  const activeAnchors = selection ? [] : (reference?.anchors || []).filter(anchor => anchor.enabled !== false);
+  for (const anchor of activeAnchors) {
+    if (!anchor.assetId) continue;
+    const raw = await getChatImageFromIndexedDB(anchor.assetId);
+    if (raw) referenceInputs.push({ dataUrl: raw, label: `锚点：${anchor.name || "特征"}` });
+  }
+  const identityId = selection ? selection.identity?.id : resolveGenerationUserIdentityId(params.characterId, params.appId);
+  const userIdentity = selection ? selection.identity : identityId ? loadUserIdentities().find(identity => identity.id === identityId) : undefined;
+  const userReference = identityId ? settings.userReferences?.[identityId] : undefined;
+  const includeUserReference = selection?.user ?? params.includeUserReferenceImage ?? descriptionNeedsUserReference(description, userIdentity?.name);
+  const beforeUser = referenceInputs.length;
+  if (includeUserReference && userReference?.assetId && userReference.enabled !== false) {
+    const raw = await getChatImageFromIndexedDB(userReference.assetId);
+    if (raw) referenceInputs.push({
+      dataUrl: await normalizeReferenceImageForEdit(raw, userReference.faceCrop),
+      label: `用户参考：${userIdentity?.name || "用户"}`,
+    });
+  }
   throwIfAborted(params.signal);
-  const referenceImageDataUrl = rawReferenceImageDataUrl
-    ? await normalizeReferenceImageForEdit(rawReferenceImageDataUrl, reference?.faceCrop)
-    : null;
+  if (selection?.user && referenceInputs.length === beforeUser) throw new Error("当前用户参考图未设置、未启用或无法读取。");
+  const referenceImageDataUrl = await combineReferenceImagesForEdit(referenceInputs, Boolean(selection || params.explicitReferenceImages?.length));
   throwIfAborted(params.signal);
-  const characterPrompt = reference?.featurePrompt?.trim() || "";
-  const prompt = mergePrompt(
-    characterPrompt ? `${description}\n\n【角色固定外观】${characterPrompt}` : description,
+  const characterPrompt = !selection || selection.character ? reference?.featurePrompt?.trim() || "" : "";
+  const anchorsPrompt = activeAnchors
+    .filter(anchor => anchor.description.trim())
+    .map(anchor => `${anchor.name || "特征"}：${anchor.description.trim()}`)
+    .join("；");
+  const userPrompt = includeUserReference && userIdentity
+    ? `【用户身份参考】${userIdentity.name}${userIdentity.gender && userIdentity.gender !== "保密" ? `，${userIdentity.gender}` : ""}。${params.composition === "explicit-people"
+      ? "只用于描述中出镜的用户，不因此添加其他人物。"
+      : "合照中必须保持用户与角色是两个不同人物，不得混脸。"}`
+    : "";
+  const prompt = mergePrompt(mergePrompt(
+    [
+      description,
+      characterPrompt ? `【角色固定外观】${characterPrompt}` : "",
+      anchorsPrompt ? `【角色特定锚点】${anchorsPrompt}` : "",
+      userPrompt,
+      referenceInputs.length ? `【参考身份顺序】${referenceInputs.map((item,index)=>`${index+1}. ${item.label}`).join("；")}` : "",
+      referenceInputs.length > 1 ? `【参考图说明】上传的是分格参考板，共 ${referenceInputs.length} 格；请按每格下方标签分别还原人物或物件，不要把不同格的身份混合。` : "",
+    ].filter(Boolean).join("\n\n"),
     openaiSettings.extraPrompt,
-  );
+  ), composition);
 
   const data = openaiSettings.requestMode === "direct"
-    ? await generateImageDirect({ settings: openaiSettings, prompt, referenceImageDataUrl, signal: params.signal })
-    : await generateImageViaServerOrProxy({ settings: openaiSettings, prompt, referenceImageDataUrl, signal: params.signal });
+    ? await generateImageDirect({ settings: openaiSettings, prompt, referenceImageDataUrl, signal: params.signal, logId })
+    : await generateImageViaServerOrProxy({ settings: openaiSettings, prompt, referenceImageDataUrl, signal: params.signal, logId });
 
   throwIfAborted(params.signal);
   const mimeType = data.mimeType || "image/png";
   const blob = base64ToBlob(data.b64, mimeType);
   throwIfAborted(params.signal);
-  const mediaRef = await storeMediaBlob(blob, mimeType, "image");
+  const mediaRef = params.persistResult === false ? "" : await storeMediaBlob(blob, mimeType, "image");
   throwIfAborted(params.signal);
   return {
     mediaRef,
@@ -861,4 +1003,38 @@ export function generatedImageFilename(description: string, mimeType = "image/pn
     .replace(/[^\u4e00-\u9fa5A-Za-z0-9_-]+/g, "")
     .slice(0, 28) || "generated-image";
   return `${safe}.${imageExtension(mimeType)}`;
+}
+
+export function hasCharacterReferenceImage(characterId?: string): boolean {
+  if (!characterId) return false;
+  const settings = loadImageGenerationSettings();
+  const ref = settings.characterReferences?.[characterId];
+  return Boolean(ref?.assetId);
+}
+
+export function hasUserReferenceImage(characterId?: string, appId = "chat"): boolean {
+  const identityId = resolveGenerationUserIdentityId(characterId, appId);
+  if (!identityId) return false;
+  const ref = loadImageGenerationSettings().userReferences?.[identityId];
+  return Boolean(ref?.assetId && ref.enabled !== false);
+}
+
+export async function downloadImageCallResult(id: string) {
+  const item = loadImageCalls().find(entry => entry.id === id);
+  const result = item?.server ? await imageCallServerResult(id, true) : undefined;
+  const pending = Object.values(JSON.parse(kvGet(PENDING_IMAGE_RESULTS_KEY) || "{}") as Record<string, PendingImageResult>)
+    .find(entry => entry.logId === id);
+  let blob: Blob;
+  const url = result?.imageUrl || pending?.url;
+  if (url) {
+    const downloaded = await fetchImageUrlAsBase64(url);
+    blob = base64ToBlob(downloaded.b64, downloaded.mimeType || "image/png");
+  } else if (result?.b64) {
+    blob = base64ToBlob(result.b64, result.mimeType || "image/png");
+  } else {
+    throw new Error(result?.stage === "submitted" ? "模型还在处理，请稍后查看。" : "当前暂时无法取回原图。");
+  }
+  const { downloadFile } = await import("./download-utils");
+  await downloadFile(blob, generatedImageFilename("生图-" + id.slice(0, 8), blob.type));
+  if (item?.stage !== "saved") markImageCall(id, { stage: "received" });
 }

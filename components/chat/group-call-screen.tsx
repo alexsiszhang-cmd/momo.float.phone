@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useRef, useEffect, useCallback } from "react";
-import { ChatSession, ChatMessage, loadChatMessages, pushChatMessage, getLatestCharacterStateValues, resolveChatUserAvatar } from "@/lib/chat-storage";
+import { ChatSession, ChatMessage, findChatSessionById, loadChatMessages, pushChatMessage, getLatestCharacterStateValues, resolveChatCharacterAvatar, resolveChatUserAvatar } from "@/lib/chat-storage";
 import { getStatusRegionConfig, isCustomStatusRegionActive } from "@/lib/chat-status-region";
 import { generateGroupChatCompletion } from "@/lib/group-chat-engine";
 import { parseAIResponse } from "@/lib/rich-message-parser";
@@ -14,11 +14,14 @@ import { useHoldToTalk } from "./use-hold-to-talk";
 import { suspendKeepAliveForCall, resumeKeepAliveAfterCall } from "@/lib/use-weixin-bridge";
 import { BilingualTextBlock } from "./message-bubble";
 import { splitBilingualText } from "@/lib/bilingual-text";
+import { formatVideoCallText, splitVisibleCallActions } from "@/lib/call-action-text";
+import { VideoCallActionToggle } from "./video-call-action-toggle";
 import type { Character } from "@/lib/character-types";
 import { useCallKeyboardOffsetStyle } from "./use-call-keyboard-offset";
 import { isAndroidBrowser, isIOSDevice } from "./voice-input-platform";
 import { CallVolumeControl } from "./call-volume-control";
 import { startIncomingCallVibration } from "@/lib/call-vibration";
+import { useCallScreenSounds } from "@/lib/chat-sound";
 
 // ── Types ───────────────────────────────────────────
 
@@ -136,6 +139,8 @@ export function GroupCallScreen({ type, session, characters, onEnd, initiator = 
     useEffect(() => { stateRef.current = callState; }, [callState]);
 
     // 来电等待接听：循环振动（开关在聊天主页，iOS 网页不支持自动无效果）
+    // + 来电/致电铃声与挂断音（角色专属提示音优先，其余在"全局聊天信息 → 提示音"）
+    useCallScreenSounds({ initiator, callState, session });
     useEffect(() => {
         if (initiator !== "character" || callState !== "CONNECTING") return;
         const stop = startIncomingCallVibration();
@@ -228,6 +233,7 @@ export function GroupCallScreen({ type, session, characters, onEnd, initiator = 
         setInterimText("");
 
         try {
+            const showActions = (findChatSessionById(session.id) ?? session).videoCallActions === true;
             const results = await generateGroupChatCompletion(session, messagesRef.current, undefined, {
                 appTags: ["group_chat", isVideo ? "video" : "voice"],
                 disableTools: true,
@@ -242,8 +248,10 @@ export function GroupCallScreen({ type, session, characters, onEnd, initiator = 
                     getLatestCharacterStateValues(r.characterId),
                 );
                 const textParts = parts.filter(p => !p.mediaType && p.content.trim());
-                const displayText = textParts.map(p => p.content).join("\n");
-                const speechText = stripBilingualForSpeech(displayText);
+                const text = textParts.map(p => p.content).join("\n");
+                const displayText = isVideo ? formatVideoCallText(text, showActions) : text;
+                const spoken = stripBilingualForSpeech(displayText);
+                const speechText = isVideo ? splitVisibleCallActions(spoken).speech : spoken;
 
                 if (!displayText && !(statusPanel || innerMonologue)) continue;
 
@@ -669,9 +677,9 @@ export function GroupCallScreen({ type, session, characters, onEnd, initiator = 
                             <div key={char.id} className="gcall-video-tile"
                                 style={tileBg ? { backgroundImage: `url(${tileBg})`, backgroundSize: "cover", backgroundPosition: "center" } : undefined}
                             >
-                                {!tileBg && (char.avatar ? (
+                                {!tileBg && (resolveChatCharacterAvatar(char) ? (
                                     <img
-                                        src={char.avatar}
+                                        src={resolveChatCharacterAvatar(char)}
                                         alt={char.name}
                                         className={`w-full h-full object-cover transition-opacity duration-300 ${callState === "CONNECTING" ? "gcall-video-avatar-dim" : "gcall-video-avatar-bright"}`}
                                     />
@@ -718,6 +726,7 @@ export function GroupCallScreen({ type, session, characters, onEnd, initiator = 
                         {callState !== "CONNECTING" && callState !== "ENDED" ? `${formatTime(callDuration)} · ` : ""}
                         {stateLabel()}
                     </div>
+                    {callState !== "ENDED" && <VideoCallActionToggle session={session} />}
                 </div>
 
                 {/* Subtitle overlay at bottom */}
@@ -777,8 +786,8 @@ export function GroupCallScreen({ type, session, characters, onEnd, initiator = 
                         return (
                             <div key={char.id} className="gcall-tile" {...(isSpeaking ? { "data-speaking": "" } : {})}>
                                 <div className="gcall-tile-avatar">
-                                    {char.avatar ? (
-                                        <img src={char.avatar} alt={char.name} />
+                                    {resolveChatCharacterAvatar(char) ? (
+                                        <img src={resolveChatCharacterAvatar(char)} alt={char.name} />
                                     ) : (
                                         <span className="gcall-tile-initial">{char.name?.[0] || "?"}</span>
                                     )}

@@ -114,13 +114,15 @@ export async function loadMediaBlob(ref: string): Promise<{ blob: Blob; mimeType
 
 export async function deleteMediaRef(ref: string | undefined): Promise<void> {
     if (!ref || !ref.startsWith(MEDIA_STORE_PROTOCOL)) return;
+    if ((await import("./generated-image-products")).imageProductUsesMedia(ref)) return;
+    if (await (await import("./favorites-storage")).favoriteUsesMedia(ref)) return;
     const id = ref.slice(MEDIA_STORE_PROTOCOL.length);
     await getDb().entries.delete(id);
 }
 
 export async function loadMediaObjectUrl(ref: string): Promise<string | null> {
     const result = await loadMediaBlob(ref);
-    if (!result) return null;
+    if (!result?.blob.size) return null;
     return URL.createObjectURL(result.blob);
 }
 

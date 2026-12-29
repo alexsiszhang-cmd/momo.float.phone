@@ -27,6 +27,9 @@ registerKvMigration(PENDING_REACTIONS_KEY);
 // JSON blob). The caches are hydrated once at startup via hydrateMomentsStorage();
 // reads before hydration return empty (services/UI start after hydration).
 let _postsCache: MomentPost[] | null = null;
+export function refreshMomentImageRecord(row: MomentPost) {
+    if (_postsCache) _postsCache = _postsCache.map(post => post.id === row.id ? { ...post, photoUrl:row.photoUrl } : post);
+}
 let _commentsCache: MomentComment[] | null = null;
 let _hydrated = false;
 let _hydratePromise: Promise<void> | null = null;
@@ -208,13 +211,14 @@ export function toggleMomentLike(
     postId: string,
     authorType: "user" | "character",
     authorId: string,
+    chatAccountId?: string,
 ): boolean {
     const posts = loadMomentPosts();
     const post = posts.find(p => p.id === postId);
     if (!post) return false;
 
     const existingIdx = post.likes.findIndex(
-        l => l.authorType === authorType && l.authorId === authorId
+        l => l.authorType === authorType && l.authorId === authorId && (authorType !== "user" || (l.chatAccountId || undefined) === (chatAccountId || undefined))
     );
 
     if (existingIdx >= 0) {
@@ -225,6 +229,7 @@ export function toggleMomentLike(
         post.likes.push({
             authorType,
             authorId,
+            ...(authorType === "user" && chatAccountId ? { chatAccountId } : {}),
             createdAt: new Date().toISOString(),
         });
         dbPutPost(post);
@@ -341,6 +346,7 @@ const MOMENTS_CONFIG_KEY = "ai_phone_moments_config_v1";
 registerKvMigration(MOMENTS_CONFIG_KEY);
 
 export type MomentsInteractionConfig = {
+    imageMode: "scene" | "legacy" | "always";
     postIntervalMinHours: number;   // 发帖间隔最小（小时）
     postIntervalMaxHours: number;   // 发帖间隔最大（小时）
     firstCommentDelaySec: number;   // 首条评论延迟（秒）
@@ -357,6 +363,7 @@ export type MomentsInteractionConfig = {
 };
 
 export const DEFAULT_MOMENTS_CONFIG: MomentsInteractionConfig = {
+    imageMode: "scene",
     postIntervalMinHours: 24,
     postIntervalMaxHours: 48,
     firstCommentDelaySec: 120,
@@ -377,6 +384,7 @@ export function loadMomentsConfig(): MomentsInteractionConfig {
         const raw = kvGet(MOMENTS_CONFIG_KEY);
         if (!raw) return DEFAULT_MOMENTS_CONFIG;
         const merged = { ...DEFAULT_MOMENTS_CONFIG, ...JSON.parse(raw) };
+        if (merged.imageMode !== "always" && merged.imageMode !== "legacy") merged.imageMode = "scene";
         if (!Array.isArray(merged.autoPostDisabledCharacterIds)) merged.autoPostDisabledCharacterIds = [];
         return merged;
     } catch { return DEFAULT_MOMENTS_CONFIG; }

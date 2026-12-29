@@ -1,10 +1,12 @@
 "use client";
 
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Loader2 } from "lucide-react";
 import { LanguageIcon } from "@heroicons/react/24/solid";
 import { marked } from "marked";
 import { translateReasoningText } from "@/lib/reasoning-translate";
+import { CustomStatusFrame } from "@/components/chat/custom-status-frame";
+import { clearStoryDialogueDecoration, decorateStoryDialogue } from "@/lib/story-dialogue-decoration";
 
 export type StoryVoiceSegment = {
     id: string;
@@ -39,7 +41,7 @@ function isSafeTag(tag: string) {
 // ── Content splitting: separate ```html blocks from regular content ──
 
 type Segment =
-    | { type: "markdown"; content: string }
+    | { type: "markdown"; content: string; isSummary?: boolean }
     | { type: "html-page"; content: string }
     | { type: "fold"; label: string; content: string };
 
@@ -145,6 +147,12 @@ function splitContent(text: string): Segment[] {
 }
 
 function splitNonFoldContent(text: string): Segment[] {
+    const whole = text.trim();
+    // 带脚本的生成页必须放进可执行脚本的隔离 iframe；Markdown 路径会为安全
+    // 删除 script，正是剧情页 HTML 看起来“不能交互”的原因。
+    if (whole && /<script\b/i.test(whole)) {
+        return [{ type: "html-page", content: whole }];
+    }
     const segments: Segment[] = [];
     const rx = /```html\s*\n([\s\S]*?)```/g;
     let lastIndex = 0;
@@ -160,6 +168,54 @@ function splitNonFoldContent(text: string): Segment[] {
     const remaining = text.slice(lastIndex).trim();
     if (remaining) segments.push({ type: "markdown", content: remaining });
     return segments;
+}
+
+function splitIllustrationSummary(segments: Segment[], summaryTag?: string): Segment[] {
+    const tags = ["summary", "story_summary", summaryTag?.trim().toLowerCase()].filter(tag => tag && /^[\w-]+$/.test(tag));
+    const summary = new RegExp(`(^|\\n)[ \\t]*<(${tags.join("|")})>[\\s\\S]*?<\\/\\2>`, "i");
+    return segments.flatMap(segment => {
+        if (segment.type !== "markdown" || !summary.test(segment.content)) return [segment];
+        let offset = 0;
+        for (const token of marked.lexer(segment.content)) {
+            // A <summary> nested in ordinary HTML details is its heading.
+            const match = token.type === "paragraph" || token.type === "html" ? summary.exec(token.raw) : null;
+            if (match && (token.type !== "html" || match.index === 0)) {
+                const start = offset + match.index + match[1].length;
+                const before = segment.content.slice(0, start).trimEnd();
+                const tail: Segment = { type: "markdown", content: segment.content.slice(start), isSummary: true };
+                return before ? [{ ...segment, content: before }, tail] : [tail];
+            }
+            offset += token.raw.length;
+        }
+        return [segment];
+    });
+}
+
+function findIllustrationPlacement(segments: Segment[], position: "tail" | "middle", summaryTag?: string) {
+    const tail = segments.findIndex(segment => (segment.type === "markdown" && segment.isSummary)
+        || (segment.type === "fold" && ["story_status", "story_theater", "summary", "story_summary", summaryTag?.trim().toLowerCase()]
+            .includes(segment.label.toLowerCase())));
+    const end = tail === -1 ? segments.length : tail;
+    if (position === "tail") return { index: end };
+    const prose = segments.slice(0, end).flatMap((segment, index) => segment.type === "fold" ? [] : [index]);
+    if (prose.length > 1) return { index: prose[Math.ceil(prose.length / 2)] };
+    const index = prose[0];
+    const segment = segments[index];
+    if (segment?.type !== "markdown") return { index: end };
+
+    // Split only at document-level Markdown boundaries so HTML blocks, fences and lists stay intact.
+    const tokens = marked.lexer(segment.content);
+    if (Object.keys(tokens.links).length) return { index: end };
+    let offset = 0;
+    let midpoint = 0;
+    for (const token of tokens.slice(0, -1)) {
+        offset += token.raw.length;
+        if (!midpoint || Math.abs(offset - segment.content.length / 2) < Math.abs(midpoint - segment.content.length / 2)) {
+            midpoint = offset;
+        }
+    }
+    if (!midpoint) return { index: end };
+    return { index, split: midpoint };
 }
 
 // ── Markdown segment: marked + scoped HTML rendering ──
@@ -215,31 +271,37 @@ function MarkdownSegment({
     scopeClass,
     voiceIdPrefix,
     playingVoiceSegmentId,
+    colorDialogue = false,
 }: {
     content: string;
     scopeClass: string;
     voiceIdPrefix?: string;
     playingVoiceSegmentId?: string | null;
+    colorDialogue?: boolean;
 }) {
     const html = useMemo(() => {
         const voicePlaceholders: Array<{ token: string; html: string }> = [];
         const semanticPlaceholders: Array<{ token: string; html: string }> = [];
         let voiceIndex = 0;
         const voicePrepared = voiceIdPrefix
-            ? content.replace(/「([^」\n]+)」|⌈([^⌈⌋]+)⌋/g, (_whole, standardInner: string | undefined, legacyInner: string | undefined) => {
+            ? content.replace(/「([^」\n]+)」|⌈([^⌈⌋]+)⌋|“([^“”\n]+)”/g, (_whole, standardInner: string | undefined, legacyInner: string | undefined, curlyInner: string | undefined) => {
+                // “……”按剧情格式约定是环境音效（非人声），不配语音按钮；
+                // 其余“……”对白作为兼容识别，同样可点按朗读
+                if (curlyInner != null && /^[…．.。・~～！!？?\s]+$/.test(curlyInner)) return _whole;
                 const parsed = legacyInner == null
-                    ? { text: (standardInner ?? "").trim(), speaker: undefined }
+                    ? { text: (standardInner ?? curlyInner ?? "").trim(), speaker: undefined }
                     : parseLegacyStoryVoiceMarker(legacyInner);
                 if (!parsed.text) return _whole;
                 const id = `${voiceIdPrefix}:${voiceIndex++}`;
                 const token = `STORYVOICEPLACEHOLDER${voicePlaceholders.length}END`;
-                const playing = id === playingVoiceSegmentId;
                 const speakerAttr = parsed.speaker
                     ? ` data-story-voice-speaker="${escapeHtmlAttribute(encodeURIComponent(parsed.speaker))}"`
                     : "";
+                // 播放态不参与 HTML 生成（高亮与按钮状态由下方 DOM effect 切换）：
+                // 朗读逐句切换时不再重跑整条 markdown/regex 管线，万字正文也不会卡死
                 voicePlaceholders.push({
                     token,
-                    html: `<span class="story-voice-segment${playing ? " is-playing" : ""}" data-story-voice-segment="${escapeHtmlAttribute(id)}" data-story-voice-text="${escapeHtmlAttribute(encodeURIComponent(parsed.text))}"${speakerAttr}>「${escapeHtmlAttribute(parsed.text)}」<button type="button" class="story-voice-play" data-story-voice-play="${escapeHtmlAttribute(id)}" aria-label="${playing ? "停止朗读" : "朗读这句对白"}" title="${playing ? "停止" : "播放"}"><span aria-hidden="true">${playing ? "■" : "▶"}</span></button></span>`,
+                    html: `<span class="story-voice-segment" data-story-voice-segment="${escapeHtmlAttribute(id)}" data-story-voice-text="${escapeHtmlAttribute(encodeURIComponent(parsed.text))}"${speakerAttr}>「${escapeHtmlAttribute(parsed.text)}」<button type="button" class="story-voice-play" data-story-voice-play="${escapeHtmlAttribute(id)}" aria-label="朗读这句对白" title="播放"><span aria-hidden="true">▶</span></button></span>`,
                 });
                 return token;
             })
@@ -322,9 +384,44 @@ function MarkdownSegment({
         trimmed = trimmed.replace(/<em>/g, '<em class="story-thought">');
 
         return trimmed;
-    }, [content, scopeClass, voiceIdPrefix, playingVoiceSegmentId]);
+    }, [content, scopeClass, voiceIdPrefix]);
 
-    return <div className={scopeClass} style={{ whiteSpace: "normal" }} dangerouslySetInnerHTML={{ __html: html }} />;
+    // 朗读高亮：直接改 DOM，播放状态变化不再重建整段 innerHTML；
+    // 长正文连续朗读时避免反复重排导致页面卡死
+    const rootRef = useRef<HTMLDivElement>(null);
+    useEffect(() => {
+        if (!rootRef.current) return;
+        clearStoryDialogueDecoration(rootRef.current);
+        if (colorDialogue) decorateStoryDialogue(rootRef.current);
+    }, [html, colorDialogue]);
+    useEffect(() => {
+        const root = rootRef.current;
+        if (!root) return;
+        root.querySelectorAll<HTMLElement>(".story-voice-segment.is-playing").forEach((element) => {
+            element.classList.remove("is-playing");
+            const button = element.querySelector<HTMLElement>(".story-voice-play");
+            if (button) {
+                button.setAttribute("aria-label", "朗读这句对白");
+                button.setAttribute("title", "播放");
+                const label = button.querySelector("span");
+                if (label) label.textContent = "▶";
+            }
+        });
+        if (!playingVoiceSegmentId) return;
+        const selectorId = playingVoiceSegmentId.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+        const active = root.querySelector<HTMLElement>(`.story-voice-segment[data-story-voice-segment="${selectorId}"]`);
+        if (!active) return;
+        active.classList.add("is-playing");
+        const button = active.querySelector<HTMLElement>(".story-voice-play");
+        if (button) {
+            button.setAttribute("aria-label", "停止朗读");
+            button.setAttribute("title", "停止");
+            const label = button.querySelector("span");
+            if (label) label.textContent = "■";
+        }
+    }, [playingVoiceSegmentId, html]);
+
+    return <div ref={rootRef} className={scopeClass} style={{ whiteSpace: "normal" }} dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
 // ── Inline action click delegate ──
@@ -501,6 +598,7 @@ function HtmlPageSegment({ html, onOptionSelect, htmlPageMode, serifIframeFallba
             ref={iframeRef}
             srcDoc={srcDoc}
             title="HTML content"
+            sandbox="allow-scripts"
             style={{
                 width: "100%",
                 height,
@@ -539,43 +637,80 @@ export interface StoryHtmlRendererProps {
     serifIframeFallback?: boolean;
     onVoicePlay?: (segment: StoryVoiceSegment) => void;
     playingVoiceSegmentId?: string | null;
+    statusRenderHtml?: string;
+    theaterRenderHtml?: string;
+    illustration?: ReactNode;
+    illustrationPosition?: "tail" | "middle";
+    summaryTag?: string;
+    /** Free-layout dialogue colors; leave other consumers' markup unchanged. */
+    colorDialogue?: boolean;
 }
 
-function StoryHtmlRendererInner({ content, messageId, onOptionSelect, htmlPageMode = "auto", serifIframeFallback = false, onVoicePlay, playingVoiceSegmentId }: StoryHtmlRendererProps) {
-    const segments = useMemo(() => splitContent(content), [content]);
+function StoryHtmlRendererInner({ content, messageId, onOptionSelect, htmlPageMode = "auto", serifIframeFallback = false, onVoicePlay, playingVoiceSegmentId, statusRenderHtml, theaterRenderHtml, colorDialogue = false, illustration, illustrationPosition, summaryTag }: StoryHtmlRendererProps) {
+    const segments = useMemo(() => {
+        const contentSegments = splitContent(content);
+        return illustrationPosition ? splitIllustrationSummary(contentSegments, summaryTag) : contentSegments;
+    }, [content, illustrationPosition, summaryTag]);
+    const placement = useMemo(() => illustrationPosition && findIllustrationPlacement(segments, illustrationPosition, summaryTag),
+        [segments, illustrationPosition, summaryTag]);
     const scopeClass = `smsg-${messageId.slice(-8)}`;
     const containerRef = useRef<HTMLDivElement>(null);
     useActionDelegate(containerRef, onOptionSelect);
     useStoryVoiceDelegate(containerRef, onVoicePlay);
     const voicePrefix = (suffix: string) => onVoicePlay ? `${messageId}:${suffix}` : undefined;
 
+    const rendered = segments.map((seg, i) => {
+        if (seg.type === "html-page") {
+            return <HtmlPageSegment key={`hp-${i}`} html={seg.content} onOptionSelect={onOptionSelect} htmlPageMode={htmlPageMode} serifIframeFallback={serifIframeFallback} />;
+        }
+        if (seg.type === "fold") {
+            const tailKind = seg.label.toLowerCase() === "story_status"
+                ? "status"
+                : seg.label.toLowerCase() === "story_theater"
+                    ? "theater"
+                    : null;
+            const tailRenderHtml = tailKind === "status" ? statusRenderHtml : tailKind === "theater" ? theaterRenderHtml : "";
+            return (
+                <StoryFoldBlock key={`fold-${i}`} label={tailKind === "status" ? "状态栏" : tailKind === "theater" ? "小剧场" : seg.label} content={seg.content} scopeClass={scopeClass}>
+                    {tailKind && tailRenderHtml ? (
+                        <CustomStatusFrame
+                            html={tailRenderHtml}
+                            raw={seg.content}
+                            kind={tailKind}
+                            title={tailKind === "status" ? "剧情状态栏" : "剧情小剧场"}
+                        />
+                    ) : splitContent(seg.content).map((innerSeg, innerIndex) => {
+                        if (innerSeg.type === "html-page") {
+                            return <HtmlPageSegment key={`fold-hp-${i}-${innerIndex}`} html={innerSeg.content} onOptionSelect={onOptionSelect} htmlPageMode={htmlPageMode} serifIframeFallback={serifIframeFallback} />;
+                        }
+                        if (innerSeg.type === "fold") {
+                            return (
+                                <StoryFoldBlock key={`fold-inner-${i}-${innerIndex}`} label={innerSeg.label} content={innerSeg.content} scopeClass={scopeClass}>
+                                    <MarkdownSegment content={innerSeg.content} scopeClass={scopeClass} voiceIdPrefix={voicePrefix(`fold:${i}:${innerIndex}`)} playingVoiceSegmentId={playingVoiceSegmentId} colorDialogue={colorDialogue} />
+                                </StoryFoldBlock>
+                            );
+                        }
+                        return <MarkdownSegment key={`fold-md-${i}-${innerIndex}`} content={innerSeg.content} scopeClass={scopeClass} voiceIdPrefix={voicePrefix(`fold:${i}:${innerIndex}`)} playingVoiceSegmentId={playingVoiceSegmentId} colorDialogue={colorDialogue} />;
+                    })}
+                </StoryFoldBlock>
+            );
+        }
+        const split = placement && placement.index === i ? placement.split : undefined;
+        if (split) return (
+            <Fragment key={`md-${i}`}>
+                <MarkdownSegment content={seg.content.slice(0, split)} scopeClass={scopeClass} voiceIdPrefix={voicePrefix(`md:${i}`)} playingVoiceSegmentId={playingVoiceSegmentId} colorDialogue={colorDialogue} />
+                {illustration}
+                <MarkdownSegment content={seg.content.slice(split)} scopeClass={scopeClass} voiceIdPrefix={voicePrefix(`md:${i}:after-illustration`)} playingVoiceSegmentId={playingVoiceSegmentId} colorDialogue={colorDialogue} />
+            </Fragment>
+        );
+        return <MarkdownSegment key={`md-${i}`} content={seg.content} scopeClass={scopeClass} voiceIdPrefix={voicePrefix(`md:${i}`)} playingVoiceSegmentId={playingVoiceSegmentId} colorDialogue={colorDialogue} />;
+    });
+    if (placement && !placement.split) {
+        rendered.splice(placement.index, 0, <Fragment key="story-illustration">{illustration}</Fragment>);
+    }
     return (
         <div className="story-richtext" ref={containerRef}>
-            {segments.map((seg, i) => {
-                if (seg.type === "html-page") {
-                    return <HtmlPageSegment key={`hp-${i}`} html={seg.content} onOptionSelect={onOptionSelect} htmlPageMode={htmlPageMode} serifIframeFallback={serifIframeFallback} />;
-                }
-                if (seg.type === "fold") {
-                    return (
-                        <StoryFoldBlock key={`fold-${i}`} label={seg.label} content={seg.content} scopeClass={scopeClass}>
-                            {splitContent(seg.content).map((innerSeg, innerIndex) => {
-                                if (innerSeg.type === "html-page") {
-                                    return <HtmlPageSegment key={`fold-hp-${i}-${innerIndex}`} html={innerSeg.content} onOptionSelect={onOptionSelect} htmlPageMode={htmlPageMode} serifIframeFallback={serifIframeFallback} />;
-                                }
-                                if (innerSeg.type === "fold") {
-                                    return (
-                                        <StoryFoldBlock key={`fold-inner-${i}-${innerIndex}`} label={innerSeg.label} content={innerSeg.content} scopeClass={scopeClass}>
-                                            <MarkdownSegment content={innerSeg.content} scopeClass={scopeClass} voiceIdPrefix={voicePrefix(`fold:${i}:${innerIndex}`)} playingVoiceSegmentId={playingVoiceSegmentId} />
-                                        </StoryFoldBlock>
-                                    );
-                                }
-                                return <MarkdownSegment key={`fold-md-${i}-${innerIndex}`} content={innerSeg.content} scopeClass={scopeClass} voiceIdPrefix={voicePrefix(`fold:${i}:${innerIndex}`)} playingVoiceSegmentId={playingVoiceSegmentId} />;
-                            })}
-                        </StoryFoldBlock>
-                    );
-                }
-                return <MarkdownSegment key={`md-${i}`} content={seg.content} scopeClass={scopeClass} voiceIdPrefix={voicePrefix(`md:${i}`)} playingVoiceSegmentId={playingVoiceSegmentId} />;
-            })}
+            {rendered}
         </div>
     );
 }

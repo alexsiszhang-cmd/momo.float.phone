@@ -1,4 +1,8 @@
 "use client";
+import dynamic from "next/dynamic";
+import { appInstalled, subscribeApps } from "@/lib/optional-apps";
+import { useDisabledApps } from "./optional-apps";
+import { FloatingExtensions } from "@/components/floating-extensions";
 
 import { Component, memo, useCallback, useEffect, useInsertionEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ErrorInfo, type ReactNode } from "react";
 
@@ -11,10 +15,11 @@ import { PhoneThemeApp } from "@/components/phone-theme-app";
 import { PhoneCharacterApp } from "@/components/phone-character-app";
 import { PhoneSettingsApp } from "@/components/phone-settings-app";
 import { PhoneChatApp } from "@/components/chat/phone-chat-app";
+import { FavoritesApp } from "@/components/favorites/favorites-app";
 import { PhonePlaceholderApp } from "@/components/phone-placeholder-app";
-import MusicApp from "@/components/music/music-app";
 import MusicPlayer from "@/components/music/music-player";
 import MusicFloat from "@/components/music/music-float";
+import { ListeningGlow } from "@/components/music/listening-glow";
 import MiniAppWindow from "@/components/music/mini-app-window";
 import { PhoneCalendarApp } from "@/components/calendar-app";
 import { PhoneQaApp } from "@/components/phone-qa-app";
@@ -23,23 +28,17 @@ import { ResourceHubApp } from "@/components/resource-hub/resource-hub-app";
 import "@/lib/qa-error-log";
 import { RealityBridgeApp } from "@/components/reality-bridge-app";
 import { REALITY_BRIDGE_APP_EVENT_NAME, REALITY_BRIDGE_DATA_EVENT } from "@/lib/reality-bridge/types";
-import { DiaryApp } from "@/components/diary/diary-app";
-import { XiaohongshuApp } from "@/components/xiaohongshu/xiaohongshu-app";
 import { StoryApp } from "@/components/story/story-app";
 import { VnApp } from "@/components/vn/vn-app";
-import ReadingApp from "@/components/reading/reading-app";
 import MapApp from "@/components/map/map-app";
-import { DwellingApp } from "@/components/dwelling/dwelling-app";
 import { MascotFloat } from "@/components/mascot/mascot-float";
 import { MascotPreviewHost } from "@/components/mascot/mascot-preview-host";
 import { useMusicControlsOptional } from "@/lib/music-context";
 import { PhoneResourcesApp, type ResourceSubPage } from "@/components/phone-resources-app";
 import { CheckPhoneApp } from "@/components/checkphone/checkphone-app";
-import { ShoppingApp } from "@/components/shopping/shopping-app";
 import { GameHubApp } from "@/components/game/game-hub-app";
-import { MixologyApp } from "@/components/mixology/mixology-app";
+import { getMixSession, MIX_SESSION_DELETED_EVENT } from "@/lib/mixology/storage";
 import InterviewMagazineApp from "@/components/interview/interview-magazine-app";
-import { CoCreateApp } from "@/components/cocreate/cocreate-app";
 import { AppMarketApp } from "@/components/app-market/app-market-app";
 import { CustomAppRunner } from "@/components/app-market/custom-app-runner";
 import { CustomAppForegroundBoundary } from "@/components/app-market/custom-app-failure";
@@ -59,11 +58,13 @@ import {
   PAGE_3_DEFAULT,
   createFolderIconId,
   isFolderIconId,
+  mixSessionIdFromIconId,
+  toMixSessionIconId,
   type DesktopIconId,
   type IconId,
   type IconPosition
 } from "@/lib/desktop-config";
-import { customAppIdFromIconId, isCustomAppIconId, toCustomAppIconId } from "@/lib/custom-app-types";
+import { customAppIdFromIconId, toCustomAppIconId } from "@/lib/custom-app-types";
 import type { InstalledCustomApp } from "@/lib/custom-app-types";
 import {
   registerCustomAppBackgroundToolExecutor,
@@ -106,6 +107,8 @@ import {
 import { GRID_COLS, GRID_ROWS, WIDGET_SIZE_CELLS, WIDGET_CATALOG, type WidgetInstance, type WidgetType } from "@/lib/widget-types";
 import { buildOccupancyGrid, canPlaceWidget, placeWidget, createDefaultWidgets, loadWidgets, saveWidgets, loadDIYTemplates, saveDIYTemplates } from "@/lib/widget-storage";
 import {
+  getAdditionalDesktopIconIds,
+  migrateLegacyDesktopIconId,
   createDefaultDesktopIconLayout,
   getDesktopIconLayoutItems,
   getDesktopPageKey,
@@ -124,9 +127,8 @@ import {
 } from "@/lib/desktop-layout-storage";
 import { WidgetRenderer } from "@/components/widgets/widget-renderer";
 import type { DIYWidgetTemplate } from "@/lib/widget-types";
-import { DebugPromptPanel } from "@/components/debug-prompt-panel";
-import { QuickActionFloat } from "@/components/quick-action-float";
-import { CHAT_MESSAGE_PUSHED_EVENT, CHAT_REQUEST_REPLY_EVENT, hydrateChatStorage, loadChatSessions, loadChatMessages, pushChatMessage, type ChatMessage, type ChatSession } from "@/lib/chat-storage";
+import { FloatingTools } from "@/components/floating-tools";
+import { CHAT_MESSAGE_PUSHED_EVENT, CHAT_REQUEST_REPLY_EVENT, findChatSessionById, hydrateChatStorage, loadChatSessions, loadChatMessages, pushChatMessage, type ChatMessage, type ChatSession } from "@/lib/chat-storage";
 import { ensureGlobalBindingDefaults, resolveUserIdentity } from "@/lib/settings-storage";
 import { loadCharacters } from "@/lib/character-storage";
 import { generateChatCompletion, flattenCompletionResult } from "@/lib/chat-engine";
@@ -134,8 +136,10 @@ import { parseAIResponse } from "@/lib/rich-message-parser";
 import { requestBackgroundChatReply, scheduleFollowUp } from "@/lib/follow-up-service";
 import { CHAT_MESSAGE_NOTICE_EVENT, CHAT_OPEN_SESSION_EVENT, type ChatMessageNoticeDetail } from "@/lib/chat-notification-events";
 import { startIncomingCallVibration } from "@/lib/call-vibration";
+import { installChatSoundListener, playChatSoundOnce, setMiniChatSoundSessionId, startChatSoundLoop } from "@/lib/chat-sound";
 import { setMascotContext } from "@/lib/mascot-context";
 import { DESKTOP_WIDGETS_CHANGED_EVENT } from "@/lib/mascot-events";
+import { ReversePhoneAutomation } from "@/components/checkphone/reverse-phone-automation";
 import { useWeixinBridge } from "@/lib/use-weixin-bridge";
 import { startWeixinCloudRealtimeSync } from "@/lib/weixin-cloud-sync";
 import { WeixinSyncToast } from "@/components/weixin-sync-toast";
@@ -143,6 +147,7 @@ import { sendBrowserNotification } from "@/lib/browser-notification";
 import type { ChatSharePayload } from "@/lib/chat-share";
 import { completePendingMcpOAuthCallback } from "@/lib/tool-executor";
 import { LayoutGrid, LoaderCircle, RefreshCw } from "lucide-react";
+import { loadChatScope, sessionMatchesChatScope } from "@/lib/chat-scope-storage";
 
 const EMOJI_FONTS = '"Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla"';
 
@@ -403,24 +408,12 @@ function trimEmptyTrailingPages(layout: DesktopLayout, widgets: WidgetInstance[]
   return next;
 }
 
-function getInstalledCustomIconIds(): Set<string> {
-  return new Set(loadInstalledCustomApps().map(app => toCustomAppIconId(app.id)));
-}
-
-function migrateLegacyDesktopIconId(id: string, customIconIds = getInstalledCustomIconIds()): DesktopIconId | null {
-  if (id === "weibo") return "game";
-  if (id === "fortune") return "interview_magazine";
-  if (id === "forum") return "cocreate";
-  if (isCustomAppIconId(id) && customIconIds.has(id)) return id;
-  return id in ICONS ? id as IconId : null;
-}
-
 /** Validate an IconPosition[] page, dedup by id and position */
-function normalizePageV2(raw: unknown, pageWidgets: WidgetInstance[], folderIds: Set<string> = new Set()): IconPosition[] {
+function normalizePageV2(
+  raw: unknown, pageWidgets: WidgetInstance[], folderIds: Set<string>, additionalIconIds: Set<string>,
+): IconPosition[] {
   if (!Array.isArray(raw)) return [];
 
-  const allKnown = new Set<string>(Object.keys(ICONS));
-  const customIconIds = getInstalledCustomIconIds();
   const seenIds = new Set<DesktopIconId>();
   const seenCells = new Set<string>();
   const widgetOcc = buildWidgetOccupancy(pageWidgets);
@@ -433,8 +426,8 @@ function normalizePageV2(raw: unknown, pageWidgets: WidgetInstance[], folderIds:
     // 文件夹 tile：只认内容表里真实存在的文件夹，防止幽灵 tile
     const iconId = isFolderIconId(id)
       ? (folderIds.has(id) ? id : null)
-      : migrateLegacyDesktopIconId(id, customIconIds);
-    if (!iconId || (!isFolderIconId(iconId) && !allKnown.has(iconId) && !customIconIds.has(iconId))) continue;
+      : migrateLegacyDesktopIconId(id, additionalIconIds);
+    if (!iconId) continue;
     if (seenIds.has(iconId)) continue;
     if (row < 1 || row > GRID_ROWS || col < 1 || col > GRID_COLS) continue;
     const cellKey = `${row},${col}`;
@@ -492,6 +485,7 @@ function normalizeLayout(raw: unknown, widgets: WidgetInstance[], dockIds: Set<D
   if (!raw || typeof raw !== "object") return createDefaultDesktopIconLayout(widgets);
   const candidate = raw as Record<string, unknown>;
   const folderIds = new Set(Object.keys(folders));
+  const additionalIconIds = getAdditionalDesktopIconIds();
   const maxPage = Math.max(
     2,
     ...Object.keys(candidate).map(getDesktopPageNumber),
@@ -501,7 +495,7 @@ function normalizeLayout(raw: unknown, widgets: WidgetInstance[], dockIds: Set<D
   for (let page = 1; page <= maxPage; page += 1) {
     const pageKey = getDesktopPageKey(page);
     // Icons that live in the dock must never also appear on a page.
-    layout[pageKey] = normalizePageV2(candidate[pageKey], widgets.filter(w => w.page === page), folderIds)
+    layout[pageKey] = normalizePageV2(candidate[pageKey], widgets.filter(w => w.page === page), folderIds, additionalIconIds)
       .filter((ic) => !dockIds.has(ic.id));
   }
 
@@ -547,7 +541,7 @@ function sanitizeDesktopFolders(
     ...getDesktopIconLayoutItems(layout).map(ic => ic.id),
     ...dock,
   ]);
-  const customIconIds = getInstalledCustomIconIds();
+  const additionalIconIds = getAdditionalDesktopIconIds();
   let changed = false;
   const nextFolders: DesktopFolderMap = {};
   let nextLayout = layout;
@@ -567,7 +561,7 @@ function sanitizeDesktopFolders(
     const members = folder.icons.filter(id =>
       !placedOutside.has(id)
       && !isFolderIconId(id)
-      && (id in ICONS || customIconIds.has(id)));
+      && (id in ICONS || additionalIconIds.has(id)));
     if (members.length !== folder.icons.length) changed = true;
     if (members.length <= 1) {
       // 解散：tile 换成剩下的那个图标（若有）
@@ -974,7 +968,7 @@ function useAndroidCaretKeyboardLift() {
 
     const handleFocusIn = (event: FocusEvent) => {
       const target = event.target;
-      if (!isKeyboardEditableElement(target)) return;
+      if (!isKeyboardEditableElement(target) || target.closest(".facing-room, [data-local-keyboard-viewport]")) return;
       focusedElement = target;
       requestUpdate();
     };
@@ -1014,6 +1008,19 @@ function useAndroidCaretKeyboardLift() {
   }, []);
 }
 
+function LoadingBuiltin() {
+  return <div role="status" className="flex h-full items-center justify-center text-sm">正在打开应用…</div>;
+}
+const MusicApp = dynamic(() => import("@/components/music/music-app"), { loading: LoadingBuiltin });
+const DiaryApp = dynamic(() => import("@/components/diary/diary-app").then(m => m.DiaryApp), { loading: LoadingBuiltin });
+const XiaohongshuApp = dynamic(() => import("@/components/xiaohongshu/xiaohongshu-app").then(m => m.XiaohongshuApp), { loading: LoadingBuiltin });
+const FacingApp = dynamic(() => import("@/components/facing/facing-app").then(m => m.FacingApp), { loading: LoadingBuiltin });
+const ReadingApp = dynamic(() => import("@/components/reading/reading-app"), { loading: LoadingBuiltin });
+const DwellingApp = dynamic(() => import("@/components/dwelling/dwelling-app").then(m => m.DwellingApp), { loading: LoadingBuiltin });
+const ShoppingApp = dynamic(() => import("@/components/shopping/shopping-app").then(m => m.ShoppingApp), { loading: LoadingBuiltin });
+const MixologyApp = dynamic(() => import("@/components/mixology/mixology-app").then(m => m.MixologyApp), { loading: LoadingBuiltin });
+const CoCreateApp = dynamic(() => import("@/components/cocreate/cocreate-app").then(m => m.CoCreateApp), { loading: LoadingBuiltin });
+
 type MusicOverlayController = {
   closeFullPlayer: () => void;
 };
@@ -1035,6 +1042,7 @@ const MusicShellOverlays = memo(function MusicShellOverlays({
     <>
       {musicPlayer?.showFullPlayer && musicPlayer.currentTrack && <MusicPlayer />}
       <MusicFloat hidden={activeApp === "music" || musicPlayer?.showFullPlayer} />
+      <ListeningGlow />
     </>
   );
 });
@@ -1058,7 +1066,22 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
   const [desktopReady, setDesktopReady] = useState(false);
   const [glassPaintPass, setGlassPaintPass] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
-  const [activeApp, setActiveApp] = useState<DesktopIconId | null>(null);
+  const off = useDisabledApps();
+  const [requestedApp, setRequestedApp] = useState<DesktopIconId | null>(null);
+  const activeApp = requestedApp && appInstalled(requestedApp, off) ? requestedApp : null;
+  const setActiveApp = useCallback((next: Parameters<typeof setRequestedApp>[0]) => {
+    // Check even when a shortcut, widget or external event bypasses desktop icons.
+    if (typeof next === "string" && !appInstalled(next)) {
+      setNotice("此应用已卸载，可在应用市场 → 已安装 → 内置应用管理中装回。");
+      return;
+    }
+    setRequestedApp(next);
+  }, []);
+  useEffect(() => {
+    if (requestedApp && !activeApp) setRequestedApp(null);
+  }, [requestedApp, activeApp]);
+  const [storyReturnChatSessionId, setStoryReturnChatSessionId] = useState<string | null>(null);
+  const [facingInitMeetingId,setFacingInitMeetingId]=useState<string|null>(null);
   const [customApps, setCustomApps] = useState<InstalledCustomApp[]>([]);
   // 自定义 APP 桌面图标样式偏好（global = 忽略上传图标走全局效果）
   const [customAppIconStyles, setCustomAppIconStyles] = useState<Record<string, CustomAppIconStyle>>({});
@@ -1083,6 +1106,11 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
   const [xiaohongshuBusy, setXiaohongshuBusy] = useState(false);
   const [shoppingMounted, setShoppingMounted] = useState(false);
   const [shoppingBusy, setShoppingBusy] = useState(false);
+  useEffect(() => {
+    if (off.has("dwelling")) setDwellingMounted(false);
+    if (off.has("xiaohongshu")) { setXiaohongshuMounted(false); setXiaohongshuBusy(false); }
+    if (off.has("shopping")) { setShoppingMounted(false); setShoppingBusy(false); }
+  }, [off]);
   if (activeApp === "dwelling" && !dwellingMounted) setDwellingMounted(true);
   if (activeApp === "xiaohongshu" && !xiaohongshuMounted) setXiaohongshuMounted(true);
   if (activeApp === "shopping" && !shoppingMounted) setShoppingMounted(true);
@@ -1091,10 +1119,15 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
     sessionId: string; type: "voice" | "video"; charName: string; charAvatar: string | null; isGroup?: boolean;
   } | null>(null);
   // 桌面来电横幅显示期间循环振动（开关在聊天主页"语音/视频来电振动"）
+  // + 循环来电铃声（角色专属提示音优先，其余在"全局聊天信息 → 提示音"）
   useEffect(() => {
     if (!incomingCall) return;
-    return startIncomingCallVibration();
+    const stopRingtone = startChatSoundLoop("incomingCall", findChatSessionById(incomingCall.sessionId));
+    const stopVibration = startIncomingCallVibration();
+    return () => { stopRingtone(); stopVibration(); };
   }, [incomingCall]);
+  // 全局聊天提示音（新消息/发送消息）：监听消息落库事件，按各会话配置播放（角色专属优先于全局）
+  useEffect(() => installChatSoundListener(), []);
   const [chatMessageNotice, setChatMessageNotice] = useState<{
     sessionId: string;
     title: string;
@@ -1102,21 +1135,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
     avatar: string | null;
     isGroup?: boolean;
   } | null>(null);
-  const [chatUnreadCount, setChatUnreadCount] = useState(0);
   const chatMessageNoticeTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    const refreshChatUnread = () => {
-      setChatUnreadCount(loadChatSessions().reduce((sum, session) => sum + Math.max(0, session.unreadCount || 0), 0));
-    };
-    refreshChatUnread();
-    window.addEventListener("chat-messages-updated", refreshChatUnread);
-    window.addEventListener(CHAT_MESSAGE_PUSHED_EVENT, refreshChatUnread);
-    return () => {
-      window.removeEventListener("chat-messages-updated", refreshChatUnread);
-      window.removeEventListener(CHAT_MESSAGE_PUSHED_EVENT, refreshChatUnread);
-    };
-  }, []);
   // Swipe-up-to-dismiss state for the chat message notice banner.
   const [noticeDragY, setNoticeDragY] = useState(0);
   const noticeDragRef = useRef({ startY: 0, dy: 0, dragging: false, far: false });
@@ -1127,6 +1146,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
   const [draftTheme, setDraftTheme] = useState<ThemeProfile>(() => initialThemeProfile ?? readInitialThemeProfile());
   useEffect(() => {
     activeAppRef.current = activeApp;
+    if (activeApp !== "story") setStoryReturnChatSessionId(null);
   }, [activeApp]);
   // Listen for theme CSS updates from 小卷
   useEffect(() => {
@@ -1781,6 +1801,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
   useEffect(() => {
     let cancelled = false;
     let servicesStarted = false;
+    let stopWatchingApps: (() => void) | undefined;
     let cleanupWeixinCloudRealtimeSync: (() => void) | null = null;
 
     void (async () => {
@@ -1792,7 +1813,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
           hydrateStoryStorage(),
           hydrateMomentsStorage(),
           hydrateVnStorage(),
-          hydrateDwellingStorage(),
+          appInstalled("dwelling") ? hydrateDwellingStorage() : undefined,
           hydrateCheckPhoneStorage(),
         ]);
       } catch (err) {
@@ -1818,7 +1839,13 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
       if (cancelled) return;
       startFollowUpService();
       startMomentsService();
-      startDiaryEntryTimerService();
+      const syncServices = () => {
+        if (appInstalled("diary")) startDiaryEntryTimerService();
+        else stopDiaryEntryTimerService();
+        if (appInstalled("dwelling")) void hydrateDwellingStorage();
+      };
+      stopWatchingApps = subscribeApps(syncServices);
+      syncServices();
       const stopWeixinCloudRealtimeSync = startWeixinCloudRealtimeSync();
       servicesStarted = true;
       cleanupWeixinCloudRealtimeSync = stopWeixinCloudRealtimeSync;
@@ -1832,6 +1859,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
 
     return () => {
       cancelled = true;
+      stopWatchingApps?.();
       cleanupWeixinCloudRealtimeSync?.();
       if (servicesStarted) {
         stopFollowUpService();
@@ -2181,6 +2209,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
   }, [customAppMap]);
 
   const getDesktopIconMeta = useCallback((iconId: DesktopIconId) => {
+    if (!appInstalled(iconId, off)) return null;
     const customApp = getCustomAppForIcon(iconId);
     if (customApp) {
       return {
@@ -2192,8 +2221,13 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
         customApp,
       };
     }
+    const sessionId = mixSessionIdFromIconId(iconId);
+    if (sessionId) {
+      const session = getMixSession(sessionId);
+      return session ? { ...ICONS.mixology, label: `${session.charName} · ${session.recipe.name}`, customApp: null } : null;
+    }
     return iconId in ICONS ? { ...ICONS[iconId as IconId], customApp: null as InstalledCustomApp | null } : null;
-  }, [getCustomAppForIcon]);
+  }, [getCustomAppForIcon, off]);
 
   const activeIcon = activeApp ? getDesktopIconMeta(activeApp) : null;
 
@@ -2338,6 +2372,12 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
       openCustomAppWithBackgroundUpdateCheck(iconId);
       return;
     }
+    const mixSessionId = mixSessionIdFromIconId(iconId);
+    if (mixSessionId) {
+      if (getMixSession(mixSessionId)) setActiveApp(iconId);
+      else setNotice("这场酒局已删除。");
+      return;
+    }
     const builtinIconId = iconId as IconId;
     const meta = ICONS[builtinIconId];
     if (meta?.path && meta.id === "worldbuilder") {
@@ -2384,6 +2424,62 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
   }, []);
   handleInstallCustomAppToDesktopRef.current = handleInstallCustomAppToDesktop;
 
+  const removeMixSessionShortcut = useCallback((sessionId: string) => {
+    const id = toMixSessionIconId(sessionId);
+    if (!getDesktopIconLayoutItems(layoutRef.current).some(icon => icon.id === id)
+      && !dockRef.current.includes(id)
+      && !Object.values(foldersRef.current).some(folder => folder.icons.includes(id))) return;
+    const next = cloneDesktopLayout(layoutRef.current, widgetsRef.current);
+    for (const page of getDesktopPageKeysForState(next, widgetsRef.current)) {
+      next[page] = next[page].filter(icon => icon.id !== id);
+    }
+    const nextDock = dockRef.current.filter(icon => icon !== id);
+    const nextFolders = Object.fromEntries(Object.entries(foldersRef.current).map(([folderId, folder]) => [
+      folderId, { ...folder, icons: folder.icons.filter(icon => icon !== id) },
+    ]));
+    const sane = sanitizeDesktopFolders(nextFolders, next, nextDock, widgetsRef.current);
+    const trimmed = trimEmptyTrailingPages(sane.layout, widgetsRef.current);
+    layoutRef.current = trimmed;
+    dockRef.current = nextDock;
+    foldersRef.current = sane.folders;
+    setLayout(trimmed);
+    setDock(nextDock);
+    setFolders(sane.folders);
+    setCurrentPageIndex(index => Math.min(index, getDesktopPageKeysForState(trimmed, widgetsRef.current).length - 1));
+    kvSet(ICON_LAYOUT_STORAGE_KEY, JSON.stringify(trimmed));
+    writeDockLayout(nextDock);
+    writeDesktopFolders(sane.folders);
+  }, []);
+
+  const toggleMixSessionShortcut = useCallback((sessionId: string) => {
+    if (!getMixSession(sessionId)) return;
+    const id = toMixSessionIconId(sessionId);
+    if (getDesktopIconLayoutItems(layoutRef.current).some(icon => icon.id === id)
+      || dockRef.current.includes(id)
+      || Object.values(foldersRef.current).some(folder => folder.icons.includes(id))) {
+      removeMixSessionShortcut(sessionId);
+      return;
+    }
+    const next = cloneDesktopLayout(layoutRef.current, widgetsRef.current);
+    placeIconOnAvailablePage(next, widgetsRef.current, { id, row: 1, col: 1 }, currentPage);
+    const page = getDesktopPageKeysForState(next, widgetsRef.current).find(key => next[key].some(icon => icon.id === id));
+    if (!page) return;
+    const trimmed = trimEmptyTrailingPages(next, widgetsRef.current);
+    layoutRef.current = trimmed;
+    setLayout(trimmed);
+    setCurrentPageIndex(getDesktopPageNumber(page) - 1);
+    kvSet(ICON_LAYOUT_STORAGE_KEY, JSON.stringify(trimmed));
+  }, [currentPage, removeMixSessionShortcut]);
+
+  useEffect(() => {
+    const handleMixSessionDeleted = (event: Event) => {
+      const id = (event as CustomEvent<string>).detail;
+      if (typeof id === "string") removeMixSessionShortcut(id);
+    };
+    window.addEventListener(MIX_SESSION_DELETED_EVENT, handleMixSessionDeleted);
+    return () => window.removeEventListener(MIX_SESSION_DELETED_EVENT, handleMixSessionDeleted);
+  }, [removeMixSessionShortcut]);
+
   // Allow other components to switch apps via custom event
   const [chatInitSessionId, setChatInitSessionId] = useState<string | null>(null);
   const [activeChatSession, setActiveChatSession] = useState<ChatSession | null>(null);
@@ -2394,6 +2490,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
       const detail = (e as CustomEvent).detail;
       if (detail?.appId) {
         const nextAppId = String(detail.appId);
+        if (!appInstalled(nextAppId)) { setActiveApp(nextAppId as DesktopIconId); return; }
         const customAppId = customAppIdFromIconId(nextAppId);
         const rawLaunchContext = detail.launchContext;
         const launchContextRecord = rawLaunchContext && typeof rawLaunchContext === "object" && !Array.isArray(rawLaunchContext)
@@ -2416,6 +2513,9 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
         if (detail.appId === "resources") {
           setResourcesInitialPage(detail.resourcePage === "vn_assets" || detail.resourcePage === "memory" ? detail.resourcePage : "main");
         }
+        if(nextAppId==="facing")setFacingInitMeetingId(typeof detail.facingMeetingId==="string"?detail.facingMeetingId:null);
+        setStoryReturnChatSessionId(nextAppId === "story" && activeAppRef.current === "chat"
+          && typeof detail.returnChatSessionId === "string" ? detail.returnChatSessionId : null);
         setActiveApp(nextAppId as DesktopIconId);
         if (detail.sessionId) setChatInitSessionId(detail.sessionId);
         else setChatInitSessionId(null);
@@ -2427,11 +2527,17 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
 
   // Mini chat window state
   const [showMiniChat, setShowMiniChat] = useState(false);
+  const [miniChatOpened, setMiniChatOpened] = useState(false);
+  useEffect(() => { if (showMiniChat) setMiniChatOpened(true); }, [showMiniChat]);
   const [miniSharePayload, setMiniSharePayload] = useState<ChatSharePayload | null>(null);
   const miniSessionRef = useRef<ChatSession | null>(null);
-  const handleMiniChatClose = useCallback(() => setShowMiniChat(false), []);
+  const handleMiniChatClose = useCallback(() => {
+    setShowMiniChat(false);
+    setMiniChatSoundSessionId(null); // 小窗关闭后该会话不再算"实时聊天"
+  }, []);
   const handleMiniChatSessionChange = useCallback((session: ChatSession | null) => {
     miniSessionRef.current = session;
+    setMiniChatSoundSessionId(session?.id ?? null); // 小窗正打开的会话视为实时聊天
   }, []);
   const handleMiniShareDone = useCallback(() => setMiniSharePayload(null), []);
   const handleMiniChatExpand = useCallback(() => {
@@ -2477,8 +2583,13 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
       if (!detail || detail.replayed) return;
 
       const sessions = loadChatSessions();
+      const scope = loadChatScope();
       const sessionId = detail.sessionId
-        || sessions.find(session => !session.isGroup && session.contactId === detail.characterId)?.id
+        || sessions.find(session => (
+          !session.isGroup
+          && session.contactId === detail.characterId
+          && sessionMatchesChatScope(session, scope)
+        ))?.id
         || "";
       if (!sessionId) return;
 
@@ -2547,7 +2658,8 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
 
       const isCurrentMainChat = activeApp === "chat" && activeChatSession?.id === detail.sessionId;
       const isCurrentMiniChat = showMiniChat && miniSessionRef.current?.id === detail.sessionId;
-      if (isCurrentMainChat || isCurrentMiniChat) return;
+      // 测试弹窗（提示音设置里触发）不受“正在实时聊天则不弹横幅”限制
+      if (!detail.isTest && (isCurrentMainChat || isCurrentMiniChat)) return;
 
       const sessions = loadChatSessions();
       const session = sessions.find(s => s.id === detail.sessionId);
@@ -2715,12 +2827,15 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
   // 在触摸开始时已快照，事后改无效——唯一可靠的办法是在拖拽激活期间用
   // non-passive touchmove 阻止默认行为，浏览器就无法启动滚动接管。iOS 不受影响。
   useEffect(() => {
+    // A non-passive document listener forces even unrelated app scrolls to
+    // wait for the main thread. Only desktop icons/dock can start this drag.
+    if (activeApp) return;
     const blockScrollWhileDragging = (event: TouchEvent) => {
       if (editDragRef.current?.active && event.cancelable) event.preventDefault();
     };
     document.addEventListener("touchmove", blockScrollWhileDragging, { passive: false });
     return () => document.removeEventListener("touchmove", blockScrollWhileDragging);
-  }, []);
+  }, [activeApp]);
 
   function activateDrag(e: React.PointerEvent) {
     activateDragAt(e.pointerId, e.clientX, e.clientY);
@@ -3517,7 +3632,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     // 文件夹一致性收拾（空夹解散、成员与页面/dock 去重、无 tile 的夹补 tile）
     const sane = sanitizeDesktopFolders(nextFolders, normalizedLayout, nextDock, normalizedWidgets);
     // 损失对账：导入前拥有、导入后哪儿都不在的已知图标，就近铺回页面
-    const customIconIds = getInstalledCustomIconIds();
+    const additionalIconIds = getAdditionalDesktopIconIds();
     const placedAfter = new Set<DesktopIconId>([
       ...getDesktopIconLayoutItems(sane.layout).map(ic => ic.id),
       ...nextDock,
@@ -3525,7 +3640,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     ]);
     for (const id of ownedBefore) {
       if (placedAfter.has(id)) continue;
-      if (!(id in ICONS) && !customIconIds.has(id)) continue;
+      if (!(id in ICONS) && !additionalIconIds.has(id)) continue;
       placeIconOnAvailablePage(sane.layout, normalizedWidgets, { id, row: 1, col: 1 }, 1);
     }
     dockRef.current = nextDock;
@@ -3957,6 +4072,17 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     }
   }, []);
 
+  function closeStoryApp(): void {
+    const session = storyReturnChatSessionId ? findChatSessionById(storyReturnChatSessionId) : null;
+    setStoryReturnChatSessionId(null);
+    if (session && sessionMatchesChatScope(session, loadChatScope())) {
+      setChatInitSessionId(session.id);
+      setActiveApp("chat");
+      return;
+    }
+    setActiveApp(null);
+  }
+
   function renderAppBody() {
     if (!activeApp || !activeIcon) {
       return null;
@@ -3995,6 +4121,10 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
           onSessionChange={setActiveChatSession}
         />
       );
+    }
+
+    if (activeApp === "favorites") {
+      return <FavoritesApp onClose={() => setActiveApp(null)} />;
     }
 
     if (activeApp === "theme") {
@@ -4073,7 +4203,11 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     }
 
     if (activeApp === "story") {
-      return <StoryApp onClose={() => setActiveApp(null)} />;
+      return <StoryApp onClose={closeStoryApp} />;
+    }
+
+    if (activeApp === "facing") {
+      return <FacingApp onClose={() => setActiveApp(null)} initialMeetingId={facingInitMeetingId} onLaunchConsumed={()=>setFacingInitMeetingId(null)} />;
     }
 
     if (activeApp === "vnmode") {
@@ -4105,8 +4239,18 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
       return <GameHubApp onClose={() => setActiveApp(null)} />;
     }
 
-    if (activeApp === "mixology") {
-      return <MixologyApp onClose={() => setActiveApp(null)} />;
+    const mixSessionId = activeApp ? mixSessionIdFromIconId(activeApp) : null;
+    if (activeApp === "mixology" || mixSessionId) {
+      const shortcutIds = [
+        ...getDesktopIconLayoutItems(layout).map(icon => icon.id),
+        ...dock,
+        ...Object.values(folders).flatMap(folder => folder.icons),
+      ].flatMap(id => {
+        const sessionId = mixSessionIdFromIconId(id);
+        return sessionId ? [sessionId] : [];
+      });
+      return <MixologyApp key={activeApp} initialSessionId={mixSessionId}
+        shortcutIds={shortcutIds} onToggleSessionShortcut={toggleMixSessionShortcut} onClose={() => setActiveApp(null)} />;
     }
 
     if (activeApp === "appmarket") {
@@ -4142,6 +4286,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
 
   return (
     <>
+      <ReversePhoneAutomation />
       <section
         className="phone-shell-wrap"
         style={{
@@ -4350,6 +4495,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                       onClick={() => {
                         const call = incomingCall;
                         const callLabel = call.type === "voice" ? "语音通话" : "视频通话";
+                        playChatSoundOnce("hangup", findChatSessionById(call.sessionId)); // 拒接也是结束通话：播挂断音
                         pushChatMessage({
                           sessionId: call.sessionId,
                           role: "user",
@@ -4442,13 +4588,13 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
               ) : null}
 
               {/* Music custom CSS — injected at shell level so it persists across apps */}
-              {musicCustomCss && <style dangerouslySetInnerHTML={{ __html: musicCustomCss }} />}
+              {!off.has("music") && musicCustomCss && <style dangerouslySetInnerHTML={{ __html: musicCustomCss }} />}
 
               {/* Music overlays are isolated so playback progress does not rerender the desktop shell. */}
-              <MusicShellOverlays
+              {!off.has("music") && <MusicShellOverlays
                 activeApp={activeApp}
                 onControllerChange={handleMusicOverlayControllerChange}
-              />
+              />}
 
               {/* Mini chat window — persists across music pages */}
               <MiniAppWindow
@@ -4457,12 +4603,13 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                 onClose={handleMiniChatClose}
                 onExpand={handleMiniChatExpand}
               >
-                <PhoneChatApp
+                {(showMiniChat || miniChatOpened) && <PhoneChatApp
+                  sceneVisible={showMiniChat}
                   onClose={handleMiniChatClose}
                   onSessionChange={handleMiniChatSessionChange}
                   sharePayload={miniSharePayload}
                   onShareDone={handleMiniShareDone}
-                />
+                />}
               </MiniAppWindow>
 
               <div
@@ -4601,10 +4748,13 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                               if (isFolderIconId(iconId)) {
                                 const folder = folders[iconId];
                                 if (!folder) return null;
+                                const members = folder.icons.filter(id => appInstalled(id, off));
+                                if (!members.length) return null;
+                                // 聊天图标不再聚合未读红点：未读提醒只保留在聊天会话列表内
                                 const folderBadge = folder.icons.reduce((sum, memberId) => {
                                   const appId = customAppIdFromIconId(memberId);
                                   if (appId) return sum + (customAppBadges[appId] ?? 0);
-                                  return sum + (memberId === "chat" ? chatUnreadCount : 0);
+                                  return sum;
                                 }, 0);
                                 return (
                                   <button
@@ -4617,7 +4767,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                                   >
                                     <span className="icon-glyph-box folder-glyph-box" aria-hidden>
                                       <span className="folder-mini-grid">
-                                        {folder.icons.slice(0, 4).map(memberId => renderFolderMini(memberId))}
+                                        {members.slice(0, 4).map(memberId => renderFolderMini(memberId))}
                                       </span>
                                       {folderBadge > 0 ? (
                                         <span className="desktop-icon-badge" aria-label={`${folderBadge} 条未读`}>
@@ -4640,9 +4790,8 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                                 : null;
                               const iconImageUrl = iconSkinUrl || customIconUrl;
                               const hasImageIcon = Boolean(iconImageUrl);
-                              const badgeCount = customApp
-                                ? customAppBadges[customApp.id] ?? 0
-                                : (builtinIconId === "chat" ? chatUnreadCount : 0);
+                              // 聊天图标右上角不显示未读红点（用户偏好）：未读只在聊天会话列表内以红点展示
+                              const badgeCount = customApp ? customAppBadges[customApp.id] ?? 0 : 0;
                               return (
                                 <button
                                   key={iconId}
@@ -4712,7 +4861,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                       {renderAppBody()}
                     </section>
                     {/* DwellingApp stays mounted while generating — auto-unmounts when idle */}
-                    {dwellingMounted && (
+                    {!off.has("dwelling") && dwellingMounted && (
                       <section className="phone-app-pane" style={activeApp !== "dwelling" ? { display: "none" } : undefined}>
                         <DwellingApp
                           onClose={() => setActiveApp(null)}
@@ -4723,7 +4872,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                     )}
                   </>
                 )}
-                {xiaohongshuMounted && (
+                {!off.has("xiaohongshu") && xiaohongshuMounted && (
                   <section className="phone-app-pane" style={activeApp !== "xiaohongshu" ? { display: "none" } : undefined}>
                     <XiaohongshuApp
                       onClose={handleCloseXiaohongshu}
@@ -4739,7 +4888,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                     />
                   </section>
                 )}
-                {shoppingMounted && (
+                {!off.has("shopping") && shoppingMounted && (
                   <section className="phone-app-pane" style={activeApp !== "shopping" ? { display: "none" } : undefined}>
                     <ShoppingApp
                       onClose={handleCloseShopping}
@@ -4826,9 +4975,9 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                   })}
                 </footer>
               ) : null}
-              <DebugPromptPanel />
-              <QuickActionFloat />
+              <FloatingTools />
               <MascotFloat />
+              <FloatingExtensions app={activeApp} apps={customApps} />
               {/* 预览弹窗宿主：独立于桌宠的展开/收起状态，否则桌宠收成小球时弹不出来 */}
               <MascotPreviewHost />
 
@@ -4945,9 +5094,10 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
               {/* 文件夹面板：整屏压暗 + 毛玻璃，材质随 data-icon-effect 和图标底色走 */}
               {!activeApp && openFolderId && folders[openFolderId] && (() => {
                 const folder = folders[openFolderId];
+                const members = folder.icons.filter(id => appInstalled(id, off));
                 const memberPages: DesktopIconId[][] = [];
-                for (let i = 0; i < folder.icons.length; i += 4) {
-                  memberPages.push(folder.icons.slice(i, i + 4));
+                for (let i = 0; i < members.length; i += 4) {
+                  memberPages.push(members.slice(i, i + 4));
                 }
                 if (memberPages.length === 0) memberPages.push([]);
                 const boundedFolderPage = Math.min(folderPageIndex, memberPages.length - 1);
