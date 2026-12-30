@@ -98,7 +98,7 @@ import { CHAT_PLUGIN_TOAST_EVENT, getChatPluginRuntime } from "@/lib/chat-plugin
 import { ChatPluginSlot } from "@/components/chat/chat-plugin-slot";
 import { addChatFavorite } from "@/lib/favorites-storage";
 import "@/styles/imessage-composer-polish.css";
-import { resolveChatBeautyPreset } from "@/lib/chat-beauty-preset";
+import { resolveChatBeautyPreset, resolveChatUiStyle } from "@/lib/chat-beauty-preset";
 import { useChatAppearance } from "./use-chat-appearance";
 import { useGlassContrast } from "./use-glass-contrast";
 import { HeaderVideoIcon } from "./header-video-icon";
@@ -1422,12 +1422,11 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
 
     const wrapperRef = useRef<HTMLDivElement>(null);
     const isIMessage = useMemo(
-        () => (loadChatAppSettings().globalChatUiStyle || session.chatUiStyle) === "imessage",
+        () => resolveChatUiStyle(session) === "imessage",
         [session.chatUiStyle, chatAppSettingsRevision],
     );
     const beautyPreset = useMemo(() => {
-        const globalPreset = loadChatAppSettings().globalBeautyPreset;
-        return globalPreset || resolveChatBeautyPreset(session);
+        return resolveChatBeautyPreset(session);
     }, [session.beautyPreset, session.glassBubblesEnabled, chatAppSettingsRevision]);
     const chatAppearance = useChatAppearance(bgImageResolved);
     useGlassContrast(wrapperRef, bgImageResolved, roomVisible && isIMessage && beautyPreset === "glass", chatAppearance.dark);
