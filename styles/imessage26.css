@@ -699,7 +699,7 @@
   padding-left: var(--group-avatar-gutter);
   position: relative;
 }
-.chat-room-wrapper[data-imessage-group] .chat-msg-wrapper[data-role="assistant"][data-group-last] > .chat-msg-avatar {
+.chat-room-wrapper[data-imessage-group] .chat-msg-wrapper[data-role="assistant"] > .chat-msg-avatar {
   display: flex !important;
   position: absolute;
   left: 0;

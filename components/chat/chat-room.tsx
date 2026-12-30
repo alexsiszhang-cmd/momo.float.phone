@@ -6835,7 +6835,7 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
                             {/* Voice message: text transcription bubble */}
                             {renderMsg.mediaType === "audio" && voiceTextIds.has(msg.id) && renderMsg.mediaData?.label && (
                                 <div className={`chat-msg-wrapper`} data-role={uiRole(msg)} style={{ marginTop: -12 }}>
-                                    {msg.role !== "user" && <div className="w-[40px] shrink-0" />}
+                                    {msg.role !== "user" && (!isIMessage || session.isGroup) && <div className="w-[40px] shrink-0" />}
                                     <div className="voice-msg-text-bubble">
                                         <BilingualTextBlock
                                             text={msg.displayProjected ? (renderMsg.mediaData?.label || "") : renderDisplayText(renderMsg.mediaData?.label || "", msg.role === "user" ? 1 : 2, false)}
@@ -6843,7 +6843,7 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
                                             defaultExpanded={session.collapseBilingualTranslation !== false ? false : true}
                                         />
                                     </div>
-                                    {msg.role === "user" && <div className="w-[40px] shrink-0" />}
+                                    {msg.role === "user" && !isIMessage && <div className="w-[40px] shrink-0" />}
                                 </div>
                             )}
                             {/* 状态栏：一律裸渲染，不套便利贴外框（自定义模式下交给用户的渲染代码，
