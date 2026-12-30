@@ -490,13 +490,19 @@ async function replyDm(world: TwWorld, state: TwAgentState, deps: EngineDeps, fo
         if (!persona) throw new TwitterError("找不到这个角色的设定");
         const [history, relation, user] = await Promise.all([thread(message.fromId, account.id), db.relations.get([account.id, world.userAccountId]), db.accounts.get(world.userAccountId)]);
         const text = await deps.llm([
-            { role: "system", content: `你是社交网络用户 ${account.name}（@${account.handle}），正在回私信。保持自己的性格和说话方式，不必迎合对方，也可以不回。只根据设定和对话内容，不要编造共同经历。只输出 JSON：{"reply":"回复内容，不想回就留空"}` },
+            { role: "system", content: `你是社交网络用户 ${account.name}（@${account.handle}），正在回私信。保持自己的性格和说话方式，不必迎合对方，也可以不回。写得像真人发微信/私信，可以多句发送，多段话每句用换行隔开。只根据设定和对话内容，不要编造共同经历。只输出 JSON：{"reply":"回复内容，每条独立消息用换行隔开，不想回就留空"}` },
             { role: "user", content: `# 你的设定\n${persona}\n\n对方是 ${user?.name}，你们的关系：${relation?.label || "不熟"}\n\n# 最近的私信\n${history.slice(-20).map(m => `${m.fromId === account.id ? "你" : "对方"}：${m.text || "[图片]"}`).join("\n")}` },
         ], "Twitter 私信回复", 2000);
         const root = parseJsonObject(text);
         if (!root || typeof root.reply !== "string") throw new TwitterError("模型没有按格式回复私信");
         await markRead(account.id, message.fromId);
-        if (root.reply.trim()) await sendDm(account.id, message.fromId, root.reply);
+        if (root.reply.trim()) {
+            const parts = root.reply.split(/\r?\n+/).map(s => s.trim()).filter(Boolean);
+            const baseAt = Date.now();
+            for (let i = 0; i < parts.length; i++) {
+                await sendDm(account.id, message.fromId, parts[i], baseAt + i * 500);
+            }
+        }
         await settle(world.id, now);
         return { executed: 0, turn: "dm" };
     } catch (e) {

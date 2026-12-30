@@ -473,9 +473,23 @@
   cursor: pointer;
   margin: 0 4px;
 }
-.tw-dm .page-header-content > span:last-child {
+.tw-dm .page-header-content > span:last-child,
+.tw-dm .tw-dm-nudge-btn {
   width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  color: var(--tw-accent, #1d9bf0);
   flex: none;
+  cursor: pointer;
+}
+.tw-dm .tw-dm-nudge-btn:active {
+  background: var(--tw-fill);
+}
+.tw-dm .tw-dm-nudge-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 .tw-dm .chat-classic-avatar {
   display: inline-grid;
@@ -507,12 +521,19 @@
   overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 12px 16px;
+  gap: 10px;
+  padding: 12px 16px 36px;
   background: transparent;
+  scroll-padding-bottom: 36px;
 }
 .tw-app .tw-dm > .page-body > * {
   flex: none;
+}
+.tw-app .tw-dm .tw-dm-bottom-spacer {
+  height: 36px;
+  min-height: 36px;
+  flex: 0 0 36px;
+  pointer-events: none;
 }
 .tw-dm .tw-dm-time {
   align-self: center;
@@ -659,7 +680,30 @@
 .tw-dm .chat-input-actions {
   display: flex;
   align-items: center;
+  gap: 4px;
   flex: none;
+}
+.tw-dm .tw-dm-quick-reply {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  color: var(--tw-accent, #1d9bf0);
+  cursor: pointer;
+  opacity: 0.8;
+  transition: opacity 0.15s, transform 0.15s;
+}
+.tw-dm .tw-dm-quick-reply:hover {
+  opacity: 1;
+}
+.tw-dm .tw-dm-quick-reply:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.tw-dm .tw-dm-quick-reply .is-spinning,
+.tw-dm .tw-dm-nudge-btn .is-spinning {
+  animation: tw-spin 1s linear infinite;
 }
 .tw-dm .chat-classic-send {
   display: grid;

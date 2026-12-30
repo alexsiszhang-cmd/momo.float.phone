@@ -2,9 +2,10 @@
 
 import { AtSign, Heart, MessageCircle, Quote, Repeat2, UserRound } from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUp, ChevronLeft, ImagePlus } from "lucide-react";
+import { ArrowUp, ChevronLeft, ImagePlus, Loader2, Sparkles } from "lucide-react";
 import { SessionCustomCSS } from "@/components/ui/session-custom-css";
 import { loadChatSessions } from "@/lib/chat-storage";
+import { nudgeWorld } from "@/lib/twitter-agent-service";
 import { twitterDb as db } from "@/lib/twitter-db";
 import { markRead, sendDm, thread } from "@/lib/twitter-dm";
 import { loadNotices } from "@/lib/twitter-notifications";
@@ -90,6 +91,19 @@ export function ChatPage({ id }: { id: string }) {
     const characterId = data?.other?.characterId;
     const session = useMemo(() => characterId ? loadChatSessions().find(s => !s.isGroup && s.contactId === characterId) : undefined, [characterId]);
 
+    const [replying, setReplying] = useState(false);
+    const triggerReply = async () => {
+        if (replying) return;
+        setReplying(true);
+        try {
+            await nudgeWorld(world);
+        } catch (e) {
+            toast(e instanceof Error ? e.message : "无法获取回复");
+        } finally {
+            setReplying(false);
+        }
+    };
+
     const send = (image?: Blob) => sendDm(me, id, image ? "" : text, Date.now(), image).then(
         () => { if (!image) setText(""); setFailed(""); },
         e => setFailed(e instanceof TwitterError ? e.message : "发送失败，请重试"));
@@ -114,7 +128,16 @@ export function ChatPage({ id }: { id: string }) {
                         <span className="chat-classic-avatar"><Avatar account={other} size={56} /></span>
                         <span className="chat-classic-name">{other.name}</span>
                     </span>
-                    <span />
+                    <button
+                        className="tw-dm-nudge-btn"
+                        type="button"
+                        onClick={triggerReply}
+                        disabled={replying}
+                        title="召唤回复"
+                        aria-label="召唤回复"
+                    >
+                        {replying ? <Loader2 size={19} className="is-spinning" /> : <Sparkles size={19} />}
+                    </button>
                 </div>
             </header>
             <div className="page-body" data-ui="body" ref={body}>
@@ -138,6 +161,7 @@ export function ChatPage({ id }: { id: string }) {
                         </Fragment>
                     );
                 })}
+                <div className="tw-dm-bottom-spacer" />
             </div>
             <div className="chat-input-bar" data-ui="input">
                 {failed && <p role="alert" className="tw-form-error">{failed}</p>}
@@ -148,6 +172,16 @@ export function ChatPage({ id }: { id: string }) {
                             <textarea className="chat-input-textarea" rows={1} aria-label="私信内容" placeholder="发私信" value={text} onChange={e => setText(e.target.value)}
                                 onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (text.trim()) void send(); } }} />
                             <div className="chat-input-actions">
+                                <button
+                                    type="button"
+                                    className="ui-bare-btn tw-dm-quick-reply"
+                                    title="召唤角色回复"
+                                    aria-label="召唤角色回复"
+                                    disabled={replying}
+                                    onClick={triggerReply}
+                                >
+                                    {replying ? <Loader2 size={16} className="is-spinning" /> : <Sparkles size={16} />}
+                                </button>
                                 <button type="button" className="ui-bare-btn chat-classic-send" aria-label="发送" disabled={!text.trim()} onClick={() => void send()}><ArrowUp size={20} /></button>
                             </div>
                         </div>
