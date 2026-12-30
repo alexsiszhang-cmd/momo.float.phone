@@ -2718,6 +2718,63 @@
   background: transparent;
 }
 
+/* ── State & Monologue Dialog Modal ── */
+.chat-state-dialog-mask {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 45;
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  box-sizing: border-box;
+  overflow: hidden;
+  animation: chatStateDialogFadeIn 0.2s ease-out;
+}
+
+@keyframes chatStateDialogFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.chat-state-dialog {
+  position: relative;
+  width: 100%;
+  max-width: min(92vw, 380px);
+  max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-sizing: border-box;
+  animation: chatStateDialogSlideIn 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes chatStateDialogSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(16px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.chat-state-dialog .chat-status-bare,
+.chat-state-dialog .chat-thought-card {
+  margin-left: 0;
+  margin-top: 0;
+  max-width: 100%;
+  width: 100%;
+  box-sizing: border-box;
+}
+
 /* ── Status bar area (bare: no sticky-note frame) ──
    [状态栏] 的内容自己就是卡片（AI 直出的 HTML / 正则渲染的排版 / 自定义渲染代码），
    这里只负责对齐到气泡左缘，不加任何背景、边框与标题。 */

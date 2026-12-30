@@ -20,6 +20,7 @@ import { getListeningRoom, inviteListeningRoom, startDirectListeningRoom, invite
 import { EmojiPanel, StickerPanel } from "./emoji-panel";
 import { StickerSearchSuggest } from "./sticker-search-suggest";
 import { StateValuesPanel } from "./state-values-panel";
+import { ChatStateDialog } from "./chat-state-dialog";
 import { generateChatCompletion, generateOfflineChatCompletion, flattenCompletionResult, ChatEngineError } from "@/lib/chat-engine";
 import { formatOfflineTurnXml as formatOfflineTurnXmlShared, buildOfflinePromptHistory as buildOfflinePromptHistoryShared } from "@/lib/offline-prompt-builder";
 import { getStatusRegionConfig, isCustomStatusRegionActive, STATUS_REGION_UPDATED_EVENT } from "@/lib/chat-status-region";
@@ -6845,47 +6846,51 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
                                     {msg.role === "user" && !isIMessage && <div className="w-[40px] shrink-0" />}
                                 </div>
                             )}
-                            {/* 状态栏：一律裸渲染，不套便利贴外框（自定义模式下交给用户的渲染代码，
-                                否则 [状态栏] 原文直接走 markdown/内联 HTML，让 AI 直出的卡片自己当外框）。
-                                状态值跟内心独白走（留在便利贴里）；这轮没有内心独白时便利贴不出现，
-                                数值裸放在状态栏上方。 */}
-                            {hasFoldedPanel && expandedMonologueId === msg.id
-                                && (renderMsg.statusPanel || (!renderMsg.innerMonologue && cardStateValues && cardStateValues.length > 0)) && (
-                                <div className="chat-status-bare">
-                                    {!renderMsg.innerMonologue && cardStateValues && cardStateValues.length > 0 && (
-                                        <StateValuesPanel stateValues={cardStateValues} />
+                            {!offlineMode && hasFoldedPanel && expandedMonologueId === msg.id && wrapperRef.current && createPortal(
+                                <ChatStateDialog container={wrapperRef.current} onClose={() => setExpandedThinkingId(null)}>
+                                    {/* 状态栏：一律裸渲染，不套便利贴外框（自定义模式下交给用户的渲染代码，
+                                        否则 [状态栏] 原文直接走 markdown/内联 HTML，让 AI 直出的卡片自己当外框）。
+                                        状态值跟内心独白走（留在便利贴里）；这轮没有内心独白时便利贴不出现，
+                                        数值裸放在状态栏上方。 */}
+                                    {(renderMsg.statusPanel || (!renderMsg.innerMonologue && cardStateValues && cardStateValues.length > 0)) && (
+                                        <div className="chat-status-bare">
+                                            {!renderMsg.innerMonologue && cardStateValues && cardStateValues.length > 0 && (
+                                                <StateValuesPanel stateValues={cardStateValues} />
+                                            )}
+                                            {renderMsg.statusPanel && (
+                                                msg.statusRegionMode === "custom" && statusRegionCfg.renderHtml.trim() ? (
+                                                    <CustomStatusFrame html={statusRegionCfg.renderHtml} raw={renderMsg.statusPanel} />
+                                                ) : (
+                                                    <BilingualTextBlock text={msg.displayProjected ? renderMsg.statusPanel : renderDisplayText(renderMsg.statusPanel, 6, false)} mode="markdown" defaultExpanded={session.collapseBilingualTranslation !== false ? false : true} />
+                                                )
+                                            )}
+                                        </div>
                                     )}
-                                    {renderMsg.statusPanel && (
-                                        msg.statusRegionMode === "custom" && statusRegionCfg.renderHtml.trim() ? (
-                                            <CustomStatusFrame html={statusRegionCfg.renderHtml} raw={renderMsg.statusPanel} />
-                                        ) : (
-                                            <BilingualTextBlock text={msg.displayProjected ? renderMsg.statusPanel : renderDisplayText(renderMsg.statusPanel, 6, false)} mode="markdown" defaultExpanded={session.collapseBilingualTranslation !== false ? false : true} />
-                                        )
+                                    {/* Inner monologue card (sticky note / journal style) */}
+                                    {renderMsg.innerMonologue && (
+                                        <div className="chat-thought-card">
+                                            {/* Decorative washi tape */}
+                                            <div className="chat-thought-tape-left" />
+                                            <div className="chat-thought-tape-right" />
+                                            {/* Title */}
+                                            <div className="chat-thought-title">
+                                                💭 内心独白
+                                            </div>
+                                            {/* State values panel */}
+                                            {cardStateValues && cardStateValues.length > 0 && (
+                                                <StateValuesPanel stateValues={cardStateValues} />
+                                            )}
+                                            <div className="chat-thought-body">
+                                                <BilingualTextBlock text={msg.displayProjected ? renderMsg.innerMonologue : renderDisplayText(renderMsg.innerMonologue, 6, false)} mode="markdown" defaultExpanded={session.collapseBilingualTranslation !== false ? false : true} />
+                                            </div>
+                                            {/* Signature */}
+                                            <div className="chat-thought-sig">
+                                                — {session.isGroup ? (msg.senderName || "群成员") : (character?.name || "TA")}
+                                            </div>
+                                        </div>
                                     )}
-                                </div>
-                            )}
-                            {/* Inner monologue card (sticky note / journal style) */}
-                            {hasFoldedPanel && expandedMonologueId === msg.id && renderMsg.innerMonologue && (
-                                <div className="chat-thought-card">
-                                    {/* Decorative washi tape */}
-                                    <div className="chat-thought-tape-left" />
-                                    <div className="chat-thought-tape-right" />
-                                    {/* Title */}
-                                    <div className="chat-thought-title">
-                                        💭 内心独白
-                                    </div>
-                                    {/* State values panel */}
-                                    {cardStateValues && cardStateValues.length > 0 && (
-                                        <StateValuesPanel stateValues={cardStateValues} />
-                                    )}
-                                    <div className="chat-thought-body">
-                                        <BilingualTextBlock text={msg.displayProjected ? renderMsg.innerMonologue : renderDisplayText(renderMsg.innerMonologue, 6, false)} mode="markdown" defaultExpanded={session.collapseBilingualTranslation !== false ? false : true} />
-                                    </div>
-                                    {/* Signature */}
-                                    <div className="chat-thought-sig">
-                                        — {session.isGroup ? (msg.senderName || "群成员") : (character?.name || "TA")}
-                                    </div>
-                                </div>
+                                </ChatStateDialog>,
+                                wrapperRef.current
                             )}
                         </div>
                     );
