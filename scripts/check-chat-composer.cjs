@@ -98,6 +98,28 @@ async function main(){
  await render({roomVisible:true});
  assert.equal(composer().style.getPropertyValue('--chat-composer-limit'),'188px');
  await render({isIMessage:false,showPlusMenu:true,showEmojiPanel:false});assert.equal(composer().querySelector('textarea').parentElement,composer(),'classic direct-child custom CSS still works');assert.equal(composer().style.getPropertyValue('--chat-composer-limit') ?? '','');
+ // Keyboard opens once, then the browser pans without emitting a final event.
+ const classic=composer().querySelector('textarea');
+ assert.ok(classic.hasAttribute('data-local-keyboard-viewport'));
+ const classicProps=classic[Object.keys(classic).find(k=>k.startsWith('__reactProps$'))];
+ await act(async()=>classicProps.onFocus({target:{blur(){assert.fail('closing the panel must not blur');}}}));
+ assert.equal(events.at(-1)[0],'onClosePanels');
+ scale=1; top=0; Object.assign(viewport,{height:500,offsetTop:0});
+ Object.defineProperty(document,'activeElement',{value:classic,configurable:true});
+ await act(async()=>{classic.dispatchEvent(new window.Event('focus'));await tick();});
+ const inset=()=>composer().style.getPropertyValue('--chat-composer-bottom');
+ assert.equal(inset(),'344px');
+ viewport.offsetTop=304;
+ await act(async()=>{await new Promise(resolve=>setTimeout(resolve,510));});
+ assert.equal(inset(),'40px','no second tap needed after native pan');
+ await act(async()=>{viewport.offsetTop=344;viewport.dispatchEvent(new window.Event('scroll'));await tick();});
+ assert.equal(inset(),'0px','native pan already revealed the whole bar');
+ await act(async()=>{viewport.offsetTop=0;viewport.dispatchEvent(new window.Event('resize'));await tick();});
+ assert.equal(inset(),'344px');
+ delete document.activeElement;
+ await act(async()=>{classic.dispatchEvent(new window.Event('blur'));await tick();});
+ assert.equal(inset(),'0px','blur clears stale keyboard height');
+ viewport.height=844;
  // The same mounted composer must react to the real settings page, including pending queries.
  await load('lib/kv-db.ts').hydrateKvDb();
  const stickers=load('lib/custom-sticker-storage.ts'),theme=load('lib/theme-storage.ts');

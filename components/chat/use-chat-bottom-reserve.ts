@@ -50,7 +50,9 @@ export function useChatBottomReserve<TWrapper extends HTMLElement, TScroll exten
             const wasNearBottom = el
                 ? el.scrollHeight - el.scrollTop - el.clientHeight < STICK_TO_BOTTOM_THRESHOLD
                 : false;
-            const height = Math.ceil(overlay.offsetHeight || overlay.getBoundingClientRect().height);
+            // The visible keyboard occupies space below the bar, outside offsetHeight.
+            const inset = parseFloat(overlay.style.getPropertyValue("--chat-composer-bottom")) || 0;
+            const height = Math.ceil((overlay.offsetHeight || overlay.getBoundingClientRect().height) + inset);
 
             if (height > 0) {
                 wrapper.style.setProperty(CHAT_BOTTOM_RESERVE_CSS_VAR, `${height}px`);
@@ -73,6 +75,7 @@ export function useChatBottomReserve<TWrapper extends HTMLElement, TScroll exten
         }
 
         measure();
+        wrapper.addEventListener("chat-composer-inset", requestMeasure);
         window.addEventListener("resize", requestMeasure);
         window.visualViewport?.addEventListener("resize", requestMeasure);
         window.visualViewport?.addEventListener("scroll", requestMeasure);
@@ -81,6 +84,7 @@ export function useChatBottomReserve<TWrapper extends HTMLElement, TScroll exten
             if (frame) window.cancelAnimationFrame(frame);
             if (bottomScrollFrame) window.cancelAnimationFrame(bottomScrollFrame);
             observer?.disconnect();
+            wrapper.removeEventListener("chat-composer-inset", requestMeasure);
             window.removeEventListener("resize", requestMeasure);
             window.visualViewport?.removeEventListener("resize", requestMeasure);
             window.visualViewport?.removeEventListener("scroll", requestMeasure);

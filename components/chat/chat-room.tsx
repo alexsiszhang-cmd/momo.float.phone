@@ -730,7 +730,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
 }, ref) {
     const [inputText, setInputText] = useState("");
     const composerRef = useRef<HTMLDivElement | null>(null);
-    useChatComposerViewport(composerRef, roomVisible && isIMessage === true);
+    useChatComposerViewport(composerRef, roomVisible, isIMessage === true);
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
     // 表情包搜索联想：ESC/失焦置 true 隐藏，输入变化重新开启
     const { stickerSuggestionsEnabled } = usePerformanceSettings();
@@ -877,13 +877,8 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                     e.target.style.height = "auto";
                     e.target.style.height = Math.min(e.target.scrollHeight, isIMessage ? 72 : 120) + "px";
                 }}
-                onFocus={(e) => {
-                    if (panelOpen) {
-                        e.target.blur();
-                        onClosePanels();
-                        const target = e.target as HTMLTextAreaElement;
-                        requestAnimationFrame(() => requestAnimationFrame(() => target.focus()));
-                    }
+                onFocus={() => {
+                    if (panelOpen) onClosePanels();
                     setSuggestClosed(false);
                 }}
                 onCompositionStart={() => setComposing(true)}
@@ -900,6 +895,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                     }
                 }}
                 enterKeyHint={enterToSendEnabled ? "send" : "enter"}
+                data-local-keyboard-viewport
                 className="chat-input-textarea"
                 disabled={inputLocked}
                 placeholder={inputLocked
@@ -1063,6 +1059,8 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
 }, ref) {
     const [inputText, setInputText] = useState("");
     const inputTextRef = useRef("");
+    const composerRef = useRef<HTMLDivElement | null>(null);
+    useChatComposerViewport(composerRef, true, false);
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
     const resetTextareaHeight = () => {
@@ -1121,7 +1119,7 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
     };
 
     return (
-        <div className="chat-input-bar chat-room-main-pane flex flex-col" data-ui="input">
+        <div ref={composerRef} className="chat-input-bar chat-room-main-pane flex flex-col" data-ui="input">
             <textarea
                 ref={textareaRef}
                 rows={1}
@@ -1132,13 +1130,8 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
                     e.target.style.height = "auto";
                     e.target.style.height = Math.min(e.target.scrollHeight, 120) + "px";
                 }}
-                onFocus={(e) => {
-                    if (showEmojiPanel) {
-                        e.target.blur();
-                        onCloseEmojiPanel();
-                        const target = e.target as HTMLTextAreaElement;
-                        requestAnimationFrame(() => requestAnimationFrame(() => target.focus()));
-                    }
+                onFocus={() => {
+                    if (showEmojiPanel) onCloseEmojiPanel();
                 }}
                 onKeyDown={e => {
                     if (shouldSendChatInputOnEnter(e, enterToSendEnabled)) {
@@ -1147,6 +1140,7 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
                     }
                 }}
                 enterKeyHint={enterToSendEnabled ? "send" : "enter"}
+                data-local-keyboard-viewport
                 className="chat-input-textarea"
                 disabled={isSpectator}
                 placeholder={isSpectator ? "围观中，点右侧按钮推进他们的线下互动" : undefined}
