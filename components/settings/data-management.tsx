@@ -47,6 +47,7 @@ import {
   clearModules,
   createBackupBlob,
   downloadBackupBlob,
+  backupFilename,
   formatBytes,
   importBackupBlob,
   inspectData,
@@ -296,6 +297,8 @@ export function DataManagement({ onNotice }: DataManagementProps) {
   const [selectedClearModules, setSelectedClearModules] = useState<DataModuleId[]>([]);
   const [pendingImport, setPendingImport] = useState<PendingImport | null>(null);
   const [pendingExport, setPendingExport] = useState<PendingExport | null>(null);
+  const savingAttempt = useRef(0);
+  const [saveNotice, setSaveNotice] = useState("");
   const [exportSaving, setExportSaving] = useState(false);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const [restartNotice, setRestartNotice] = useState<RestartNotice | null>(null);
@@ -339,8 +342,13 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     setCloudBackingUp(true);
     try {
       saveCloudBackupConfig(cloudConfig);
-      // Cloud uploads are chunked → large media is fine; always back up in full (incl. images).
-      const result = await runCloudBackup(cloudConfig, { force: true, excludeMedia: false, onProgress: setCloudProgress });
+      setShowRestore(false);
+      const result = await runCloudBackup(cloudConfig, {
+        force: true,
+        moduleIds: cloudConfig.content === "custom" ? cloudConfig.selectedModules ?? [] : undefined,
+        excludeMedia: cloudConfig.content === "regular",
+        onProgress: setCloudProgress,
+      });
       setCloudState(loadCloudBackupState());
       if (result.status === "anomaly") {
         onNotice?.("数据明显变小，已存为待复核备份并保留之前的备份。");
@@ -433,20 +441,21 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     setPersisted(nextSnapshot.storage?.persisted ?? null);
   };
 
+  const initialNotice = useRef(onNotice);
   useEffect(() => {
     setPersistSupported(typeof navigator !== "undefined" && Boolean(navigator.storage?.persist));
     void reloadStats().catch((error) => {
-      onNotice?.("读取数据统计失败。");
+      initialNotice.current?.("读取数据统计失败。");
       console.warn("[DataManagement] inspect failed:", error);
     });
-  }, [onNotice]);
+  }, []);
 
-  const runAction = async (label: string, action: () => Promise<string | void>) => {
+  const runAction = async (label: string, action: () => Promise<string | void>, refresh = true) => {
     setBusy(label);
     try {
       const message = await action();
       if (message) onNotice?.(message);
-      await reloadStats();
+      if (refresh) await reloadStats();
     } catch (error) {
       onNotice?.(error instanceof Error ? error.message : "操作失败，请稍后再试。");
       console.warn("[DataManagement] action failed:", error);
@@ -478,25 +487,41 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     // 否则用户会带着一个"看起来成功、实际缺整库"的备份走（用户实报踩坑）
     const warnNote = warnings.length > 0 ? `⚠️ ${warnings.join("；")}` : "";
     if (isIOSBrowser() || isAndroidBrowser()) {
+      setSaveNotice("");
       setPendingExport({ blob, manifest });
       return `备份文件已生成：${manifest.modules.length} 个模块，${formatBytes(manifest.totalBytes)}${note}。请点“保存备份文件”。${warnNote}`;
     }
     await downloadBackupBlob(blob, manifest, { disableNativeShare: true });
     return `已导出 ${manifest.modules.length} 个模块，${formatBytes(manifest.totalBytes)}${note}。${warnNote}`;
-  });
+  }, false);
 
-  const savePendingExport = async () => {
+  const savePendingExport = async (fallback = false) => {
     if (!pendingExport || exportSaving) return;
     setExportSaving(true);
-    try {
-      const useNativeShare = isIOSBrowser();
-      await downloadBackupBlob(pendingExport.blob, pendingExport.manifest, useNativeShare ? { nativeShareOnly: true } : { disableNativeShare: true });
-      setPendingExport(null);
-      onNotice?.(useNativeShare ? "已打开系统分享，请选择“存储到文件”。" : "已开始下载备份文件。");
-    } catch (error) {
-      onNotice?.(error instanceof Error ? error.message : "无法打开系统分享，请稍后再试。");
-    } finally {
+    const attempt = ++savingAttempt.current;
+    const useNativeShare = isIOSBrowser() && !fallback;
+    // A standalone WebKit view may never settle its share promise. Let the
+    // owner retry without an automatic second share or losing the generated ZIP.
+    const timer = useNativeShare ? window.setTimeout(() => {
+      if (savingAttempt.current !== attempt) return;
+      ++savingAttempt.current;
       setExportSaving(false);
+      setSaveNotice("还没有收到分享结果。如果面板没有打开，可重试或使用备用下载。");
+    }, 15000) : undefined;
+    try {
+      await downloadBackupBlob(pendingExport.blob, pendingExport.manifest, useNativeShare ? { nativeShareOnly: true } : { disableNativeShare: true });
+      if (attempt !== savingAttempt.current) return;
+      if (!isIOSBrowser()) {
+        setPendingExport(null);
+        onNotice?.("已请求下载备份文件。");
+      } else {
+        setSaveNotice("请到“文件”中确认备份已保存。没找到时可以重试，关闭此窗口才会释放备份。");
+      }
+    } catch (error) {
+      if (attempt === savingAttempt.current) setSaveNotice(error instanceof Error ? error.message : "保存失败，请重试。");
+    } finally {
+      window.clearTimeout(timer);
+      if (attempt === savingAttempt.current) setExportSaving(false);
     }
   };
 
@@ -840,12 +865,31 @@ export function DataManagement({ onNotice }: DataManagementProps) {
               </button>
             </div>
 
+            <label className="data-cloud-field">
+              <span className="menu-desc">云端备份内容 · 仅用于立即备份</span>
+              <Select value={cloudConfig.content ?? "full"} disabled={cloudBackingUp}
+                onChange={e => updateCloud({
+                  content: e.target.value as CloudBackupConfig["content"],
+                  selectedModules: cloudConfig.selectedModules ?? ALL_MODULE_IDS,
+                })}>
+                <option value="full">全部备份（含媒体）</option>
+                <option value="regular">常规备份（精简媒体）</option>
+                <option value="custom">自选模块（含媒体）</option>
+              </Select>
+            </label>
+            {cloudConfig.content === "regular" && <div className="data-cloud-status">保留角色、桌面和设置资源，精简其他模块的大型图片与音视频。恢复时只补缺。</div>}
+            {cloudConfig.content === "custom" && <div className="data-chip-panel">
+              <ModuleChipSelector items={moduleChipItems} selectedIds={cloudConfig.selectedModules ?? []}
+                onChange={ids => { if (!cloudBackingUp) updateCloud({ selectedModules: ids }); }} ariaLabel="选择云端备份模块" />
+              {!cloudConfig.selectedModules?.length && <span role="status">请至少选择一个模块，否则不会上传。</span>}
+            </div>}
+            <div className="data-cloud-status">保留份数适用于手动及自动备份，按内容范围分别计算。待复核备份不自动清理。{cloudConfig.keepCount === 1 ? "只留最新一份时会回读校验，消耗额外流量。请使用 Wi-Fi。" : cloudConfig.keepCount === "all" ? "保留全部会持续占用云端空间。" : ""}</div>
             <div className="data-cloud-actions">
               <button
                 type="button"
                 className={`ui-btn ui-btn-primary ${cloudBackingUp ? "is-busy" : ""}`}
                 onClick={() => void runBackupNow()}
-                disabled={cloudBackingUp || !isCloudBackupConfigured(cloudConfig)}
+                disabled={cloudBackingUp || Boolean(busy) || !isCloudBackupConfigured(cloudConfig) || (cloudConfig.content === "custom" && !cloudConfig.selectedModules?.length)}
               >
                 {cloudBackingUp ? <><Loader2 size={16} className="animate-spin" /> 备份中…</> : <><CloudUpload size={16} /> 立即备份</>}
               </button>
@@ -884,7 +928,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
 
             {showRestore && (
               <div className="data-cloud-restore">
-                <div className="data-cloud-status">恢复会合并写入：同 ID 以云端为准，本机额外数据会保留。</div>
+                <div className="data-cloud-status">常规备份只补缺。其他备份恢复时同 ID 以云端为准，保留本机额外数据。</div>
                 {busy === "恢复中" ? (
                   <div className="data-cloud-progress" role="status">
                     <div className="data-cloud-progress-track">
@@ -907,6 +951,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                             {formatTime(item.createdAt)}{item.error ? " · 清单损坏" : item.quarantine ? " · 待复核" : ""}
                           </span>
                           <span className="menu-desc">
+                            {item.scope === "regular" ? "常规 · " : item.scope?.startsWith("custom:") ? "自选（" + item.labels + "） · " : item.scope ? "全部 · " : ""}
                             {item.error ?? `${formatBytes(item.totalBytes)} · ${item.totalRecords} 项`}
                           </span>
                         </div>
@@ -929,7 +974,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
           <div className="menu-item data-readonly-item">
             <div className="menu-label-group">
               <span className="menu-label">自动备份</span>
-              <span className="menu-desc">开启后按间隔在后台静默备份。</span>
+              <span className="menu-desc">开启后按间隔自动备份全部模块及媒体，不使用上方的手动选择。</span>
             </div>
             <span className="menu-right">
               <Toggle
@@ -959,11 +1004,18 @@ export function DataManagement({ onNotice }: DataManagementProps) {
               <span className="menu-desc ml-1">保留份数</span>
               <Select
                 value={String(cloudConfig.keepCount)}
-                onChange={(e) => updateCloud({ keepCount: Number(e.target.value) })}
-                disabled={!cloudConfig.enabled}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  if (value === "1" && !window.confirm("下次同范围备份校验成功后，将清理该范围的旧版本。确定只保留最新一份？")) return;
+                  updateCloud({ keepCount: value === "all" ? "all" : Number(value) });
+                }}
+                disabled={cloudBackingUp}
               >
+                <option value="1">仅最新 1 份</option>
                 <option value="2">2 份</option>
                 <option value="3">3 份</option>
+                {(cloudConfig.keepCount === 4 || cloudConfig.keepCount === 5) && <option value={cloudConfig.keepCount}>{cloudConfig.keepCount} 份</option>}
+                <option value="all">保留全部</option>
               </Select>
             </label>
           </div>
@@ -1024,20 +1076,22 @@ export function DataManagement({ onNotice }: DataManagementProps) {
       )}
 
       {pendingExport && (
-        <div className="modal-overlay" data-ui="modal" onClick={() => { if (!exportSaving) setPendingExport(null); }}>
+        <div className="modal-overlay" data-ui="modal">
           <div className="modal-dialog data-import-modal" data-ui="modal-dialog" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header" data-ui="modal-header">
               <h3 className="modal-title">保存备份文件</h3>
             </div>
             <div className="modal-body" data-ui="modal-body" style={{ textAlign: "left", width: "100%" }}>
               <p className="menu-desc" style={{ marginBottom: 12 }}>
-                {pendingExport.manifest.modules.length} 个模块 · {formatBytes(pendingExport.manifest.totalBytes)}
+                {pendingExport.manifest.modules.length} 个模块 · {formatBytes(pendingExport.blob.size)} · ZIP
                 {pendingExport.manifest.avPackage && " · 含音视频专项"}{pendingExport.manifest.imagePackage ? " · 含图片专项" : pendingExport.manifest.mediaExcluded ? " · 常规数据不含多媒体" : ""}
                 {pendingExport.manifest.dynamicImageDays ? ` · 动态图片最近${pendingExport.manifest.dynamicImageDays}天` : ""}
               </p>
+              <p style={{ overflowWrap: "anywhere" }}>{backupFilename(pendingExport.manifest)}</p>
+              {saveNotice && <p role="status" className="menu-desc">{saveNotice}</p>}
               <p className="menu-desc">
                 {isIOSBrowser()
-                  ? "iOS 需要从系统分享面板保存备份文件。请点击下方按钮，然后选择“存储到文件”。"
+                  ? "点分享后选择“存储到文件”。若面板未打开，可尝试备用下载。"
                   : "备份文件已准备好。请点击下方按钮下载文件。"}
               </p>
             </div>
@@ -1049,7 +1103,8 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                     ? <><Share2 size={16} /> 分享/保存文件</>
                     : <><Download size={16} /> 下载备份文件</>}
               </button>
-              <button type="button" className="ui-btn ui-btn-outline" style={{ width: "100%", whiteSpace: "nowrap" }} onClick={() => setPendingExport(null)} disabled={exportSaving}>取消</button>
+              {isIOSBrowser() && <button type="button" className="ui-btn ui-btn-outline" onClick={() => void savePendingExport(true)} disabled={exportSaving}>备用下载</button>}
+              <button type="button" className="ui-btn ui-btn-outline" onClick={() => setPendingExport(null)} disabled={exportSaving}>关闭</button>
             </div>
           </div>
         </div>
@@ -1181,7 +1236,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
       {restorePending && (
         <ConfirmDialog
           title="确认从云端恢复？"
-          message={`将把 ${formatTime(restorePending.item.createdAt)} 这份云端备份合并到本机数据；本机没有的数据会新增，同 ID 数据以云端为准，本机额外数据会保留。建议先「立即备份」当前数据。是否继续？`}
+          message={`将把 ${formatTime(restorePending.item.createdAt)} 这份云端备份合并到本机数据；${restorePending.item.scope === "regular" ? "只补充缺失记录，不覆盖现有数据。" : "同 ID 数据以云端为准，本机额外数据会保留。建议先导出本机备份。"}是否继续？`}
           icon={CloudDownload}
           variant="action"
           confirmLabel="确认恢复"

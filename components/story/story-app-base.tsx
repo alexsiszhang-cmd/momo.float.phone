@@ -298,6 +298,7 @@ type StoryComposerAppendRequest = {
 const STORY_GENERATION_STATUS = ["整理场景", "续写剧情", "打磨对白", "写入故事"];
 const STORY_INITIAL_LOAD = 10;
 const STORY_LOAD_MORE_COUNT = 10;
+const STORY_WINDOW = 40;
 
 function StoryGeneratingIndicator({
   characterName,
@@ -660,6 +661,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
   const [activeGroupId, setActiveGroupId] = useState<string>("");
   const [activeSessionId, setActiveSessionId] = useState<string>("");
   const [messages, setMessages] = useState<StoryMessage[]>([]);
+  const [pastEndId, setPastEndId] = useState<string | null>(null);
   const [visibleMessageCount, setVisibleMessageCount] = useState(STORY_INITIAL_LOAD);
   const [composerAppendRequest, setComposerAppendRequest] = useState<StoryComposerAppendRequest | null>(null);
   const [foldTagsDraft, setFoldTagsDraft] = useState("");
@@ -667,6 +669,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
   // 生成状态按会话记录：避免在 A 会话生成时切到 B 会话也显示"正在生成"
   const [generatingSessionIds, setGeneratingSessionIds] = useState<ReadonlySet<string>>(() => new Set());
   const streamStore = useMemo(()=>createPreview<Record<string,string>>({}), []);
+  const paintedPrefixRef = useRef(new Map<string, string>());
   const streamAccumulatorRef = useRef(new Map<string, string>());
   const streamPaintCancelRef = useRef(new Map<string, () => void>());
   // 抽屉滑动手势用 ref 而不是 state：手指按住时 touchmove 每帧都在触发，
@@ -702,7 +705,8 @@ export function StoryApp({ onClose }: StoryAppProps) {
   const mountedRef = useRef(true);
   const cacheRefreshKeyRef = useRef<string | null>(null);
   const composerAppendIdRef = useRef(0);
-  const loadMoreRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  const loadMoreRestoreRef = useRef<{ anchor: HTMLElement; top: number } | null>(null);
+  const jumpToLatestRef = useRef(false);
   // ── 设置页往返的滚动位置恢复 ──
   // 设置页会整体卸载 story-stage（提前 return 渲染设置页），返回后是全新 DOM，
   // scrollTop 归零表现为"一进设置再回来就跳回顶部"。这里在 onScroll 里持续记录
@@ -844,7 +848,12 @@ export function StoryApp({ onClose }: StoryAppProps) {
       if (manualScrollRef.current && sessionId === activeSessionIdRef.current) return;
       const raw = streamAccumulatorRef.current.get(sessionId);
       if (!raw) return;
-      const nextText = stripStoryIllustrationBlock(raw);
+      // Re-scan only an undecided tag suffix during ordinary prose. Once an
+      // illustration starts, use the canonical filter for the rest of this turn.
+      const prefix = paintedPrefixRef.current.get(sessionId) ?? "";
+      const tail = raw.slice(prefix.length);
+      const nextText = prefix + stripStoryIllustrationBlock(tail);
+      if (!/<story_illustration\b/i.test(tail)) paintedPrefixRef.current.set(sessionId, nextText);
       const current = streamStore.read();
       if (current[sessionId] !== nextText) streamStore.publish({ ...current, [sessionId]: nextText });
     });
@@ -860,6 +869,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
     streamPaintCancelRef.current.get(sessionId)?.();
     streamPaintCancelRef.current.delete(sessionId);
     streamAccumulatorRef.current.delete(sessionId);
+    paintedPrefixRef.current.delete(sessionId);
     const next = {...streamStore.read()};
     delete next[sessionId];
     streamStore.publish(next);
@@ -912,6 +922,9 @@ export function StoryApp({ onClose }: StoryAppProps) {
     cancelStoryMultiSelect();
     setActiveSessionId(session.id);
     activeSessionIdRef.current = session.id;
+    loadMoreRestoreRef.current = null;
+    jumpToLatestRef.current = false;
+    setPastEndId(null);
     setVisibleMessageCount(STORY_INITIAL_LOAD);
     setMessages(loadStoryMessages(session.id));
     setFoldTagsDraft(session.foldTags ?? "think,thinking,story_status,story_theater");
@@ -1085,11 +1098,17 @@ export function StoryApp({ onClose }: StoryAppProps) {
     prevScrollSessionRef.current = activeSessionId;
     prevMsgCountRef.current = messages.length;
     if (loadMoreRestoreRef.current || (!sessionChanged && added <= 0)) return;
-    if (!sessionChanged && (manualScrollRef.current || !autoBottomLockRef.current)) {
+    if (!sessionChanged && (pastEndId || manualScrollRef.current || !autoBottomLockRef.current)) {
       // While reading above the tail, don't evict the first visible paragraph
       // when the reply replaces the generating bubble. Keeping scrollTop alone
       // would still advance the text by one row without browser scroll anchoring.
-      setVisibleMessageCount(count => Math.max(count, Math.min(previousCount, count) + added));
+      if (!pastEndId) {
+        if (visibleMessageCount + added > STORY_WINDOW && previousCount > 0) {
+          setPastEndId(messages[previousCount - 1]?.id ?? null);
+        } else {
+          setVisibleMessageCount(count => Math.max(count, Math.min(previousCount, count) + added));
+        }
+      }
       return;
     }
     autoBottomLockRef.current = true;
@@ -1131,16 +1150,32 @@ export function StoryApp({ onClose }: StoryAppProps) {
   }, [activeSessionId, settingsOpen]);
 
   const currentPreview = useMemo(() => getStoryPreview(messages), [messages]);
-  const visibleMessages = useMemo(() => {
-    return messages.slice(-visibleMessageCount);
-  }, [messages, visibleMessageCount]);
-  const hasMoreMessages = visibleMessages.length < messages.length;
+  // Older pages keep a stable end anchor while a reply lands. Requests and
+  // multi-select still see the complete branch, only mounted rows are bounded.
+  const pageEnd = useMemo(() => {
+    const index = pastEndId ? messages.findIndex(m => m.id === pastEndId) : -1;
+    return index < 0 ? messages.length : index + 1;
+  }, [messages, pastEndId]);
+  const pageStart = Math.max(0, pageEnd - visibleMessageCount);
+  const visibleMessages = useMemo(() => messages.slice(pageStart, pageEnd), [messages, pageStart, pageEnd]);
+  const hasMoreMessages = pageStart > 0;
+  const hasNewerMessages = pageEnd < messages.length;
+  useLayoutEffect(() => {
+    if (!hasNewerMessages && pastEndId) setPastEndId(null);
+  }, [hasNewerMessages, pastEndId]);
 
-  const startAutoReading = useCallback((from: "latest" | "current") => {
+  const startAutoReading = useCallback(function readFrom(from: "latest" | "current", jumped = false) {
     const node = scrollRef.current;
     if (!node || messages.length === 0) return;
     autoBottomLockRef.current = false;
 
+    if (from === "latest" && hasNewerMessages && !jumped) {
+      setPastEndId(null);
+      requestAnimationFrame(() => {
+        if (scrollRef.current === node) readFrom("latest", true);
+      });
+      return;
+    }
     if (from === "latest" && latestAssistantMessageId) {
       const escapedId = typeof CSS !== "undefined" && typeof CSS.escape === "function"
         ? CSS.escape(latestAssistantMessageId)
@@ -1156,7 +1191,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
 
     setCurrentReadExpanded(false);
     requestAnimationFrame(() => setAutoReading(true));
-  }, [latestAssistantMessageId, messages.length]);
+  }, [latestAssistantMessageId, messages.length, hasNewerMessages]);
 
   useEffect(() => {
     if (!autoReading) return;
@@ -1204,25 +1239,39 @@ export function StoryApp({ onClose }: StoryAppProps) {
     if (!uiPrefs.autoReadingEnabled && autoReading) setAutoReading(false);
   }, [autoReading, uiPrefs.autoReadingEnabled]);
 
-  const loadMoreMessages = useCallback(() => {
-    if (!hasMoreMessages) return;
-    const node = scrollRef.current;
-    if (node) {
-      loadMoreRestoreRef.current = {
-        scrollHeight: node.scrollHeight,
-        scrollTop: node.scrollTop,
-      };
+  function turnPage(direction: "older" | "newer" | "latest") {
+    if (editingMessageIdRef.current) return;
+    setAutoReading(false);
+    autoBottomLockRef.current = false;
+    if (direction === "latest") {
+      jumpToLatestRef.current = true;
+      setPastEndId(null);
+      return;
     }
-    setVisibleMessageCount((count) => Math.min(count + STORY_LOAD_MORE_COUNT, messages.length));
-  }, [hasMoreMessages, messages.length]);
+    const older = direction === "older";
+    const rows = scrollRef.current?.querySelectorAll<HTMLElement>(".story-stage-inner > article[data-story-message-id]");
+    const anchor = rows?.[older ? 0 : rows.length - 1];
+    if (anchor) loadMoreRestoreRef.current = { anchor, top: anchor.getBoundingClientRect().top };
+    const start = Math.max(0, pageStart - STORY_LOAD_MORE_COUNT);
+    const end = older ? Math.min(pageEnd, start + STORY_WINDOW) : Math.min(messages.length, pageEnd + STORY_LOAD_MORE_COUNT);
+    setVisibleMessageCount(older ? end - start : STORY_WINDOW);
+    setPastEndId(end < messages.length ? messages[end - 1].id : null);
+  }
 
   useLayoutEffect(() => {
-    const restore = loadMoreRestoreRef.current;
     const node = scrollRef.current;
-    if (!restore || !node) return;
-    node.scrollTop = restore.scrollTop + (node.scrollHeight - restore.scrollHeight);
+    if (!node) return;
+    if (jumpToLatestRef.current) {
+      jumpToLatestRef.current = false;
+      autoBottomLockRef.current = true;
+      node.scrollTop = node.scrollHeight;
+    }
+    const restore = loadMoreRestoreRef.current;
     loadMoreRestoreRef.current = null;
-  }, [visibleMessages.length]);
+    if (restore && node.contains(restore.anchor)) {
+      node.scrollTop += restore.anchor.getBoundingClientRect().top - restore.top;
+    }
+  }, [pageStart, pageEnd]);
 
   useEffect(() => {
     messagesLengthRef.current = messages.length;
@@ -1756,7 +1805,13 @@ export function StoryApp({ onClose }: StoryAppProps) {
         generationRun.submitted = { messageId: userMessage.id, text: userTextInput };
         onRecorded();
       }
-      if (activeSessionIdRef.current === sessionId) setMessages(prev => [...prev, userMessage]);
+      if (activeSessionIdRef.current === sessionId) {
+        if (pastEndId && !manualScrollRef.current) {
+          jumpToLatestRef.current = true;
+          setPastEndId(null);
+        }
+        setMessages(prev => [...prev, userMessage]);
+      }
       setStorageVersion(value => value + 1);
       await waitForStoryGenerationPaint();
       if (!isCurrentGeneration()) return;
@@ -2558,7 +2613,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
             if (performance.now() < foldToggleSuppressUntilRef.current) return;
             const distanceFromBottom = node.scrollHeight - node.scrollTop - node.clientHeight;
             // Even a short intentional drag should release the reader.
-            autoBottomLockRef.current = distanceFromBottom <= (manualScrollRef.current ? 1 : 12);
+            autoBottomLockRef.current = !hasNewerMessages && distanceFromBottom <= (manualScrollRef.current ? 1 : 12);
           }}
         >
           <div className={`story-stage-inner${storyStageAppearanceClass(uiPrefs)}`}>
@@ -2604,7 +2659,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
                   <button
                     type="button"
                     className="story-load-more-btn"
-                    onClick={loadMoreMessages}
+                    disabled={Boolean(editingMessageId)} onClick={() => turnPage("older")}
                   >
                     <span>查看更多消息</span>
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -2753,7 +2808,11 @@ export function StoryApp({ onClose }: StoryAppProps) {
                 })}
               </>
             )}
-            {isGenerating && <StreamPreview store={streamStore}>{bySession => {
+            {hasNewerMessages && <div className="flex justify-center gap-3">
+              <button type="button" className="story-load-more-btn" disabled={Boolean(editingMessageId)} onClick={() => turnPage("newer")}>查看后续</button>
+              <button type="button" className="story-load-more-btn" disabled={Boolean(editingMessageId)} onClick={() => turnPage("latest")}>回到最新（{messages.length - pageEnd}）</button>
+            </div>}
+            {!hasNewerMessages && isGenerating && <StreamPreview store={streamStore}>{bySession => {
               const activeStreamingText=bySession[activeSessionId];
               return activeStreamingText ? (
               <article className="story-row story-streaming-row" data-role="assistant" {...storyMessageAppearanceAttributes(uiPrefs, "assistant")} aria-live="polite">

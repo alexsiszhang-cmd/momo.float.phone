@@ -15,15 +15,21 @@ export function isIOSBrowser(): boolean {
 }
 
 export async function downloadFile(blob: Blob, filename: string, options: DownloadFileOptions = {}): Promise<void> {
-    const url = URL.createObjectURL(blob);
     const anchorDownload = () => {
+        const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
         a.download = filename;
+        // Keep the standalone app alive if WebKit previews the ZIP instead of downloading.
+        if (isIOSBrowser()) a.target = "_blank";
         a.rel = "noopener";
         document.body.appendChild(a);
-        a.click();
-        a.remove();
+        try {
+            a.click();
+        } finally {
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 60_000);
+        }
     };
 
     const shouldUseNativeShare = options.nativeShareOnly || (!options.disableNativeShare && isIOSBrowser());
@@ -33,28 +39,23 @@ export async function downloadFile(blob: Blob, filename: string, options: Downlo
             && typeof navigator.share === "function"
             && typeof navigator.canShare === "function"
             && navigator.canShare({ files: [file] });
-        if (canNativeShare) {
-            try {
-                await navigator.share({ files: [file] });
-                setTimeout(() => URL.revokeObjectURL(url), 1000);
-                return;
-            } catch (err) {
-                // User explicitly dismissed the share sheet → respect it, don't force a download.
-                if (err instanceof DOMException && err.name === "AbortError") {
-                    setTimeout(() => URL.revokeObjectURL(url), 1000);
-                    return;
-                }
-                // Any other failure (webview without real file-share support, lost user
-                // activation, etc.) is surfaced to the caller on iOS instead of opening
-                // the blob URL, which can navigate away from the app.
+        if (!canNativeShare) throw new Error("当前系统不支持分享此文件，请尝试备用下载或分开导出。");
+        try {
+            await navigator.share({ files: [file] });
+        } catch (err) {
+            const name = (err as { name?: string })?.name;
+            if (name === "AbortError") {
+                // Other download callers treat cancellation as a quiet dismissal.
+                if (!options.nativeShareOnly) return;
+                throw new Error("分享已取消或没有可用的分享目标。文件仍在，请重试或使用备用下载。");
             }
+            if (name === "InvalidStateError") throw new Error("请先关闭其他分享面板，再点一次分享。");
+            throw new Error("系统分享未完成，请重试或使用备用下载。大文件可分开导出。");
         }
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-        throw new Error("当前浏览器没有成功打开系统分享，请在 Safari 中重试，或导出轻量备份后再试。");
+        return;
     }
 
     anchorDownload();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export async function downloadUrl(url: string, filename: string): Promise<void> {

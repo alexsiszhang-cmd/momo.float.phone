@@ -618,19 +618,30 @@ let messageSource: StoryMessage[] | undefined;
 let indexedCount = 0;
 const positionsByStory = new Map<string, number[]>();
 const sortedStories = new Set<string>();
+const copiedOrigins = new Set<string>();
+const copiedSessions = new Set<string>();
 function storyPositions(sessionId: string) {
   if (messageSource !== _messagesCache) {
     positionsByStory.clear();
     sortedStories.clear();
+    copiedOrigins.clear();
+    copiedSessions.clear();
     indexedCount = 0;
     messageSource = _messagesCache;
   }
   for (; indexedCount < _messagesCache.length; indexedCount++) {
-    const id = _messagesCache[indexedCount].sessionId;
+    const row = _messagesCache[indexedCount];
+    const id = row.sessionId;
+    if (row.mergeOrigin) {
+      copiedOrigins.add(JSON.stringify([row.mergeOrigin.sessionId, row.mergeOrigin.messageId]));
+      copiedSessions.add(row.mergeOrigin.sessionId);
+    }
     let positions = positionsByStory.get(id);
     if (!positions) positionsByStory.set(id, positions = []);
+    const last = positions.at(-1);
+    if (last !== undefined && sortedStories.has(id)
+      && (_messagesCache[last].createdAt || "").localeCompare(row.createdAt || "") > 0) sortedStories.delete(id);
     positions.push(indexedCount);
-    sortedStories.delete(id);
   }
   const positions = positionsByStory.get(sessionId);
   if (!positions) return [];
@@ -1366,6 +1377,7 @@ function stripStoryScanExcludedContent(text: string, excludedTags?: string): str
     .replace(new RegExp(`<(${names})(?:\\s[^>]*)?>[\\s\\S]*$`, "gi"), "");
 }
 
+const compactSummaries = new WeakMap<StoryMessage, { source: string; text: string }>();
 export function loadStoryProjectionEntries(
   characterId: string,
   options?: { afterTimestamp?: string; userName?: string; charName?: string; includeUnmemorized?: boolean; includeUnsummarized?: boolean; excludeSessionId?: string; beforeStoryDate?: string }
@@ -1384,8 +1396,6 @@ export function loadStoryProjectionEntries(
   const sessionOrder = new Map(sessions.map((session, index) => [session.id, index]));
   const messages = sessions.flatMap(session => loadStoryMessages(session.id))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || sessionOrder.get(a.sessionId)! - sessionOrder.get(b.sessionId)!);
-  const copiedOrigins = new Set(_messagesCache.filter(message => message.mergeOrigin).map(message => JSON.stringify([message.mergeOrigin!.sessionId, message.mergeOrigin!.messageId])));
-  const copiedSessions = new Set(_messagesCache.flatMap(message => message.mergeOrigin ? [message.mergeOrigin.sessionId] : []));
   const legacyWatermarks = new Map(sessions.filter(session => (session.branchId || "main") !== "main").map(session => [session.id,
     session.legacyMergedBefore || (!copiedSessions.has(session.id) ? session.mergedIntoMainAt : undefined)]));
   const projections: StoryProjectionEntry[] = [];
@@ -1400,7 +1410,14 @@ export function loadStoryProjectionEntries(
 
     if (!current.storySummary && !options?.includeUnmemorized && !options?.includeUnsummarized) continue;
     const sourceText = current.storySummary || current.rawContent;
-    const summaryText = compactProjectionText(options?.includeUnmemorized || options?.includeUnsummarized ? stripStoryScanExcludedContent(sourceText, sessionById.get(current.sessionId)?.contextExcludedTags) : sourceText, options?.includeUnmemorized ? 100000 : 500);
+    let summaryText: string;
+    if (options?.includeUnmemorized || options?.includeUnsummarized) {
+      summaryText = compactProjectionText(stripStoryScanExcludedContent(sourceText, sessionById.get(current.sessionId)?.contextExcludedTags), options?.includeUnmemorized ? 100000 : 500);
+    } else {
+      const cached = compactSummaries.get(current);
+      summaryText = cached?.source === sourceText ? cached.text : compactProjectionText(sourceText, 500);
+      if (cached?.source !== sourceText) compactSummaries.set(current, { source: sourceText, text: summaryText });
+    }
     if (!summaryText) continue;
 
     const dateInStory = current.eventDate ?? sessionById.get(current.sessionId)?.storyDate;

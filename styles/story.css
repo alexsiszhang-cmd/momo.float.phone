@@ -313,12 +313,15 @@
           z-index: 1;
         }
         .story-stage {
-          flex: 1;
+          flex: 1 1 auto;
+          min-height: 0;
+          touch-action: pan-y pinch-zoom;
+          -webkit-overflow-scrolling: touch;
           overflow-y: auto;
           overflow-x: hidden;
           /* 纸卡上边缘伸到标题栏下面被盖住 */
           padding: 0 14px 0;
-          scroll-behavior: smooth;
+          scroll-behavior: auto;
           /* 拉到顶/底时不把滚动手势链给外层页面：iOS 上外层橡皮筋回弹
              会连带 fixed 元素与自定义 CSS 层一起抖动/闪烁 */
           overscroll-behavior: contain;

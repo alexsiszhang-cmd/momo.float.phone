@@ -9,6 +9,41 @@ function clean(value: unknown, limit: number): string {
   return typeof value === "string" ? value.trim().slice(0, limit) : "";
 }
 
+// Keep the existing paid default for legacy configurations. Never retry a free
+// request against a paid engine. Fish replaced the old free model with S3.
+function fishModelId(model: string): string {
+  const id = model.toLowerCase();
+  if (id === "s2.1-pro-free") return "s3-pro-free";
+  if (id === "s3-pro" || id === "s3-pro-free") return id;
+  return model || "s2.1-pro";
+}
+
+function fishFailure(status: number, hint: string) {
+  return NextResponse.json({
+    error: "voice_synthesis_failed",
+    message: `Fish Audio（HTTP ${status}）${hint}`,
+  }, { status: status >= 400 && status <= 599 ? status : 502 });
+}
+
+async function fishError(response: Response) {
+  // Don't forward upstream diagnostics that may echo text, credentials or IDs.
+  const status = response.status;
+  const reason = (await response.text().catch(() => "")).slice(0, 1500);
+  if (status === 401) return fishFailure(status, "请检查鱼声 API Key 是否有效。");
+  if (status === 429 || /rate.limit|concurren|fair.use/i.test(reason)) {
+    return fishFailure(status, "请求过于频繁或达到使用限制，请稍后再试。");
+  }
+  if (status === 402 || /insufficient.credit|quota.exceeded/i.test(reason)) {
+    return fishFailure(status, "请检查当前模型的 API 额度和账户用量限制。");
+  }
+  if (status === 403) return fishFailure(status, "请检查密钥的合成权限和音色访问权限。");
+  if (status === 413) return fishFailure(status, "文本过长，请缩短后再试。");
+  if (status === 404 || status === 400 || status === 422) {
+    return fishFailure(status, "请检查引擎模型和音色 ID。音色 ID 应填写 reference_id，不能填模型名或链接。");
+  }
+  return fishFailure(status, response.ok ? "没有收到可播放的音频，请核对语音配置。" : "合成请求失败，请稍后重试。");
+}
+
 async function upstreamError(response: Response): Promise<NextResponse> {
   const raw = (await response.text().catch(() => "")).slice(0, 800);
   let message = raw;
@@ -45,14 +80,20 @@ export async function POST(request: NextRequest) {
   try {
     let response: Response;
     if (provider === "FishAudio") {
+      const engine = fishModelId(model);
+      if (/^(s3|s2(?:\.1)?)-pro(-free)?$/i.test(voiceId) || /^https?:/i.test(voiceId)) {
+        return NextResponse.json({ error: "invalid_voice_id", message: "请在默认音色中填写鱼声音色 ID，不能填模型名或链接。" }, { status: 400 });
+      }
+      const speech = { text, reference_id: voiceId, format: "mp3" };
+      const isS3 = engine === "s3-pro" || engine === "s3-pro-free";
       response = await fetch("https://api.fish.audio/v1/tts", {
         method: "POST",
         headers: {
           Authorization: `Bearer ${apiKey}`,
           "Content-Type": "application/json",
-          model: model || "s2.1-pro",
+          model: engine,
         },
-        body: JSON.stringify({ text, reference_id: voiceId, format: "mp3", mp3_bitrate: 128, normalize: true, latency: "normal" }),
+        body: JSON.stringify(isS3 ? speech : { ...speech, mp3_bitrate: 128, normalize: true, latency: "normal" }),
         signal: AbortSignal.timeout(120_000),
       });
     } else if (provider === "ElevenLabs") {
@@ -69,19 +110,22 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "unsupported_voice_provider", message: "不支持的语音服务商" }, { status: 400 });
     }
 
+    const type = response.headers.get("content-type") || "";
+    if (provider === "FishAudio" && (!response.ok || /json|^text\//i.test(type))) return fishError(response);
     if (!response.ok) return upstreamError(response);
     const audio = await response.arrayBuffer();
+    if (provider === "FishAudio" && !audio.byteLength) return fishFailure(response.status, "未返回音频，请稍后重试。");
     return new NextResponse(audio, {
       status: 200,
       headers: {
-        "Content-Type": response.headers.get("content-type") || "audio/mpeg",
+        "Content-Type": provider === "FishAudio" ? "audio/mpeg" : type || "audio/mpeg",
         "Cache-Control": "no-store",
       },
     });
   } catch (error) {
     const message = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")
       ? "语音合成请求超时，请稍后重试。"
-      : error instanceof Error ? error.message : String(error);
+      : provider === "FishAudio" ? "无法连接 Fish Audio，请稍后重试。" : error instanceof Error ? error.message : String(error);
     return NextResponse.json({ error: "voice_synthesis_failed", message }, { status: 502 });
   }
 }

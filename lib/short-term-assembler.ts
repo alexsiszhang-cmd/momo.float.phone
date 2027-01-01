@@ -16,6 +16,7 @@ import { speakerLookup } from "./memory-speaker";
 import { resolveChatAccountUserIdentity } from "./chat-scope-storage";
 import { loadMemoryConfig } from "./memory-storage";
 import type { MemoryConfig } from "./memory-types";
+import { recentWindowStart } from "./recent-window";
 import { estimateTokens } from "./token-counter";
 import { loadStoryProjectionEntries } from "./story-storage";
 import { buildTwoLevelMomentThreads } from "./moments-comment-threading";
@@ -1108,6 +1109,7 @@ export function prepareShortTermContext(
         excludeChatSessionId?: string;
         excludeFacingMeetingId?: string;
         timeline?: NativeTimelineEntry[];
+        timelineAlreadyMerged?: boolean;
         /** 只读取该时间之后的跨应用最近事件；剧情分线用它隔离创建前的短期记忆。 */
         afterTimestamp?: string;
         timeAware?: boolean;
@@ -1134,7 +1136,10 @@ export function prepareShortTermContext(
     });
 
     const memConfig = loadMemoryConfig();
-    timeline = filterTimelineByAllowedSources(mergeShortMemoryEntries(characterId, timeline, false, options?.afterTimestamp), memConfig.shortTermAllowedSources);
+    if (!options?.timelineAlreadyMerged || !options.timeline) {
+        timeline = mergeShortMemoryEntries(characterId, timeline, false, options?.afterTimestamp);
+    }
+    timeline = filterTimelineByAllowedSources(timeline, memConfig.shortTermAllowedSources);
 
     const budget = memConfig.shortTermTokenBudget;
     const currentTag = getFeatureTag(appId);
@@ -1275,8 +1280,8 @@ export function prepareShortTermContext(
 
     // ── Unified truncation: merge entries + history by timestamp, truncate from oldest ──
     type PoolItem =
-        | { kind: "entry"; timestamp: string; tokens: number; entryId: string; sourceTag: string }
-        | { kind: "history"; timestamp: string; tokens: number; msgIdx: number };
+        | { kind: "entry"; timestamp: string; content: string; entryId: string; sourceTag: string }
+        | { kind: "history"; timestamp: string; content: string; msgIdx: number };
 
     const pool: PoolItem[] = [];
     const entryMeta = new Map<string, { entry: NativeTimelineEntry; sourceTag: string }>();
@@ -1284,25 +1289,17 @@ export function prepareShortTermContext(
         for (const e of r.entries) {
             const key = getNativeTimelineEntryKey(e);
             entryMeta.set(key, { entry: e, sourceTag: r.tag });
-            pool.push({ kind: "entry", timestamp: e.timestamp, tokens: estimateTokens(e.content) + 4, entryId: key, sourceTag: r.tag });
+            pool.push({ kind: "entry", timestamp: e.timestamp, content: e.content, entryId: key, sourceTag: r.tag });
         }
     }
     for (let i = 0; i < history.length; i++) {
         if (isPromptHiddenChatMessage(history[i], { includeNativeToolHistory: options?.includeNativeToolHistory })) continue;
-        pool.push({ kind: "history", timestamp: history[i].createdAt, tokens: estimateTokens(history[i].content) + 4, msgIdx: i });
+        pool.push({ kind: "history", timestamp: history[i].createdAt, content: history[i].content, msgIdx: i });
     }
 
     pool.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
 
-    // Truncate from oldest until within budget
-    let total = pool.reduce((sum, p) => sum + p.tokens, 0);
-    let startIdx = 0;
-    if (budget > 0) {
-        while (total > budget && startIdx < pool.length) {
-            total -= pool[startIdx].tokens;
-            startIdx++;
-        }
-    }
+    const startIdx = recentWindowStart(pool, budget);
 
     // Determine survivors
     const survivingEntryIds = new Set<string>();

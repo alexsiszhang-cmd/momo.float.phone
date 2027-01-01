@@ -144,6 +144,9 @@ function escapeTagName(tag: string): string {
   return tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+// Weak keys release discarded sessions. Never reuse across edits or changes
+// to excluded tags, and never cache the assembled prompt or retrieved memory.
+const historyText = new WeakMap<StoryMessage, { tags: string; raw: string; content: string }>();
 async function prepareStoryHistory(history: StoryMessage[], excludedTags?: string, signal?: AbortSignal) {
   // Compile once per request. Long branches can contain thousands of paragraphs:
   // give touch input and the stop button time between slices without trimming history.
@@ -155,11 +158,17 @@ async function prepareStoryHistory(history: StoryMessage[], excludedTags?: strin
   for (const message of history) {
     const role = message.contextRole || message.role;
     const text = message.imageRef && role === "user" ? formatStoryImageInput(message.rawContent) : message.rawContent;
+    let cached = historyText.get(message);
+    if (!cached || cached.tags !== tagAlternation || cached.raw !== text) {
+      cached = { tags: tagAlternation, raw: text,
+        content: rx ? text.replace(rx, "").replace(/\n{3,}/g, "\n\n").trim() : text };
+      historyText.set(message, cached);
+    }
     result.push({
       id: message.id,
       sessionId: message.sessionId,
       role,
-      content: rx ? text.replace(rx, "").replace(/\n{3,}/g, "\n\n").trim() : text,
+      content: cached.content,
       status: "sent",
       createdAt: message.createdAt,
     });
@@ -397,7 +406,7 @@ async function buildStoryPromptMessages(
   const prepareContext = async (id: string, userName: string) => {
     const timeline = await loadNativeTimelineAsync(id, { appId: "story", userName, afterTimestamp, timeAware, signal, excludeStorySessionId: sourceSession?.id, beforeStoryDate: main ? undefined : sourceSession?.storyDate });
     throwIfAborted(signal);
-    return prepareShortTermContext(id, "story", { userName, history: historyMessages, afterTimestamp, timeAware, timeline, calendarIdentityId: userIdentity?.id ?? null });
+    return prepareShortTermContext(id, "story", { userName, history: historyMessages, afterTimestamp, timeAware, timeline, timelineAlreadyMerged: true, calendarIdentityId: userIdentity?.id ?? null });
   };
   const context = independent
     ? {

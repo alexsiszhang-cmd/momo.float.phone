@@ -729,7 +729,7 @@
 
 .chat-input-bar {
   position: absolute;
-  bottom: 0;
+  bottom: var(--chat-composer-bottom, 0px);
   left: 0;
   right: 0;
   z-index: 10;

@@ -1,3 +1,4 @@
+import type { DataModuleId } from "../data-management/types";
 import { kvGet, kvSet, registerKvMigration } from "../kv-db";
 
 /** Fixed bucket name — users never type this; the app auto-creates it via the service_role key. */
@@ -16,7 +17,10 @@ export type CloudBackupConfig = {
   /** Auto-backup interval in hours. */
   intervalHours: number;
   /** How many healthy backups to keep (rolling). */
-  keepCount: number;
+  keepCount: number | "all";
+  // Older clients always uploaded everything regardless of excludeMedia.
+  content?: "full" | "regular" | "custom";
+  selectedModules?: DataModuleId[];
   /** Strip images/multimedia from backups (local + cloud) to keep them small. */
   excludeMedia: boolean;
   /** Project provisioned by AI Phone. Old/manual configs deliberately have no marker. */
@@ -31,6 +35,7 @@ export const DEFAULT_CLOUD_BACKUP_CONFIG: CloudBackupConfig = {
   enabled: false,
   intervalHours: 6,
   keepCount: 3,
+  content: "full",
   excludeMedia: true,
 };
 
@@ -52,6 +57,8 @@ export function loadCloudBackupConfig(): CloudBackupConfig {
       enabled: Boolean(parsed.enabled),
       intervalHours: clampInterval(parsed.intervalHours),
       keepCount: clampKeepCount(parsed.keepCount),
+      content: parsed.content === "regular" || parsed.content === "custom" ? parsed.content : "full",
+      selectedModules: Array.isArray(parsed.selectedModules) ? parsed.selectedModules.filter(id => typeof id === "string") : undefined,
       excludeMedia: parsed.excludeMedia !== false,
       managedProjectRef: typeof parsed.managedProjectRef === "string" ? parsed.managedProjectRef : undefined,
       managedOrganizationSlug: typeof parsed.managedOrganizationSlug === "string" ? parsed.managedOrganizationSlug : undefined,
@@ -83,7 +90,9 @@ function clampInterval(value: unknown): number {
   return Math.min(168, Math.max(0.5, n));
 }
 
-function clampKeepCount(value: unknown): number {
+function clampKeepCount(value: unknown): CloudBackupConfig["keepCount"] {
+  if (value === "all") return value;
+  if (value === 1 || value === "1") return 1;
   const n = Math.round(Number(value));
   if (!Number.isFinite(n)) return DEFAULT_CLOUD_BACKUP_CONFIG.keepCount;
   return Math.min(5, Math.max(2, n));

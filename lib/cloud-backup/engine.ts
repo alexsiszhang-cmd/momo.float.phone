@@ -84,6 +84,7 @@ export type CloudBackupManifest = {
   totalRecords: number;
   combinedHash: string; // hash of all module hashes → cheap change detection
   anomaly?: boolean;
+  scope?: string; // Legacy manifests cover all modules, including media.
   modules: CloudBackupManifestModule[];
   media?: CloudBackupManifestMedia[];
 };
@@ -95,6 +96,7 @@ export type CloudBackupState = {
   lastTotalRecords?: number;
   lastCombinedHash?: string;
   // baseline for anomaly detection: the most recent HEALTHY backup
+  healthyScope?: string;
   healthyBytes?: number;
   healthyRecords?: number;
   lastError?: string;
@@ -204,7 +206,18 @@ function manifestNameToCreatedAt(name: string): string {
 }
 
 export async function listCloudManifests(config: CloudBackupConfig): Promise<{ name: string; quarantine: boolean }[]> {
-  const objects = await listObjects(config, "manifests/", 200);
+  const objects: { name: string }[] = [];
+  const seen = new Set<string>();
+  for (;;) {
+    const page = await listObjects(config, "manifests/", 200, undefined, objects.length);
+    if (!page.length) break;
+    for (const item of page) {
+      if (seen.has(item.name)) throw new Error("云端备份列表发生变化，请刷新重试。");
+      seen.add(item.name);
+      objects.push(item);
+    }
+    // Servers may cap pages below our requested size. Continue to an empty page.
+  }
   return objects
     .map((o) => ({ name: `manifests/${o.name}`, quarantine: o.name.startsWith("quarantine-") }))
     .filter((m) => m.name.endsWith(".json"))
@@ -217,6 +230,8 @@ export type CloudBackupListItem = {
   totalBytes: number;
   totalRecords: number;
   quarantine: boolean;
+  scope?: string;
+  labels?: string;
   /** Present when the manifest was listed but cannot be read or validated. */
   error?: string;
 };
@@ -240,6 +255,8 @@ export async function listCloudBackups(config: CloudBackupConfig): Promise<Cloud
         createdAt: manifest.createdAt,
         totalBytes: manifest.totalBytes,
         totalRecords: manifest.totalRecords,
+        scope: manifest.scope ?? "full",
+        labels: manifest.modules.map(m => m.label).join("、"),
         quarantine: m.quarantine || Boolean(manifest.anomaly),
       });
     } catch (error) {
@@ -284,6 +301,7 @@ function validateManifest(manifest: Partial<CloudBackupManifest>): manifest is C
     || !isFiniteNonNegative(manifest.totalBytes)
     || !isFiniteNonNegative(manifest.totalRecords)
     || typeof manifest.combinedHash !== "string"
+    || (manifest.scope !== undefined && typeof manifest.scope !== "string")
     || !Array.isArray(manifest.modules)
   ) return false;
 
@@ -328,12 +346,12 @@ async function loadManifest(config: CloudBackupConfig, name: string): Promise<Cl
   }
 }
 
-async function latestHealthyManifest(config: CloudBackupConfig): Promise<CloudBackupManifest | null> {
+async function latestHealthyManifest(config: CloudBackupConfig, scope: string): Promise<CloudBackupManifest | null> {
   const list = await listCloudManifests(config);
   for (const item of list) {
     if (item.quarantine) continue;
     const manifest = await loadManifest(config, item.name).catch(() => null);
-    if (manifest && !manifest.anomaly) return manifest;
+    if (manifest && !manifest.anomaly && (manifest.scope ?? "full") === scope) return manifest;
   }
   return null;
 }
@@ -393,17 +411,23 @@ async function runCloudBackupInternal(
   options: CloudBackupOptions,
 ): Promise<CloudBackupRunResult> {
   const onProgress = options.onProgress ?? (() => {});
+  const { moduleIds, excludeMedia } = options;
+  if (moduleIds && (!moduleIds.length || getBackupModules(moduleIds).length !== new Set(moduleIds).size)) {
+    throw new Error("请至少选择一个有效的云端备份模块。");
+  }
   await ensureBucket(config);
 
   // Streaming build: handle ONE module at a time (read → stringify → hash →
   // compress → upload → release). Holding every module's objects + JSON strings
   // at once (the old approach) doubled/tripled the library size in memory and
   // got the page killed/reloaded by mobile WebKit on large (200MB+) libraries.
-  const modules = getBackupModules(options.moduleIds);
+  const modules = getBackupModules(moduleIds);
+  const scope = moduleIds ? "custom:" + modules.map(m => m.id).sort().join(",") + (excludeMedia ? ":light" : "")
+    : excludeMedia ? "regular" : "full";
   const state = loadCloudBackupState();
 
   // Last HEALTHY backup (cloud truth first): reuse its module parts + anomaly baseline.
-  const healthy = await latestHealthyManifest(config).catch(() => null);
+  const healthy = await latestHealthyManifest(config, scope);
   const existing = new Map<string, string[]>();
   for (const mod of healthy?.modules ?? []) {
     if (mod.parts?.length) existing.set(`${mod.id}|${mod.hash}`, mod.parts);
@@ -441,7 +465,7 @@ async function runCloudBackupInternal(
       onProgress({ percent: spanStart, detail: `读取 ${label} · ${sourceLabel}…` });
 
       const collector = createMediaCollector();
-      const built = await buildSingleSourcePayload(dataModule, sourceIndex, { excludeMedia: options.excludeMedia }, collector);
+      const built = await buildSingleSourcePayload(dataModule, sourceIndex, { excludeMedia }, collector);
       if (built.warnings.length > 0) throw new Error(built.warnings.join("；"));
       let json: string | null = JSON.stringify(built.payload);
       built.payload = null as unknown as typeof built.payload;
@@ -517,14 +541,15 @@ async function runCloudBackupInternal(
   // Change detection: nothing changed since last backup → skip (unless forced).
   // (With streaming, unchanged modules were already reused from the cloud — no
   // uploads happened — so skipping here leaves no orphan objects.)
-  if (!options.force && state.lastCombinedHash && state.lastCombinedHash === combinedHash && uploadedModuleIds.size === 0) {
+  if (!options.force && healthy?.combinedHash === combinedHash && uploadedModuleIds.size === 0) {
     saveCloudBackupState({ ...state, lastResult: "skipped", lastError: undefined });
     return { status: "skipped", uploadedModules: 0, totalBytes, totalRecords, manifestName: state.lastManifestName ?? "" };
   }
 
   // Anomaly check vs the last HEALTHY backup (prefer cloud truth, fall back to local).
-  const baseBytes = healthy?.totalBytes ?? state.healthyBytes ?? 0;
-  const baseRecords = healthy?.totalRecords ?? state.healthyRecords ?? 0;
+  const sameScope = (state.healthyScope ?? "full") === scope;
+  const baseBytes = healthy?.totalBytes ?? (sameScope ? state.healthyBytes : undefined) ?? 0;
+  const baseRecords = healthy?.totalRecords ?? (sameScope ? state.healthyRecords : undefined) ?? 0;
   const anomaly = (baseBytes > 0 && totalBytes < baseBytes * ANOMALY_BYTES_RATIO)
     || (baseRecords > 0 && totalRecords < baseRecords * ANOMALY_RECORDS_RATIO);
 
@@ -541,20 +566,27 @@ async function runCloudBackupInternal(
     totalBytes,
     totalRecords,
     combinedHash,
+    scope,
     anomaly: anomaly || undefined,
     modules: manifestModules,
     media: Array.from(manifestMedia.values()),
   };
   const manifestName = anomaly ? `manifests/quarantine-${stamp}.json` : `manifests/${stamp}.json`;
+  // Reused objects may have been removed since the previous upload. Prove
+  // every new reference before publishing a replacement for the only copy.
+  if (!anomaly && config.keepCount === 1) {
+    onProgress({ percent: 97, detail: "回读校验备份，校验完成前保留旧版本…" });
+    await verifyReplacement(config, manifest);
+  }
   await putObject(config, manifestName, JSON.stringify(manifest), "application/json");
 
   // 6. Rotation + GC only when this backup is healthy.
-  if (!anomaly) {
+  if (!anomaly && config.keepCount !== "all") {
     onProgress({ percent: 98, detail: "清理旧备份…" });
     // The manifest above is the commit point. Retention cleanup is best-effort:
     // a transient listing/delete failure must not report a completed backup as
     // failed or make the scheduler immediately repeat the whole upload.
-    await rotateAndGc(config, config.keepCount, manifestName).catch((error) => {
+    await rotateAndGc(config, config.keepCount, manifestName, manifest).catch((error) => {
       console.warn("[CloudBackup] rotation/GC failed after commit:", error);
     });
   }
@@ -566,6 +598,7 @@ async function runCloudBackupInternal(
     lastTotalBytes: totalBytes,
     lastTotalRecords: totalRecords,
     lastCombinedHash: anomaly ? state.lastCombinedHash : combinedHash,
+    healthyScope: anomaly ? state.healthyScope : scope,
     healthyBytes: anomaly ? state.healthyBytes : totalBytes,
     healthyRecords: anomaly ? state.healthyRecords : totalRecords,
     lastResult: anomaly ? "anomaly" : "ok",
@@ -581,23 +614,51 @@ async function runCloudBackupInternal(
   };
 }
 
-/** Keep the latest `keep` healthy manifests; delete older manifests + any module
- *  object no longer referenced by a retained manifest. */
-async function rotateAndGc(config: CloudBackupConfig, keep: number, justWritten: string): Promise<void> {
-  const all = await listCloudManifests(config);
-  const healthy = all.filter((m) => !m.quarantine);
-  const retained = healthy.slice(0, Math.max(2, keep));
-  const retainedNames = new Set(retained.map((m) => m.name));
-  retainedNames.add(justWritten);
+async function verifyReplacement(config: CloudBackupConfig, manifest: CloudBackupManifest) {
+  const read = async (parts: string[]) => {
+    const blobs: Blob[] = [];
+    for (const path of parts) {
+      const blob = await getObject(config, path);
+      if (!blob) throw new Error("备份分片缺失，已保留旧备份。");
+      blobs.push(blob);
+    }
+    return new Blob(blobs);
+  };
+  for (const mod of manifest.modules) {
+    for (const unit of mod.sources ?? []) {
+      const json = await gunzipBlob(await read(unit.parts));
+      if (await sha256TextHex(json) !== unit.hash || !isRestorablePayload(JSON.parse(json), mod.id)) {
+        throw new Error("备份内容校验失败，已保留旧备份。");
+      }
+    }
+  }
+  for (const item of manifest.media ?? []) {
+    const blob = await read(item.parts);
+    if (blob.size !== item.bytes || await sha256BlobHex(blob) !== item.ref) {
+      throw new Error("媒体校验失败，已保留旧备份。");
+    }
+  }
+}
 
-  // First prove that every retained manifest is readable and collect all of its
-  // references. Never delete an older manifest before that proof: a transient
-  // read failure must not turn rotation into data loss.
+// Rotate only equivalent snapshots. A selection of chat records must never
+// evict a full backup or another selection. Unreadable manifests veto cleanup.
+async function rotateAndGc(config: CloudBackupConfig, keep: number, justWritten: string, expected: CloudBackupManifest): Promise<void> {
+  if (!Number.isInteger(keep) || keep < 1) return;
+  const all = await listCloudManifests(config);
+  if (!all.some(item => item.name === justWritten)) return;
+  const retainedNames = new Set<string>();
+  let count = 0;
   const referenced = new Set<string>();
   const referencedMediaPaths = new Set<string>();
-  for (const name of retainedNames) {
-    const manifest = await loadManifest(config, name).catch(() => null);
+  for (const { name, quarantine } of all) {
+    const manifest = await loadManifest(config, name);
     if (!manifest) return;
+    if (name === justWritten && JSON.stringify(manifest) !== JSON.stringify(expected)) return;
+    if (!quarantine && !manifest.anomaly && (manifest.scope ?? "full") === expected.scope) {
+      count++;
+      if (count > keep && name !== justWritten) continue;
+    }
+    retainedNames.add(name);
     const mediaByRef = new Map((manifest.media ?? []).map((item) => [item.ref, item.parts ?? []] as const));
     for (const media of manifest.media ?? []) {
       (media.parts ?? []).forEach((path) => referencedMediaPaths.add(path));
@@ -615,13 +676,16 @@ async function rotateAndGc(config: CloudBackupConfig, keep: number, justWritten:
   }
   if (referenced.size === 0) return; // safety: never GC if we couldn't read references
 
-  // The retained set is now known-good. Delete manifests we no longer keep
-  // (older healthy + every quarantine) before sweeping their orphaned objects.
+  // An upload or deletion during verification invalidates this cleanup pass.
+  if (JSON.stringify(await listCloudManifests(config)) !== JSON.stringify(all)) return;
   for (const m of all) {
     if (!retainedNames.has(m.name)) {
-      await removeObject(config, m.name).catch(() => undefined);
+      await removeObject(config, m.name);
     }
   }
+
+  const remaining = await listCloudManifests(config);
+  if (remaining.length !== retainedNames.size || remaining.some(m => !retainedNames.has(m.name))) return;
 
   // Delete module objects nobody references anymore.
   const moduleObjects = await listObjectsRecursive(config, "modules/");
@@ -896,7 +960,7 @@ async function restoreFromCloudManifestInternal(
           });
         };
         try {
-          const result = await importSource(payload.sources[sourceIndex], Boolean(options.overwrite), resolver, importProgress);
+          const result = await importSource(payload.sources[sourceIndex], manifest.scope !== "regular" && !manifest.scope?.endsWith(":light") && Boolean(options.overwrite), resolver, importProgress);
           total.added += result.added;
           total.skipped += result.skipped;
           total.overwritten += result.overwritten;
