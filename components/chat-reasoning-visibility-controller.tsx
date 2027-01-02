@@ -199,7 +199,18 @@ export function ChatReasoningVisibilityController() {
     };
 
     syncAll();
-    const observer = new MutationObserver(scheduleSync);
+    const selector = ".chat-room-wrapper, .chat-settings-layer, .chat-info-menu";
+    const observer = new MutationObserver(records => {
+      // Story, music and desktop updates must not repeatedly scan every retained room.
+      for (const { target, addedNodes } of records) {
+        if (target instanceof Element && target.closest(selector)) return scheduleSync();
+        for (const node of addedNodes) {
+          if (node instanceof Element && (node.matches(selector) || node.querySelector(selector))) {
+            return scheduleSync();
+          }
+        }
+      }
+    });
     observer.observe(document.body, { childList: true, subtree: true });
 
     return () => {

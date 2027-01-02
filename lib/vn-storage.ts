@@ -1,4 +1,5 @@
 import Dexie from "dexie";
+import { readStoragePages } from "./read-storage-pages";
 import { formatChatTimestamp } from "./llm-prompt-assembler";
 import type { VnSession, VnMessage, VnChapterMeta, VnLayoutPrefs, VnBeat, VnFrameAudio } from "./vn-types";
 export type { VnSession, VnMessage, VnChapterMeta, VnLayoutPrefs, VnBeat };
@@ -94,11 +95,16 @@ function persistVnSessionsSnapshot(sessions: VnSession[]): void {
   }).catch(() => undefined);
 }
 
-export async function hydrateVnStorage(): Promise<void> {
-  if (_hydrated || typeof window === "undefined") return;
+let hydratingVn: Promise<void> | undefined;
+export function hydrateVnStorage(): Promise<void> {
+  if (_hydrated || typeof window === "undefined") return Promise.resolve();
+  return hydratingVn ??= readVnStorage().finally(() => { hydratingVn = undefined; });
+}
+
+async function readVnStorage(): Promise<void> {
   const [sessions, messages] = await Promise.all([
     vnDb.sessions.toArray().catch(() => []),
-    vnDb.messages.toArray().catch(() => []),
+    readStoragePages(vnDb.messages, row => row.id, 128).catch(() => []),
   ]);
   _messagesCache = messages;
   const normalized = normalizeVnSessions(sessions);

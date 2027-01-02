@@ -12,6 +12,9 @@ import { X } from "lucide-react";
 const serverSnapshot = () => null;
 export function useListeningPresence() {
     const room = useSyncExternalStore(subscribeListeningRoom, getListeningRoom, serverSnapshot);
+    if (!room || room.status === "declined") {
+        return { room: null, members: [], name: "对方", avatar: undefined, userName: "你", userAvatar: null };
+    }
     const characters = loadCharacters();
     const character = room ? characters.find(c => c.id === room.characterId) : null;
     const session = room ? loadChatSessions().find(s => s.id === room.sessionId) : null;
@@ -22,7 +25,7 @@ export function useListeningPresence() {
     const members = room?.isGroup ? (room.members || []).map(m => { const c = characters.find(c => c.id === m.characterId); return { ...m, name: c?.name || "群成员", avatar: c?.chatAvatar || c?.avatar }; }) : [];
     return {
         members,
-        room: room?.status === "declined" ? null : room,
+        room,
         name: room?.isGroup ? (session as any)?.groupName || "群聊" : (session as any)?.alias || character?.name || "对方",
         avatar: room?.isGroup ? (session as any)?.groupAvatar : (character?.chatAvatar || character?.avatar),
         userName: user?.name || "你",

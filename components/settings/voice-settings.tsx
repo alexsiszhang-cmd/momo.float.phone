@@ -62,8 +62,10 @@ const DEFAULT_MINIMAX_MODELS = [
 ];
 
 const DEFAULT_FISH_TTS_MODELS = [
-    { id: "s2.1-pro", name: "s2.1-pro（推荐）" },
-    { id: "s2.1-pro-free", name: "s2.1-pro-free（开发测试）" },
+    { id: "s3-pro-free", name: "s3-pro-free（免费试用）" },
+    { id: "s3-pro", name: "s3-pro（付费）" },
+    { id: "s2.1-pro", name: "s2.1-pro（付费）" },
+    { id: "s2.1-pro-free", name: "s2.1-pro-free（旧版，现用 s3-pro-free）" },
     { id: "s2-pro", name: "s2-pro" },
 ];
 
@@ -591,6 +593,7 @@ export function VoiceSettings() {
         try {
             const previewText = config.provider === "Minimax" && config.languageBoost
                 ? MINIMAX_PREVIEW_TEXT[config.languageBoost] || "你好，很高兴认识你。这是一段语音试听。"
+                : config.provider === "FishAudio" ? "你好，听得到我的声音吗？很高兴认识你。"
                 : "你好，我现在是" + (config.defaultVoice || "默认") + "音色。很高兴认识你。";
             const blob = await synthesizeSpeech(
                 previewText,
@@ -852,6 +855,9 @@ export function VoiceSettings() {
                                                                 </button>
                                                             )}
                                                         </div>
+                                                    )}
+                                                    {config.provider === "FishAudio" && /^(s3|s2\.1)-pro-free$/i.test(config.model?.trim() || "") && (
+                                                        <span className="menu-desc ml-1">免费试用有用量限制，使用默认语速和音量。下方请填音色 ID，勿重复填模型名。</span>
                                                     )}
                                                 </div>
                                                 {config.provider === "ElevenLabs" && (

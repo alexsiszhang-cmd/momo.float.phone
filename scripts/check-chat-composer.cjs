@@ -52,9 +52,11 @@ async function main(){
  const roomSource=fs.readFileSync(path.join(project,'components/chat/chat-room.tsx'),'utf8');
  const composerSource=roomSource.slice(roomSource.indexOf('const ChatTextInputBar ='),roomSource.indexOf('const OfflineTextInputBar ='));
  const module={exports:{}};
- const sandbox={module,exports:module.exports,require,console,setTimeout,clearTimeout,window,document,requestAnimationFrame,ResizeObserver,...React,...require('lucide-react'),useChatComposerViewport,ChatPluginSlot:load('components/chat/chat-plugin-slot.tsx').ChatPluginSlot,
+ const sandbox={module,exports:module.exports,require,console,setTimeout,clearTimeout,window,document,requestAnimationFrame,ResizeObserver,...React,...require('lucide-react'),useChatComposerViewport,
+ useDisabledApps:load('components/optional-apps.tsx').useDisabledApps,
+ usePerformanceSettings:load('components/use-performance-settings.ts').usePerformanceSettings,ChatPluginSlot:load('components/chat/chat-plugin-slot.tsx').ChatPluginSlot,
  shouldSendChatInputOnEnter:load('lib/chat-input-keyboard.ts').shouldSendChatInputOnEnter,
- getCustomChatPlusPresentation:action=>action.presentation||'panel',StickerSearchSuggest:()=>null,EmojiPanel:()=>React.createElement('div',{'data-fixture':'emoji'}),StickerPanel:()=>React.createElement('div',{'data-fixture':'sticker'})};
+ getCustomChatPlusPresentation:action=>action.presentation||'panel',StickerSearchSuggest:load('components/chat/sticker-search-suggest.tsx').StickerSearchSuggest,EmojiPanel:()=>React.createElement('div',{'data-fixture':'emoji'}),StickerPanel:()=>React.createElement('div',{'data-fixture':'sticker'})};
  vm.runInNewContext(ts.transpileModule(composerSource+'\nexports.Composer=ChatTextInputBar;',{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX}}).outputText,sandbox);
  const Composer=module.exports.Composer,host=document.getElementById('root');const root=createRoot(host),events=[];
  const callbacks=Object.fromEntries(['onClearQuote','onToggleOfflineMode','onClosePanels','onToggleEmojiPanel','onToggleStickerPanel','onTogglePlusMenu','onToggleTheaterMode','onCloseTheaterMode','onOpenRichModal','onOpenCustomPlusAction','onStartVideoCall','onStartVoiceCall','onReversePhone','onStopGeneration','onTriggerAIResponse','onSendSticker'].map(name=>[name,(value)=>events.push([name,value])]));
@@ -96,6 +98,71 @@ async function main(){
  await render({roomVisible:true});
  assert.equal(composer().style.getPropertyValue('--chat-composer-limit'),'188px');
  await render({isIMessage:false,showPlusMenu:true,showEmojiPanel:false});assert.equal(composer().querySelector('textarea').parentElement,composer(),'classic direct-child custom CSS still works');assert.equal(composer().style.getPropertyValue('--chat-composer-limit') ?? '','');
+ // Keyboard opens once, then the browser pans without emitting a final event.
+ const classic=composer().querySelector('textarea');
+ assert.ok(classic.hasAttribute('data-local-keyboard-viewport'));
+ const classicProps=classic[Object.keys(classic).find(k=>k.startsWith('__reactProps$'))];
+ await act(async()=>classicProps.onFocus({target:{blur(){assert.fail('closing the panel must not blur');}}}));
+ assert.equal(events.at(-1)[0],'onClosePanels');
+ scale=1; top=0; Object.assign(viewport,{height:500,offsetTop:0});
+ Object.defineProperty(document,'activeElement',{value:classic,configurable:true});
+ await act(async()=>{classic.dispatchEvent(new window.Event('focus'));await tick();});
+ const inset=()=>composer().style.getPropertyValue('--chat-composer-bottom');
+ assert.equal(inset(),'344px');
+ viewport.offsetTop=304;
+ await act(async()=>{await new Promise(resolve=>setTimeout(resolve,510));});
+ assert.equal(inset(),'40px','no second tap needed after native pan');
+ await act(async()=>{viewport.offsetTop=344;viewport.dispatchEvent(new window.Event('scroll'));await tick();});
+ assert.equal(inset(),'0px','native pan already revealed the whole bar');
+ await act(async()=>{viewport.offsetTop=0;viewport.dispatchEvent(new window.Event('resize'));await tick();});
+ assert.equal(inset(),'344px');
+ delete document.activeElement;
+ await act(async()=>{classic.dispatchEvent(new window.Event('blur'));await tick();});
+ assert.equal(inset(),'0px','blur clears stale keyboard height');
+ viewport.height=844;
+ // The same mounted composer must react to the real settings page, including pending queries.
+ await load('lib/kv-db.ts').hydrateKvDb();
+ const stickers=load('lib/custom-sticker-storage.ts'),theme=load('lib/theme-storage.ts');
+ const packs=stickers.loadStickerPacksForCharacters,assets=theme.getStickerAssetMap;
+ const reads=[],scopes=[];
+ stickers.loadStickerPacksForCharacters=ids=>{
+   scopes.push([...ids]);
+   return [{id:'pack',stickers:Array.from({length:300},(_,i)=>({id:String(i),name:'测试'+i,assetId:'local'+i}))}];
+ };
+ theme.getStickerAssetMap=async ids=>{reads.push(ids);return {};};
+ mock('lib/data-management/backup.ts',{formatBytes:String});
+ mock('lib/storage-space.ts',{scanStorageSpace:async()=>[]});
+ const settings=document.createElement('div'),settingsRoot=createRoot(settings);
+ await act(async()=>settingsRoot.render(React.createElement(load('components/settings/performance-settings.tsx').PerformanceSettings)));
+ const toggle=()=>act(async()=>settings.querySelector('[role="switch"]').click());
+ const field=()=>{const ta=composer().querySelector('textarea');return ta[Object.keys(ta).find(k=>k.startsWith('__reactProps$'))];};
+ const type=value=>act(async()=>field().onChange({target:{value,style:{},scrollHeight:21}}));
+ const wait=()=>act(async()=>{await new Promise(resolve=>setTimeout(resolve,330));});
+ const count=()=>composer().querySelectorAll('.sticker-search-suggest button').length;
+ await render({showPlusMenu:false});
+ await type('测试');await toggle();await wait();
+ assert.equal(scopes.length,0,'disabling cancels debounce');
+ await type('测试1');await wait();assert.equal(scopes.length,0);
+ await toggle();await wait();
+ assert.equal(count(),12);assert.deepEqual(scopes,[['c']]);assert.equal(reads[0].length,12);
+ assert.equal(reads[0][0],'local1');
+ await toggle();assert.equal(count(),0,'already visible suggestions close immediately');
+ assert.equal(field().value,'测试1','toggle retains draft');
+ await render({isGroup:true,stickerCharacterIds:['a','b'],isIMessage:true});
+ await type('测试2');await wait();assert.equal(reads.length,1);
+ await act(async()=>field().onCompositionStart());await toggle();await wait();
+ assert.equal(reads.length,1,'do not search during IME composition');
+ await act(async()=>field().onCompositionEnd());await wait();
+ assert.equal(count(),12);assert.deepEqual(scopes.at(-1),['a','b']);
+ let finish;
+ theme.getStickerAssetMap=()=>new Promise(resolve=>{finish=resolve;});
+ await type('测试299');await wait();assert.equal(count(),0);
+ await toggle();await act(async()=>finish({local299:'data:image/png,fixture'}));
+ assert.equal(count(),0,'late result cannot reopen disabled suggestions');
+ await render({showStickerPanel:true});assert.ok(composer().querySelector('[data-fixture="sticker"]'));
+ await act(async()=>settingsRoot.unmount());
+ stickers.loadStickerPacksForCharacters=packs;theme.getStickerAssetMap=assets;
+ console.log('PASS live suggestion settings, IME, private/group, 300 stickers, cancelled reads and manual panel');
  await act(async()=>root.unmount());assert.ok(observers.every(o=>o.disconnected));
  // Actual PWA marker lifecycle, including the existing explicit display-mode preference.
  let standalone=true;Object.defineProperty(global,'navigator',{configurable:true,value:{userAgent:'iPhone',platform:'iPhone',maxTouchPoints:5,get standalone(){return standalone;}}});

@@ -1,4 +1,5 @@
 import Dexie from "dexie";
+import { appInstalled } from "./optional-apps";
 
 // ── Types ──────────────────────────────────────
 
@@ -94,13 +95,14 @@ export async function hydrateDwellingStorage(): Promise<void> {
     if (_hydrated || typeof window === "undefined") return;
     _hydrated = true;
     try {
-        const [allLayouts, allHtml] = await Promise.all([
-            db.layouts.toArray(),
-            db.itemHtml.toArray(),
-        ]);
-        for (const row of allLayouts) _layoutCache.set(row.characterId, { layout: row.data, updatedAt: row.updatedAt });
-        for (const row of allHtml) _itemHtmlCache.set(row.id, row.html);
+        // Chat prompts only need layouts. Defer the much larger item pages to
+        // the selected character, instead of retaining everyone's HTML at boot.
+        const allLayouts = await db.layouts.toArray();
+        for (const row of allLayouts) if (!_layoutCache.has(row.characterId)) {
+            _layoutCache.set(row.characterId, { layout: row.data, updatedAt: row.updatedAt });
+        }
     } catch (e) {
+        _hydrated = false;
         console.warn("[DwellingStorage] hydrate error:", e);
     }
 }
@@ -108,7 +110,7 @@ export async function hydrateDwellingStorage(): Promise<void> {
 // ── Sync cache read (for prompt injection) ────
 
 export function readDwellingLayoutCache(characterId: string): CachedLayout | null {
-    return _layoutCache.get(characterId) ?? null;
+    return appInstalled("dwelling") ? _layoutCache.get(characterId) ?? null : null;
 }
 
 // ── Layout CRUD ───────────────────────────────
@@ -194,7 +196,9 @@ export async function saveItemHtml(characterId: string, roomId: string, itemId: 
 }
 
 /** Load all item HTML for a character into a map keyed by `${roomId}_${itemId}` */
-export function loadAllItemHtmlForChar(characterId: string): Record<string, string> {
+export async function loadAllItemHtmlForChar(characterId: string): Promise<Record<string, string>> {
+    const rows = await db.itemHtml.where("characterId").equals(characterId).toArray();
+    for (const row of rows) if (!_itemHtmlCache.has(row.id)) _itemHtmlCache.set(row.id, row.html);
     const result: Record<string, string> = {};
     const prefix = characterId + "_";
     for (const [key, html] of _itemHtmlCache.entries()) {

@@ -114,9 +114,16 @@ async function roomChecks(){
  failReply=false;failVoice=true;await click('开启实时对话');await act(async()=>{sessions.at(-1).callbacks.onFinal('第三句');await delay(250);});assert.equal(requests.length,3);assert.match(host.textContent,/模拟语音失败/);assert.ok(host.querySelector('[aria-label="继续实时收音"]'));const afterVoiceFailure=sessions.length;await act(async()=>{await delay(650);});assert.equal(sessions.length,afterVoiceFailure,'TTS failure pauses instead of listening over an unheard reply');await click('结束实时对话');
  await click('进入剧情');const dialog=host.querySelector('[role="dialog"]');assert.equal(dialog.getAttribute('aria-modal'),'true');assert.ok(dialog.closest('.facing-overlay-center'));assert.ok(dialog.querySelector('.facing-primary'));await click('前往剧情');assert.equal(storyAttempts,1);assert.match(dialog.textContent,/模拟跳转失败/);await click('留在这里');assert.equal(host.querySelector('[role="dialog"]'),null);
  failVoice=false;await click('开启实时对话');await act(async()=>{sessions.at(-1).callbacks.onFinal('中断这轮');await delay(250);});assert.equal(requests.length,4);const interrupted=sessions.at(-1);await click('结束实时对话');await act(async()=>{interrupted.callbacks.onFinal('停止之后');await delay(650);});assert.equal(requests.length,4);assert.equal(current.turns.filter(t=>t.role==='user').length,4,'ending during playback retains completed messages');
- await act(async()=>root.unmount());root=createRoot(host);await act(async()=>{root.render(React.createElement(Harness,{multi:true}));await delay();});assert.equal(host.querySelector('[aria-label="进入剧情"]'),null,'multi facing must not open story');
+ await act(async()=>root.unmount());root=createRoot(host);await act(async()=>{root.render(React.createElement(Harness,{multi:true}));await delay();});
+ // Multi-person meetings now offer a matching story group. Cancel must leave
+ // the live session available without creating a branch or calling onStory.
+ await click('进入剧情');
+ assert.match(host.querySelector('[role="dialog"]').textContent,/成员完全相同的多人剧情组/);
+ await click('留在这里');
+ assert.equal(storyAttempts,1,'cancel must not continue the group in story');
+ assert.ok(!host.querySelector('[role="dialog"]'));
  await click('开启实时对话');const late=sessions.at(-1);await act(async()=>root.unmount());assert.ok(late.aborted);await act(async()=>{late.callbacks.onFinal('离开之后');await delay();});assert.equal(requests.length,4);
- console.log('PASS FacingRoom: saved real voice turns, one request per turn, saved audio/playback ordering, updated history, error pause, draft preservation, centered dialog failure/cancel, multi-story exclusion, unmount.');
+ console.log('PASS FacingRoom: saved real voice turns, one request per turn, saved audio/playback ordering, updated history, error pause, draft preservation, centered dialog failure/cancel, multi-story confirmation and cancel, unmount.');
 }
 
 async function main(){await cloudInputChecks();await hookChecks();await roomChecks();}

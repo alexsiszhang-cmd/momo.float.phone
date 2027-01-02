@@ -2,7 +2,8 @@
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ArrowLeft, Headphones, Music2, Pause, Play, ChevronDown, X } from "lucide-react";
-import MusicApp from "./music-app";
+import dynamic from "next/dynamic";
+const MusicApp = dynamic(() => import("./music-app"));
 import { ListeningPlayerPresence, useListeningPresence } from "./listening-presence";
 import { useMusicControlsOptional } from "@/lib/music-context";
 import { getListeningRoom, subscribeListeningRoom, joinGroupListeningAsUser } from "@/lib/listen-together";

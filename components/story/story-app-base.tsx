@@ -1,5 +1,7 @@
 "use client";
 import { startActivity } from "@/lib/runtime-activity";
+import { watchStoryScroll } from "@/lib/story-reader-scroll";
+import { scheduleStreamPreview } from "@/lib/stream-preview-scheduler";
 import { createPreview, StreamPreview } from "../stream-preview-boundary";
 
 
@@ -83,6 +85,7 @@ import {
   getStorySessionOwnerKey,
   hydrateStoryStorage,
   loadStoryGroups,
+  getStoryGroupsRaw,
   loadStoryGlobalSettings,
   loadStoryMessages,
   mergeStoryBranchesIntoMain,
@@ -295,6 +298,7 @@ type StoryComposerAppendRequest = {
 const STORY_GENERATION_STATUS = ["整理场景", "续写剧情", "打磨对白", "写入故事"];
 const STORY_INITIAL_LOAD = 10;
 const STORY_LOAD_MORE_COUNT = 10;
+const STORY_WINDOW = 40;
 
 function StoryGeneratingIndicator({
   characterName,
@@ -657,6 +661,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
   const [activeGroupId, setActiveGroupId] = useState<string>("");
   const [activeSessionId, setActiveSessionId] = useState<string>("");
   const [messages, setMessages] = useState<StoryMessage[]>([]);
+  const [pastEndId, setPastEndId] = useState<string | null>(null);
   const [visibleMessageCount, setVisibleMessageCount] = useState(STORY_INITIAL_LOAD);
   const [composerAppendRequest, setComposerAppendRequest] = useState<StoryComposerAppendRequest | null>(null);
   const [foldTagsDraft, setFoldTagsDraft] = useState("");
@@ -664,8 +669,9 @@ export function StoryApp({ onClose }: StoryAppProps) {
   // 生成状态按会话记录：避免在 A 会话生成时切到 B 会话也显示"正在生成"
   const [generatingSessionIds, setGeneratingSessionIds] = useState<ReadonlySet<string>>(() => new Set());
   const streamStore = useMemo(()=>createPreview<Record<string,string>>({}), []);
+  const paintedPrefixRef = useRef(new Map<string, string>());
   const streamAccumulatorRef = useRef(new Map<string, string>());
-  const streamPaintFrameRef = useRef(new Map<string, number>());
+  const streamPaintCancelRef = useRef(new Map<string, () => void>());
   // 抽屉滑动手势用 ref 而不是 state：手指按住时 touchmove 每帧都在触发，
   // 逐帧 setState 会让整个剧情页以事件频率重渲染（iOS 上拉到顶/底按住不动时
   // 表现为持续的重排/闪烁）
@@ -699,7 +705,8 @@ export function StoryApp({ onClose }: StoryAppProps) {
   const mountedRef = useRef(true);
   const cacheRefreshKeyRef = useRef<string | null>(null);
   const composerAppendIdRef = useRef(0);
-  const loadMoreRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  const loadMoreRestoreRef = useRef<{ anchor: HTMLElement; top: number } | null>(null);
+  const jumpToLatestRef = useRef(false);
   // ── 设置页往返的滚动位置恢复 ──
   // 设置页会整体卸载 story-stage（提前 return 渲染设置页），返回后是全新 DOM，
   // scrollTop 归零表现为"一进设置再回来就跳回顶部"。这里在 onScroll 里持续记录
@@ -727,14 +734,16 @@ export function StoryApp({ onClose }: StoryAppProps) {
     [characters, activeCharacterId]
   );
   const sessions = loadStorySessions();
-  const storyGroups: StoryGroup[] = loadStoryGroups();
+  // Keep the active group stable so unrelated renders do not reload floating chat history.
+  const groupsRaw = getStoryGroupsRaw();
+  const storyGroups: StoryGroup[] = useMemo(() => loadStoryGroups(groupsRaw), [groupsRaw]);
   const activeGroup = storyGroups.find((group) => group.id === activeGroupId) || null;
   const activeGroupCharacters = activeGroup
     ? activeGroup.characterIds.map((id) => characters.find((character) => character.id === id)).filter(Boolean) as typeof characters
     : [];
   const activeOwnerType: StoryOwnerType = activeGroup ? "group" : "single";
   const activeOwnerId = activeGroup?.id || activeCharacterId;
-  const ownerSessions = activeOwnerId ? loadStorySessionsForOwner(activeOwnerType, activeOwnerId) : [];
+  const ownerSessions = activeOwnerId ? loadStorySessionsForOwner(activeOwnerType, activeOwnerId, sessions) : [];
   const ownerMainSession = ownerSessions.find((session) => (session.branchId || "main") === "main") || ownerSessions[0] || null;
   const currentSession = useMemo(
     () => sessions.find((session) => session.id === activeSessionId) || null,
@@ -830,22 +839,37 @@ export function StoryApp({ onClose }: StoryAppProps) {
     });
   }, []);
 
-  const appendStoryStreamDelta = useCallback((sessionId: string, delta: string) => {
-    streamAccumulatorRef.current.set(sessionId, (streamAccumulatorRef.current.get(sessionId) || "") + delta);
-    if (streamPaintFrameRef.current.has(sessionId)) return;
-    const frame = window.requestAnimationFrame(() => {
-      streamPaintFrameRef.current.delete(sessionId);
-      const nextText = stripStoryIllustrationBlock(streamAccumulatorRef.current.get(sessionId) || "");
-      streamStore.publish({...streamStore.read(), [sessionId]: nextText});
+  const manualScrollRef = useRef(false);
+  const queueStoryPaint = useCallback((sessionId: string) => {
+    if (manualScrollRef.current && sessionId === activeSessionIdRef.current) return;
+    if (streamPaintCancelRef.current.has(sessionId)) return;
+    const cancel = scheduleStreamPreview(() => {
+      streamPaintCancelRef.current.delete(sessionId);
+      if (manualScrollRef.current && sessionId === activeSessionIdRef.current) return;
+      const raw = streamAccumulatorRef.current.get(sessionId);
+      if (!raw) return;
+      // Re-scan only an undecided tag suffix during ordinary prose. Once an
+      // illustration starts, use the canonical filter for the rest of this turn.
+      const prefix = paintedPrefixRef.current.get(sessionId) ?? "";
+      const tail = raw.slice(prefix.length);
+      const nextText = prefix + stripStoryIllustrationBlock(tail);
+      if (!/<story_illustration\b/i.test(tail)) paintedPrefixRef.current.set(sessionId, nextText);
+      const current = streamStore.read();
+      if (current[sessionId] !== nextText) streamStore.publish({ ...current, [sessionId]: nextText });
     });
-    streamPaintFrameRef.current.set(sessionId, frame);
+    streamPaintCancelRef.current.set(sessionId, cancel);
   }, [streamStore]);
 
+  const appendStoryStreamDelta = useCallback((sessionId: string, delta: string) => {
+    streamAccumulatorRef.current.set(sessionId, (streamAccumulatorRef.current.get(sessionId) || "") + delta);
+    queueStoryPaint(sessionId);
+  }, [queueStoryPaint]);
+
   const clearStoryStream = useCallback((sessionId: string) => {
-    const frame = streamPaintFrameRef.current.get(sessionId);
-    if (frame) window.cancelAnimationFrame(frame);
-    streamPaintFrameRef.current.delete(sessionId);
+    streamPaintCancelRef.current.get(sessionId)?.();
+    streamPaintCancelRef.current.delete(sessionId);
     streamAccumulatorRef.current.delete(sessionId);
+    paintedPrefixRef.current.delete(sessionId);
     const next = {...streamStore.read()};
     delete next[sessionId];
     streamStore.publish(next);
@@ -868,8 +892,8 @@ export function StoryApp({ onClose }: StoryAppProps) {
       voiceRequestIdRef.current += 1;
       voicePlaybackRef.current?.abort();
       if (voiceNoticeTimerRef.current) clearTimeout(voiceNoticeTimerRef.current);
-      for (const frame of streamPaintFrameRef.current.values()) window.cancelAnimationFrame(frame);
-      streamPaintFrameRef.current.clear();
+      for (const cancel of streamPaintCancelRef.current.values()) cancel();
+      streamPaintCancelRef.current.clear();
       if (activeSessionIdRef.current) {
         cancelStoryGenerationRun(activeSessionIdRef.current);
       }
@@ -898,6 +922,9 @@ export function StoryApp({ onClose }: StoryAppProps) {
     cancelStoryMultiSelect();
     setActiveSessionId(session.id);
     activeSessionIdRef.current = session.id;
+    loadMoreRestoreRef.current = null;
+    jumpToLatestRef.current = false;
+    setPastEndId(null);
     setVisibleMessageCount(STORY_INITIAL_LOAD);
     setMessages(loadStoryMessages(session.id));
     setFoldTagsDraft(session.foldTags ?? "think,thinking,story_status,story_theater");
@@ -1025,7 +1052,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
   // 高度自适应改由纯 CSS 镜像（.story-grow-wrap::after）完成，打字零 JS 干预。
   const editingDraftRef = useRef("");
   const scrollStoryToBottom = useCallback(() => {
-    if (editingMessageIdRef.current) return; // 段落编辑期间任何路径都不允许自动贴底
+    if (manualScrollRef.current || editingMessageIdRef.current) return;
     const node = scrollRef.current;
     if (!node) return;
     // 已经贴底（或 iOS 橡皮筋回弹超出底部）时不再强写 scrollTop：
@@ -1038,6 +1065,27 @@ export function StoryApp({ onClose }: StoryAppProps) {
     node.style.scrollBehavior = prevBehavior;
   }, []);
 
+  useLayoutEffect(() => {
+    const node = scrollRef.current;
+    if (!node || !activeSessionId) return;
+    const flush = () => {
+      if (streamAccumulatorRef.current.has(activeSessionId)) queueStoryPaint(activeSessionId);
+    };
+    flush();
+    const cleanup = watchStoryScroll(node, () => {
+      manualScrollRef.current = true;
+      setAutoReading(false);
+    }, () => {
+      manualScrollRef.current = false;
+      flush();
+      if (autoBottomLockRef.current) scrollStoryToBottom();
+    });
+    return () => {
+      manualScrollRef.current = false;
+      cleanup();
+    };
+  }, [activeSessionId, settingsOpen, queueStoryPaint, scrollStoryToBottom]);
+
   // Keep the reader at the latest story entry on entry/session switch/message append.
   const prevMsgCountRef = useRef(0);
   const prevScrollSessionRef = useRef("");
@@ -1045,10 +1093,24 @@ export function StoryApp({ onClose }: StoryAppProps) {
     const node = scrollRef.current;
     if (!node) return;
     const sessionChanged = prevScrollSessionRef.current !== activeSessionId;
-    const shouldStickToBottom = sessionChanged || (autoBottomLockRef.current && messages.length > prevMsgCountRef.current);
+    const previousCount = prevMsgCountRef.current;
+    const added = messages.length - previousCount;
     prevScrollSessionRef.current = activeSessionId;
     prevMsgCountRef.current = messages.length;
-    if (!shouldStickToBottom || loadMoreRestoreRef.current) return;
+    if (loadMoreRestoreRef.current || (!sessionChanged && added <= 0)) return;
+    if (!sessionChanged && (pastEndId || manualScrollRef.current || !autoBottomLockRef.current)) {
+      // While reading above the tail, don't evict the first visible paragraph
+      // when the reply replaces the generating bubble. Keeping scrollTop alone
+      // would still advance the text by one row without browser scroll anchoring.
+      if (!pastEndId) {
+        if (visibleMessageCount + added > STORY_WINDOW && previousCount > 0) {
+          setPastEndId(messages[previousCount - 1]?.id ?? null);
+        } else {
+          setVisibleMessageCount(count => Math.max(count, Math.min(previousCount, count) + added));
+        }
+      }
+      return;
+    }
     autoBottomLockRef.current = true;
     scrollStoryToBottom();
   }, [messages.length, activeSessionId, scrollStoryToBottom]);
@@ -1061,7 +1123,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
     const observer = new ResizeObserver(() => {
       if (performance.now() < foldToggleSuppressUntilRef.current) return;
       if (editingMessageIdRef.current) return; // 编辑中不自动贴底
-      if (!autoBottomLockRef.current) return;
+      if (manualScrollRef.current || !autoBottomLockRef.current) return;
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(()=>{ if (autoBottomLockRef.current && !editingMessageIdRef.current) scrollStoryToBottom(); });
     });
@@ -1088,16 +1150,32 @@ export function StoryApp({ onClose }: StoryAppProps) {
   }, [activeSessionId, settingsOpen]);
 
   const currentPreview = useMemo(() => getStoryPreview(messages), [messages]);
-  const visibleMessages = useMemo(() => {
-    return messages.slice(-visibleMessageCount);
-  }, [messages, visibleMessageCount]);
-  const hasMoreMessages = visibleMessages.length < messages.length;
+  // Older pages keep a stable end anchor while a reply lands. Requests and
+  // multi-select still see the complete branch, only mounted rows are bounded.
+  const pageEnd = useMemo(() => {
+    const index = pastEndId ? messages.findIndex(m => m.id === pastEndId) : -1;
+    return index < 0 ? messages.length : index + 1;
+  }, [messages, pastEndId]);
+  const pageStart = Math.max(0, pageEnd - visibleMessageCount);
+  const visibleMessages = useMemo(() => messages.slice(pageStart, pageEnd), [messages, pageStart, pageEnd]);
+  const hasMoreMessages = pageStart > 0;
+  const hasNewerMessages = pageEnd < messages.length;
+  useLayoutEffect(() => {
+    if (!hasNewerMessages && pastEndId) setPastEndId(null);
+  }, [hasNewerMessages, pastEndId]);
 
-  const startAutoReading = useCallback((from: "latest" | "current") => {
+  const startAutoReading = useCallback(function readFrom(from: "latest" | "current", jumped = false) {
     const node = scrollRef.current;
     if (!node || messages.length === 0) return;
     autoBottomLockRef.current = false;
 
+    if (from === "latest" && hasNewerMessages && !jumped) {
+      setPastEndId(null);
+      requestAnimationFrame(() => {
+        if (scrollRef.current === node) readFrom("latest", true);
+      });
+      return;
+    }
     if (from === "latest" && latestAssistantMessageId) {
       const escapedId = typeof CSS !== "undefined" && typeof CSS.escape === "function"
         ? CSS.escape(latestAssistantMessageId)
@@ -1113,7 +1191,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
 
     setCurrentReadExpanded(false);
     requestAnimationFrame(() => setAutoReading(true));
-  }, [latestAssistantMessageId, messages.length]);
+  }, [latestAssistantMessageId, messages.length, hasNewerMessages]);
 
   useEffect(() => {
     if (!autoReading) return;
@@ -1161,25 +1239,39 @@ export function StoryApp({ onClose }: StoryAppProps) {
     if (!uiPrefs.autoReadingEnabled && autoReading) setAutoReading(false);
   }, [autoReading, uiPrefs.autoReadingEnabled]);
 
-  const loadMoreMessages = useCallback(() => {
-    if (!hasMoreMessages) return;
-    const node = scrollRef.current;
-    if (node) {
-      loadMoreRestoreRef.current = {
-        scrollHeight: node.scrollHeight,
-        scrollTop: node.scrollTop,
-      };
+  function turnPage(direction: "older" | "newer" | "latest") {
+    if (editingMessageIdRef.current) return;
+    setAutoReading(false);
+    autoBottomLockRef.current = false;
+    if (direction === "latest") {
+      jumpToLatestRef.current = true;
+      setPastEndId(null);
+      return;
     }
-    setVisibleMessageCount((count) => Math.min(count + STORY_LOAD_MORE_COUNT, messages.length));
-  }, [hasMoreMessages, messages.length]);
+    const older = direction === "older";
+    const rows = scrollRef.current?.querySelectorAll<HTMLElement>(".story-stage-inner > article[data-story-message-id]");
+    const anchor = rows?.[older ? 0 : rows.length - 1];
+    if (anchor) loadMoreRestoreRef.current = { anchor, top: anchor.getBoundingClientRect().top };
+    const start = Math.max(0, pageStart - STORY_LOAD_MORE_COUNT);
+    const end = older ? Math.min(pageEnd, start + STORY_WINDOW) : Math.min(messages.length, pageEnd + STORY_LOAD_MORE_COUNT);
+    setVisibleMessageCount(older ? end - start : STORY_WINDOW);
+    setPastEndId(end < messages.length ? messages[end - 1].id : null);
+  }
 
   useLayoutEffect(() => {
-    const restore = loadMoreRestoreRef.current;
     const node = scrollRef.current;
-    if (!restore || !node) return;
-    node.scrollTop = restore.scrollTop + (node.scrollHeight - restore.scrollHeight);
+    if (!node) return;
+    if (jumpToLatestRef.current) {
+      jumpToLatestRef.current = false;
+      autoBottomLockRef.current = true;
+      node.scrollTop = node.scrollHeight;
+    }
+    const restore = loadMoreRestoreRef.current;
     loadMoreRestoreRef.current = null;
-  }, [visibleMessages.length]);
+    if (restore && node.contains(restore.anchor)) {
+      node.scrollTop += restore.anchor.getBoundingClientRect().top - restore.top;
+    }
+  }, [pageStart, pageEnd]);
 
   useEffect(() => {
     messagesLengthRef.current = messages.length;
@@ -1300,7 +1392,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
     }
     const { regexSignature, parserVersion } = signature;
     const hasStaleMessage = activeAssistantMessages.some((message) => (
-      !message.renderedContent
+      message.renderedContent == null
       || message.regexSignature !== regexSignature
       || message.parserVersion !== parserVersion
     ));
@@ -1314,11 +1406,13 @@ export function StoryApp({ onClose }: StoryAppProps) {
     let timeoutId: number | null = null;
     let idleId: number | null = null;
 
-    const runRefresh = () => {
+    const runRefresh = async () => {
       if (cancelled) return;
       let rebuilt: StoryMessage[];
       try {
-        rebuilt = rebuildStorySessionRenderCache(activeCharacterId, currentSession.id, { sessionFoldTags: currentSession.foldTags });
+        rebuilt = await rebuildStorySessionRenderCache(activeCharacterId, currentSession.id, {
+          sessionFoldTags: currentSession.foldTags, staleOnly: true, cancelled: () => cancelled,
+        });
       } catch {
         if (cacheRefreshKeyRef.current === refreshKey) cacheRefreshKeyRef.current = null;
         return;
@@ -1711,7 +1805,13 @@ export function StoryApp({ onClose }: StoryAppProps) {
         generationRun.submitted = { messageId: userMessage.id, text: userTextInput };
         onRecorded();
       }
-      if (activeSessionIdRef.current === sessionId) setMessages(prev => [...prev, userMessage]);
+      if (activeSessionIdRef.current === sessionId) {
+        if (pastEndId && !manualScrollRef.current) {
+          jumpToLatestRef.current = true;
+          setPastEndId(null);
+        }
+        setMessages(prev => [...prev, userMessage]);
+      }
       setStorageVersion(value => value + 1);
       await waitForStoryGenerationPaint();
       if (!isCurrentGeneration()) return;
@@ -2429,9 +2529,13 @@ export function StoryApp({ onClose }: StoryAppProps) {
             setSettingsOpen(false);
             setCssModalOpen(true);
           }}
-          onRebuildCache={() => {
+          onRebuildCache={async () => {
+            const cancelled = () => !mountedRef.current || activeSessionIdRef.current !== currentSession.id;
             try {
-              const rebuilt = rebuildStorySessionRenderCache(activeCharacterId, currentSession.id, { sessionFoldTags: currentSession.foldTags });
+              const rebuilt = await rebuildStorySessionRenderCache(activeCharacterId, currentSession.id, {
+                sessionFoldTags: currentSession.foldTags, cancelled,
+              });
+              if (cancelled()) return;
               setMessages(rebuilt);
               setStorageVersion((value) => value + 1);
               alert(`缓存重建完成，${rebuilt.length} 条消息已更新`);
@@ -2508,7 +2612,8 @@ export function StoryApp({ onClose }: StoryAppProps) {
             stageScrollMemoRef.current = node.scrollTop; // 持续记录，供设置页返回时恢复
             if (performance.now() < foldToggleSuppressUntilRef.current) return;
             const distanceFromBottom = node.scrollHeight - node.scrollTop - node.clientHeight;
-            autoBottomLockRef.current = distanceFromBottom <= 12;
+            // Even a short intentional drag should release the reader.
+            autoBottomLockRef.current = !hasNewerMessages && distanceFromBottom <= (manualScrollRef.current ? 1 : 12);
           }}
         >
           <div className={`story-stage-inner${storyStageAppearanceClass(uiPrefs)}`}>
@@ -2554,7 +2659,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
                   <button
                     type="button"
                     className="story-load-more-btn"
-                    onClick={loadMoreMessages}
+                    disabled={Boolean(editingMessageId)} onClick={() => turnPage("older")}
                   >
                     <span>查看更多消息</span>
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -2703,7 +2808,11 @@ export function StoryApp({ onClose }: StoryAppProps) {
                 })}
               </>
             )}
-            {isGenerating && <StreamPreview store={streamStore}>{bySession => {
+            {hasNewerMessages && <div className="flex justify-center gap-3">
+              <button type="button" className="story-load-more-btn" disabled={Boolean(editingMessageId)} onClick={() => turnPage("newer")}>查看后续</button>
+              <button type="button" className="story-load-more-btn" disabled={Boolean(editingMessageId)} onClick={() => turnPage("latest")}>回到最新（{messages.length - pageEnd}）</button>
+            </div>}
+            {!hasNewerMessages && isGenerating && <StreamPreview store={streamStore}>{bySession => {
               const activeStreamingText=bySession[activeSessionId];
               return activeStreamingText ? (
               <article className="story-row story-streaming-row" data-role="assistant" {...storyMessageAppearanceAttributes(uiPrefs, "assistant")} aria-live="polite">

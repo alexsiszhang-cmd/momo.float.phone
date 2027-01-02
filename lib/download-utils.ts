@@ -150,15 +150,19 @@ async function saveBlobInChunks(blob: Blob, filename: string, bridge: FloatShell
 async function downloadFileInternal(blob: Blob, filename: string, options: DownloadFileOptions = {}): Promise<void> {
     const url = URL.createObjectURL(blob);
     const anchorDownload = () => {
+        const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
         a.download = filename;
+        // Keep the standalone app alive if WebKit previews the ZIP instead of downloading.
+        if (isIOSBrowser()) a.target = "_blank";
         a.rel = "noopener";
         document.body.appendChild(a);
         try {
             a.click();
         } finally {
             a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 60_000);
         }
     };
 
@@ -186,6 +190,8 @@ async function downloadFileInternal(blob: Blob, filename: string, options: Downl
                 // activation, etc.) is surfaced to the caller on iOS instead of opening
                 // the blob URL, which can navigate away from the app.
             }
+            if (name === "InvalidStateError") throw new Error("请先关闭其他分享面板，再点一次分享。");
+            throw new Error("系统分享未完成，请重试或使用备用下载。大文件可分开导出。");
         }
         setTimeout(() => URL.revokeObjectURL(url), 1000);
         emitDownloadNotice("error", `${filename}：当前浏览器没有成功打开系统分享，请在 Safari 中重试，或导出轻量备份后再试。`);

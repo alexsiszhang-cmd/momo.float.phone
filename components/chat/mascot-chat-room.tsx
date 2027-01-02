@@ -44,6 +44,7 @@ import { BilingualTextBlock } from "./message-bubble";
 import { ChatFallbackAvatar } from "./chat-fallback-avatar";
 import { CHAT_APP_SETTINGS_UPDATED_EVENT, loadChatAppSettings } from "@/lib/chat-storage";
 import { shouldSendChatInputOnEnter } from "@/lib/chat-input-keyboard";
+import { useChatComposerViewport } from "./use-chat-composer-viewport";
 import { useChatBottomReserve } from "./use-chat-bottom-reserve";
 
 type MascotChatRoomProps = {
@@ -474,6 +475,8 @@ export function MascotChatRoom({ onBack, onDeleted }: MascotChatRoomProps) {
     const [enterToSendEnabled, setEnterToSendEnabled] = useState(() => loadChatAppSettings().enterToSendEnabled === true);
     const wrapperRef = useRef<HTMLDivElement | null>(null);
     const scrollRef = useRef<HTMLDivElement | null>(null);
+    const composerRef = useRef<HTMLDivElement | null>(null);
+    useChatComposerViewport(composerRef, true, false);
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
     const bottomScrollTimersRef = useRef<number[]>([]);
     const loadMoreRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
@@ -1211,13 +1214,8 @@ export function MascotChatRoom({ onBack, onDeleted }: MascotChatRoomProps) {
                         setInputText(event.target.value);
                         resizeTextarea();
                     }}
-                    onFocus={(event) => {
-                        if (showEmojiPanel) {
-                            event.target.blur();
-                            setShowEmojiPanel(false);
-                            const target = event.target;
-                            requestAnimationFrame(() => requestAnimationFrame(() => target.focus()));
-                        }
+                    onFocus={() => {
+                        if (showEmojiPanel) setShowEmojiPanel(false);
                     }}
                     onKeyDown={(event) => {
                         if (shouldSendChatInputOnEnter(event, enterToSendEnabled)) {
@@ -1228,6 +1226,7 @@ export function MascotChatRoom({ onBack, onDeleted }: MascotChatRoomProps) {
                         }
                     }}
                     enterKeyHint={enterToSendEnabled ? "send" : "enter"}
+                    data-local-keyboard-viewport
                     className="chat-input-textarea"
                     placeholder={`跟${settings.nickname || "AI助手"}聊聊...`}
                     /* 思考中不再 disable：禁用聚焦中的元素会强制失焦收键盘且不走正常 blur 事件序列，

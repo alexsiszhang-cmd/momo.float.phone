@@ -567,14 +567,18 @@ function imageModule(b:import("../image-backup-sources").ImageBinding):DataModul
   return b.target.type==="idb"&&b.target.db==="AiPhoneMomentsDB"?"social":"chat";
 }
 
-export async function downloadBackupBlob(blob: Blob, manifest: BackupManifest, options: DownloadFileOptions = {}): Promise<void> {
+export function backupFilename(manifest: BackupManifest): string {
   const date = manifest.createdAt.replace(/[:.]/g, "-").slice(0, 19);
+  return `ai-phone-backup-${date}.zip`;
+}
+
+export async function downloadBackupBlob(blob: Blob, manifest: BackupManifest, options: DownloadFileOptions = {}): Promise<void> {
   const zipBlob = blob.type === "application/zip" ? blob : blob.slice(0, blob.size, "application/zip");
   // Plain .zip extension so iOS Safari's file picker recognizes the type and
   // lets the user select it for import (a custom .aiphone extension is greyed
   // out on iOS, which has no UTI for it). The backup is validated by the
   // manifest's format/version on import, not by the file extension.
-  await downloadFile(zipBlob, `ai-phone-backup-${date}.zip`, options);
+  await downloadFile(zipBlob, backupFilename(manifest), options);
 }
 
 export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], options: ImportOptions = {}): Promise<ImportResult> {

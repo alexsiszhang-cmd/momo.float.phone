@@ -1,5 +1,6 @@
 import {facingVisibleSegments} from "./facing-reply-format";
 import Dexie from "dexie";
+import { readStoragePages } from "./read-storage-pages";
 import { formatChatTimestamp } from "./llm-prompt-assembler";
 import { hydrateKvDb, kvGet, kvSet, registerKvMigration } from "./kv-db";
 import type { StoryAppearance, StoryAppearanceMode, StoryChromeAppearance, StoryReadingPanelMode } from "./story-appearance";
@@ -611,9 +612,48 @@ function parseTime(value: string | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+// Replacements (delete, merge, restore) invalidate by array identity. New
+// messages extend the index. Edits and rerolls use the current object by position.
+let messageSource: StoryMessage[] | undefined;
+let indexedCount = 0;
+const positionsByStory = new Map<string, number[]>();
+const sortedStories = new Set<string>();
+const copiedOrigins = new Set<string>();
+const copiedSessions = new Set<string>();
+function storyPositions(sessionId: string) {
+  if (messageSource !== _messagesCache) {
+    positionsByStory.clear();
+    sortedStories.clear();
+    copiedOrigins.clear();
+    copiedSessions.clear();
+    indexedCount = 0;
+    messageSource = _messagesCache;
+  }
+  for (; indexedCount < _messagesCache.length; indexedCount++) {
+    const row = _messagesCache[indexedCount];
+    const id = row.sessionId;
+    if (row.mergeOrigin) {
+      copiedOrigins.add(JSON.stringify([row.mergeOrigin.sessionId, row.mergeOrigin.messageId]));
+      copiedSessions.add(row.mergeOrigin.sessionId);
+    }
+    let positions = positionsByStory.get(id);
+    if (!positions) positionsByStory.set(id, positions = []);
+    const last = positions.at(-1);
+    if (last !== undefined && sortedStories.has(id)
+      && (_messagesCache[last].createdAt || "").localeCompare(row.createdAt || "") > 0) sortedStories.delete(id);
+    positions.push(indexedCount);
+  }
+  const positions = positionsByStory.get(sessionId);
+  if (!positions) return [];
+  if (!sortedStories.has(sessionId)) {
+    positions.sort((a, b) => (_messagesCache[a].createdAt || "").localeCompare(_messagesCache[b].createdAt || "") || a - b);
+    sortedStories.add(sessionId);
+  }
+  return positions;
+}
+
 function getStorySessionActivityTime(session: StorySession): number {
-  const lastMessageTime = _messagesCache
-    .filter((message) => message.sessionId === session.id)
+  const lastMessageTime = loadStoryMessages(session.id)
     .reduce((latest, message) => Math.max(latest, parseTime(message.createdAt)), 0);
   return Math.max(lastMessageTime, parseTime(session.updatedAt));
 }
@@ -824,13 +864,17 @@ async function migrateLegacyStorySchemeData(): Promise<void> {
   if (repoChanged) saveStorySchemeRepository(repo);
 }
 
-export async function hydrateStoryStorage(): Promise<void> {
-  if (_hydrated || typeof window === "undefined") return;
+let hydratingStories: Promise<void> | undefined;
+export function hydrateStoryStorage(): Promise<void> {
+  if (_hydrated || typeof window === "undefined") return Promise.resolve();
+  return hydratingStories ??= readStoryStorage().finally(() => { hydratingStories = undefined; });
+}
+async function readStoryStorage(): Promise<void> {
   // 剧情多人组与“上次停留分页”保存在 KV；先水合，避免首屏把已有组误判为空。
   try { await hydrateKvDb(); } catch { /* KV 失败不阻塞 IndexedDB 剧情消息 */ }
   const [sessions, messages] = await Promise.all([
     storyDb.sessions.toArray().catch(() => []),
-    storyDb.messages.toArray().catch(() => []),
+    readStoragePages(storyDb.messages, row => row.id, 128).catch(() => []),
   ]);
   _messagesCache = messages;
   const normalized = normalizeStorySessions(sessions);
@@ -845,17 +889,20 @@ export async function hydrateStoryStorage(): Promise<void> {
   _hydrated = true;
 }
 
+let sessionSource: StorySession[] | undefined;
+let recentSessions: StorySession[] = [];
 export function loadStorySessions(): StorySession[] {
-  const normalized = normalizeStorySessions(_sessionsCache);
-  if (normalized.changed) _sessionsCache = normalized.items;
-  // 空值安全：旧版本/异常导入的数据可能缺 updatedAt，排序不能让页面崩溃
-  return [..._sessionsCache].sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+  if (sessionSource !== _sessionsCache || recentSessions.length !== _sessionsCache.length) {
+    const normalized = normalizeStorySessions(_sessionsCache);
+    if (normalized.changed) _sessionsCache = normalized.items;
+    recentSessions = [..._sessionsCache].sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+    sessionSource = _sessionsCache;
+  }
+  return recentSessions.slice();
 }
 
 export function loadStoryMessages(sessionId: string): StoryMessage[] {
-  return _messagesCache
-    .filter((message) => message.sessionId === sessionId)
-    .sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || ""));
+  return storyPositions(sessionId).map(index => _messagesCache[index]);
 }
 
 export type CreateStorySessionOptions = {
@@ -881,8 +928,8 @@ export function getStorySessionOwnerKey(session: Pick<StorySession, "characterId
   return `${ownerType}:${session.ownerId || session.characterId}`;
 }
 
-export function loadStorySessionsForOwner(ownerType: StoryOwnerType, ownerId: string): StorySession[] {
-  return loadStorySessions()
+export function loadStorySessionsForOwner(ownerType: StoryOwnerType, ownerId: string, sessions = loadStorySessions()): StorySession[] {
+  return sessions
     .filter((session) => (
       getStorySessionOwnerKey(session) === `${ownerType}:${ownerId}`
       && session.hiddenFromBranchList !== true
@@ -1070,9 +1117,13 @@ function sanitizeStoryGroup(raw: unknown): StoryGroup | null {
   };
 }
 
-export function loadStoryGroups(): StoryGroup[] {
+export function getStoryGroupsRaw(): string {
+  return kvGet(STORY_GROUPS_KEY) || "[]";
+}
+
+export function loadStoryGroups(snapshot = getStoryGroupsRaw()): StoryGroup[] {
   try {
-    const raw = JSON.parse(kvGet(STORY_GROUPS_KEY) || "[]");
+    const raw = JSON.parse(snapshot);
     if (!Array.isArray(raw)) return [];
     return raw.map(sanitizeStoryGroup).filter((item): item is StoryGroup => item !== null)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -1136,6 +1187,7 @@ export function updateStorySession(sessionId: string, updates: Partial<StorySess
     updatedAt: updates.updatedAt || new Date().toISOString(),
   };
   _sessionsCache[idx] = next;
+  sessionSource = undefined;
   storyDb.sessions.put(next).catch(() => undefined);
   return next;
 }
@@ -1284,6 +1336,20 @@ export function editStoryMessage(messageId: string, newRawContent: string): void
     storyDb.messages.put(changed).catch(() => undefined);
 }
 
+// Cache refresh must not delete the conversation, overwrite concurrent edits,
+// or resurrect a removed branch. Only mutate still-current rows in this batch.
+export function saveStoryRenderBatch(sessionId: string, rows: { offset: number; before: StoryMessage; after: StoryMessage }[]) {
+  const positions = storyPositions(sessionId);
+  const changed: StoryMessage[] = [];
+  for (const {offset, before, after} of rows) {
+    const index = positions[offset];
+    if (_messagesCache[index] !== before) continue;
+    _messagesCache[index] = after;
+    changed.push(after);
+  }
+  if (changed.length) void storyDb.messages.bulkPut(changed).catch(error => console.warn("[Story] cache write failed", error));
+}
+
 export function replaceStoryMessages(sessionId: string, messages: StoryMessage[]): void {
   _messagesCache = _messagesCache.filter((message) => message.sessionId !== sessionId);
   _messagesCache.push(...messages);
@@ -1311,6 +1377,7 @@ function stripStoryScanExcludedContent(text: string, excludedTags?: string): str
     .replace(new RegExp(`<(${names})(?:\\s[^>]*)?>[\\s\\S]*$`, "gi"), "");
 }
 
+const compactSummaries = new WeakMap<StoryMessage, { source: string; text: string }>();
 export function loadStoryProjectionEntries(
   characterId: string,
   options?: { afterTimestamp?: string; userName?: string; charName?: string; includeUnmemorized?: boolean; includeUnsummarized?: boolean; excludeSessionId?: string; beforeStoryDate?: string }
@@ -1327,10 +1394,8 @@ export function loadStoryProjectionEntries(
   const sessionLabels = new Map(sessions.map(session => [session.id, session.title || session.branchName || ((session.branchId || "main") === "main" ? "主线" : "分线")]));
   const sessionById = new Map(sessions.map(session => [session.id, session]));
   const sessionOrder = new Map(sessions.map((session, index) => [session.id, index]));
-  const messages = _messagesCache.filter(message => sessionOrder.has(message.sessionId))
+  const messages = sessions.flatMap(session => loadStoryMessages(session.id))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || sessionOrder.get(a.sessionId)! - sessionOrder.get(b.sessionId)!);
-  const copiedOrigins = new Set(_messagesCache.filter(message => message.mergeOrigin).map(message => JSON.stringify([message.mergeOrigin!.sessionId, message.mergeOrigin!.messageId])));
-  const copiedSessions = new Set(_messagesCache.flatMap(message => message.mergeOrigin ? [message.mergeOrigin.sessionId] : []));
   const legacyWatermarks = new Map(sessions.filter(session => (session.branchId || "main") !== "main").map(session => [session.id,
     session.legacyMergedBefore || (!copiedSessions.has(session.id) ? session.mergedIntoMainAt : undefined)]));
   const projections: StoryProjectionEntry[] = [];
@@ -1345,7 +1410,14 @@ export function loadStoryProjectionEntries(
 
     if (!current.storySummary && !options?.includeUnmemorized && !options?.includeUnsummarized) continue;
     const sourceText = current.storySummary || current.rawContent;
-    const summaryText = compactProjectionText(options?.includeUnmemorized || options?.includeUnsummarized ? stripStoryScanExcludedContent(sourceText, sessionById.get(current.sessionId)?.contextExcludedTags) : sourceText, options?.includeUnmemorized ? 100000 : 500);
+    let summaryText: string;
+    if (options?.includeUnmemorized || options?.includeUnsummarized) {
+      summaryText = compactProjectionText(stripStoryScanExcludedContent(sourceText, sessionById.get(current.sessionId)?.contextExcludedTags), options?.includeUnmemorized ? 100000 : 500);
+    } else {
+      const cached = compactSummaries.get(current);
+      summaryText = cached?.source === sourceText ? cached.text : compactProjectionText(sourceText, 500);
+      if (cached?.source !== sourceText) compactSummaries.set(current, { source: sourceText, text: summaryText });
+    }
     if (!summaryText) continue;
 
     const dateInStory = current.eventDate ?? sessionById.get(current.sessionId)?.storyDate;

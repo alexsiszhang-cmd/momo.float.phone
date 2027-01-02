@@ -2,7 +2,7 @@
 import {useState} from "react";
 import {AV_SOURCES,exportAv,scanAv,type AvSelection} from "@/lib/av-backup";
 import {formatBytes} from "@/lib/data-management/backup";
-import {downloadFile} from "@/lib/download-utils";
+import { downloadFile, isIOSBrowser } from "@/lib/download-utils";
 
 export function AvBackupPanel({value,change,attached,attach,busy,onBusy,onImport}:{
   onImport:()=>void;value:AvSelection;change:(v:AvSelection)=>void;attached:boolean;attach:(v:boolean)=>void;busy:boolean;onBusy:(v:boolean)=>void
@@ -29,7 +29,8 @@ export function AvBackupPanel({value,change,attached,attach,busy,onBusy,onImport
     <button type="button" className="ui-btn ui-btn-outline" disabled={busy} onClick={onImport}>导入音视频专项</button></div>
     <small>支持独立 ZIP 或带音视频专项的常规包。仅恢复音视频，不更改文字和图片。</small>
     <p role="status" className="menu-desc" style={{overflowWrap:"anywhere"}}>{report}</p>
-    {file&&<button className="ui-btn ui-btn-primary" disabled={busy} onClick={()=>void downloadFile(file,"float-av-"+Date.now()+".zip").catch(e=>setReport(String(e)))}>保存音视频备份文件</button>}
+    {file&&<button className="ui-btn ui-btn-primary" disabled={busy} onClick={()=>void downloadFile(file,"float-av-"+Date.now()+".zip",{nativeShareOnly:isIOSBrowser()}).catch(e=>setReport(String(e)))}>保存音视频备份文件</button>}
+      {file && isIOSBrowser() && <button type="button" className="ui-btn ui-btn-outline" disabled={busy} onClick={() => void downloadFile(file,"float-av-"+Date.now()+".zip", {disableNativeShare:true}).catch(e => setReport(String(e)))}>备用下载</button>}
     <label><input type="checkbox" disabled={busy||!value.sources.length} checked={attached} onChange={e=>attach(e.target.checked)}/> 随常规备份一起导出音视频</label>
   </div></div>;
 }

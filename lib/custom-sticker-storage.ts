@@ -314,6 +314,41 @@ export async function resolveCustomStickerUrl(assetId: string): Promise<string |
     return getThemeAssetDataUrl(assetId);
 }
 
+// Batch only the sticker bubbles mounted in this render. Keep URLs in the
+// bubbles, not in an unbounded global cache that outlives the conversation.
+type StickerRequest = { characterId: string; label: string; resolve: (url?: string) => void };
+let pendingBubbles: StickerRequest[] = [];
+
+async function flushStickerBubbles() {
+    const batch = pendingBubbles;
+    pendingBubbles = [];
+    try {
+        const byCharacter = new Map<string, Map<string, StickerItem>>();
+        for (const { characterId } of batch) {
+            if (!byCharacter.has(characterId)) {
+                byCharacter.set(characterId, new Map(loadCustomStickers(characterId).map(item => [item.name, item])));
+            }
+        }
+        const matches = batch.map(({ characterId, label }) => byCharacter.get(characterId)?.get(label));
+        const ids = matches.flatMap(item => item?.assetId && !item.externalUrl ? [item.assetId] : []);
+        const urls = ids.length ? await getStickerAssetMap([...new Set(ids)]) : {};
+        batch.forEach(({ resolve }, index) => {
+            const item = matches[index];
+            resolve(item?.externalUrl || (item?.assetId ? urls[item.assetId] : undefined));
+        });
+    } catch {
+        // Missing local assets should never block chat history.
+        batch.forEach(({ resolve }) => resolve());
+    }
+}
+
+export function resolveVisibleSticker(characterId: string, label: string): Promise<string | undefined> {
+    return new Promise(resolve => {
+        pendingBubbles.push({ characterId, label, resolve });
+        if (pendingBubbles.length === 1) queueMicrotask(flushStickerBubbles);
+    });
+}
+
 /** Resolve all custom sticker URLs for a character → { name: dataUrl }. */
 export async function resolveCustomStickerMap(characterId: string): Promise<Record<string, string>> {
     const stickers = loadCustomStickers(characterId);

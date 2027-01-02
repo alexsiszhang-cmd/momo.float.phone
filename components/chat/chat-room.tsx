@@ -1,5 +1,7 @@
 "use client";
+import { usePerformanceSettings } from "../use-performance-settings";
 import { startActivity } from "@/lib/runtime-activity";
+import { scheduleStreamPreview } from "@/lib/stream-preview-scheduler";
 import { createPreview, StreamPreview } from "../stream-preview-boundary";
 
 
@@ -11,12 +13,23 @@ import { parseStateValues, mergeStateValues } from "@/lib/state-value-parser";
 import { parseAIResponse, type ParsedMessagePart } from "@/lib/rich-message-parser";
 import { isKnownStickerLabel } from "@/lib/sticker-data";
 import { translateReasoningText } from "@/lib/reasoning-translate";
-import { withChineseThinkingPrompt } from "@/lib/chinese-thinking-prompt";
-import { MessageBubble, MediaDetailModal, prewarmStickerCache, BilingualTextBlock, isStandaloneHtmlPreviewContent, normalizeTextBubbleContent } from "./message-bubble";
+import { resolveChineseThinkingPrompt, withChineseThinkingPrompt } from "@/lib/chinese-thinking-prompt";
+import { MessageBubble, MediaDetailModal, BilingualTextBlock, isStandaloneHtmlPreviewContent, normalizeTextBubbleContent } from "./message-bubble";
 import { GeneratedImageErrorDialog } from "./generated-image-error-dialog";
 import { PhotoInputModal, TextPhotoModal, VoiceRecordModal, RedPacketModal, LocationInputModal, SystemInstructionModal } from "./rich-input-modals";
-import ChatMusicPanel from "@/components/music/chat-music-panel";
-import { getListeningRoom, inviteListeningRoom, startDirectListeningRoom, inviteGroupListeningRoom, leaveListeningRoom, applyListeningRoomReply } from "@/lib/listen-together";
+import dynamic from "next/dynamic";
+import { chatAutomationPrompt, extractChatAutomation, resolveStoryAutomation, confirmedArrival, claimStoryEpisode, releaseStoryEpisode, rearmStoryAfterDeparture, createDialogueReverse, inferReverseIntent } from "@/lib/chat-automation";
+import { reversePhoneBusy } from "@/lib/reverse-phone-automation";
+import { reverseScope } from "@/lib/reverse-phone-storage";
+import { REVERSE_OPEN_EVENT, type ReverseChatControl } from "@/lib/reverse-phone-types";
+import { loadReverseSession } from "@/lib/reverse-phone-storage";
+import { ReversePhoneLayer } from "@/components/checkphone/reverse-phone-layer";
+const ReversePhoneApp = dynamic(() => import("@/components/checkphone/reverse-phone-app").then(module => module.ReversePhoneApp), { ssr: false });
+const ReversePhoneInvitation = dynamic(() => import("@/components/checkphone/reverse-phone-invitation").then(module => module.ReversePhoneInvitation), { ssr: false });
+const ReversePhoneNotice = dynamic(() => import("@/components/checkphone/reverse-phone-notice").then(module => module.ReversePhoneNotice), { ssr: false });
+import { useDisabledApps } from "@/components/optional-apps";
+import ChatMusicPanel, { ListeningStatus } from "@/components/music/chat-music-panel";
+import { applyListeningRoomReply } from "@/lib/listen-together";
 import { EmojiPanel, StickerPanel } from "./emoji-panel";
 import { StickerSearchSuggest } from "./sticker-search-suggest";
 import { StateValuesPanel } from "./state-values-panel";
@@ -666,7 +679,6 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     theaterMode: boolean;
     enterToSendEnabled: boolean;
     storyEntryEnabled: boolean;
-    stickerSuggestionsEnabled: boolean;
     quotingMessage: ChatMessage | null;
     showEmojiPanel: boolean;
     showStickerPanel: boolean;
@@ -701,7 +713,6 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     theaterMode,
     enterToSendEnabled,
     storyEntryEnabled,
-    stickerSuggestionsEnabled = true,
     quotingMessage,
     showEmojiPanel,
     showStickerPanel,
@@ -727,9 +738,11 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
 }, ref) {
     const [inputText, setInputText] = useState("");
     const composerRef = useRef<HTMLDivElement | null>(null);
-    useChatComposerViewport(composerRef, roomVisible && isIMessage === true);
+    useChatComposerViewport(composerRef, roomVisible, isIMessage === true);
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
     // 表情包搜索联想：ESC/失焦置 true 隐藏，输入变化重新开启
+    const { stickerSuggestionsEnabled } = usePerformanceSettings();
+    const [composing, setComposing] = useState(false);
     const [suggestClosed, setSuggestClosed] = useState(false);
     const [inputFocused, setInputFocused] = useState(false);
     // 围观群/被禁言：输入与富媒体入口全部锁定，只留线下切换和生成按钮
@@ -804,7 +817,8 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
         () => (isGroup ? (stickerCharacterIds || []) : characterId ? [characterId] : []),
         [isGroup, stickerCharacterIds, characterId],
     );
-    const suggestEnabled = stickerSuggestionsEnabled && roomVisible && !inputLocked && !panelOpen && !suggestClosed && inputText.trim().length > 0;
+    const suggestEnabled = stickerSuggestionsEnabled && !composing && roomVisible && !inputLocked && !panelOpen && !suggestClosed && inputText.trim().length > 0;
+    const musicAvailable = !useDisabledApps().has("music");
     const plusMenuItems = [
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" /></svg>, label: "照片墙", onClick: () => onOpenRichModal("photo") },
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2" /><line x1="7" y1="8" x2="17" y2="8" /><line x1="7" y1="12" x2="14" y2="12" /><line x1="7" y1="16" x2="11" y2="16" /></svg>, label: "文字图片", onClick: () => onOpenRichModal("text_photo") },
@@ -815,7 +829,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="5" width="20" height="14" rx="2" /><line x1="2" y1="10" x2="22" y2="10" /></svg>, label: "红包", onClick: () => onOpenRichModal("red_packet") },
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><text x="12" y="16" textAnchor="middle" fontSize="12" fill="var(--c-text)" stroke="none">¥</text></svg>, label: "转账", onClick: () => onOpenRichModal(isGroup ? "transfer_target" : "transfer") },
         { icon: <Gift size={22} strokeWidth={1.5} color="var(--c-text)" />, label: "礼物", onClick: () => onOpenRichModal("gift") },
-        { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6" /><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" /></svg>, label: "一起听", onClick: () => onOpenRichModal("listening" as any) },
+        ...(musicAvailable ? [{ icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6" /><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" /></svg>, label: "一起听", onClick: () => onOpenRichModal("listening" as any) }] : []),
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" /><circle cx="12" cy="10" r="3" /></svg>, label: "位置", onClick: () => onOpenRichModal("location") },
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" /><path d="M19 10v2a7 7 0 0 1-14 0v-2" /><line x1="12" y1="19" x2="12" y2="22" /><line x1="8" y1="22" x2="16" y2="22" /></svg>, label: "语音条", onClick: () => onOpenRichModal("voice_msg") },
         ...customPlusActions.map(action => ({
@@ -943,6 +957,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                     }
                 }}
                 enterKeyHint={enterToSendEnabled ? "send" : "enter"}
+                data-local-keyboard-viewport
                 className="chat-input-textarea"
                 disabled={inputLocked}
                 placeholder={inputLocked
@@ -1095,6 +1110,8 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
 }, ref) {
     const [inputText, setInputText] = useState("");
     const inputTextRef = useRef("");
+    const composerRef = useRef<HTMLDivElement | null>(null);
+    useChatComposerViewport(composerRef, true, false);
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
     const resetTextareaHeight = () => {
@@ -1153,7 +1170,7 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
     };
 
     return (
-        <div className="chat-input-bar chat-room-main-pane flex flex-col" data-ui="input">
+        <div ref={composerRef} className="chat-input-bar chat-room-main-pane flex flex-col" data-ui="input">
             <textarea
                 ref={textareaRef}
                 rows={1}
@@ -1164,13 +1181,8 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
                     e.target.style.height = "auto";
                     e.target.style.height = Math.min(e.target.scrollHeight, 120) + "px";
                 }}
-                onFocus={(e) => {
-                    if (showEmojiPanel) {
-                        e.target.blur();
-                        onCloseEmojiPanel();
-                        const target = e.target as HTMLTextAreaElement;
-                        requestAnimationFrame(() => requestAnimationFrame(() => target.focus()));
-                    }
+                onFocus={() => {
+                    if (showEmojiPanel) onCloseEmojiPanel();
                 }}
                 onKeyDown={e => {
                     if (shouldSendChatInputOnEnter(e, enterToSendEnabled)) {
@@ -1179,6 +1191,7 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
                     }
                 }}
                 enterKeyHint={enterToSendEnabled ? "send" : "enter"}
+                data-local-keyboard-viewport
                 className="chat-input-textarea"
                 disabled={isSpectator}
                 placeholder={isSpectator ? "围观中，点右侧按钮推进他们的线下互动" : undefined}
@@ -1250,12 +1263,13 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
     const [liveCSS, setLiveCSS] = useState(session.customCSS || "");
     const [messages, setMessages] = useState<ChatMessage[]>([]);
     const [transientMessages, setTransientMessages] = useState<ChatMessage[]>([]);
-    const [stickerReady, setStickerReady] = useState(false);
     const [character, setCharacter] = useState<Character | null>(() => {
         const chars = loadCharacters();
         return chars.find(c => c.id === session.contactId) || null;
     });
     const [showMusicPanel, setShowMusicPanel] = useState(false);
+    const musicInstalled = !useDisabledApps().has("music");
+    useEffect(() => { if (!musicInstalled) setShowMusicPanel(false); }, [musicInstalled]);
     const [isGenerating, setIsGenerating] = useState(false);
     const [offlineMode, setOfflineMode] = useState(false);
     const [theaterMode, setTheaterMode] = useState(() => kvGet(CHAT_THEATER_MODE_PREFIX + session.id) === "1");
@@ -1274,9 +1288,9 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
     const streamAccumRef = useRef("");
     const offlineStreamAccumRef = useRef("");
     // 群聊/单聊流式预览解析的 rAF 合并帧（限频：一帧最多解析一次全文）
-    const streamParseFrameRef = useRef(0);
+    const streamParseCancelRef = useRef<(() => void) | null>(null);
     // 线下模式流式预览解析的 rAF 合并帧（独立于线上，避免互相干扰）
-    const offlineStreamFrameRef = useRef(0);
+    const offlineStreamCancelRef = useRef<(() => void) | null>(null);
     const [activeOfflineTarget, setActiveOfflineTarget] = useState<OfflineActionTarget | null>(null);
     const [editingOfflineTarget, setEditingOfflineTarget] = useState<OfflineActionTarget | null>(null);
     const [editingOfflineContent, setEditingOfflineContent] = useState("");
@@ -1410,14 +1424,8 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
         () => resolveChatCharacterAvatar(character),
         [character?.avatar, character?.chatAvatar, character?.chatAvatarEnabled],
     );
-    const { globalChatCSS, stickerSuggestionsEnabled, chatScreenEffectsEnabled } = useMemo(() => {
-        const settings = loadChatAppSettings();
-        return {
-            globalChatCSS: settings.globalChatCustomCSS || "",
-            stickerSuggestionsEnabled: settings.stickerSuggestionsEnabled !== false,
-            chatScreenEffectsEnabled: settings.chatScreenEffectsEnabled !== false,
-        };
-    }, [chatAppSettingsRevision]);
+    const { chatScreenEffectsEnabled } = usePerformanceSettings();
+    const globalChatCSS = useMemo(() => loadChatAppSettings().globalChatCustomCSS || "", [chatAppSettingsRevision]);
     const [bgImageResolved, setBgImageResolved] = useState<string | null>(null);
     const [bgLoading, setBgLoading] = useState(!!effectiveBackgroundImage);
 
@@ -1619,8 +1627,14 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
     }, [selectStoredMessageWindow]);
 
     const syncMessagesFromStorage = useCallback(() => {
-        applyStoredMessageWindow(loadChatMessages(session.id));
-    }, [applyStoredMessageWindow, session.id]);
+        // Read the visible tail plus a sentinel. A large import may move the
+        // anchor outside this page; only then fall back to the complete history.
+        const limit = Math.max(INITIAL_LOAD, visibleMessagesRef.current.length) + LOAD_MORE_COUNT + 1;
+        const page = loadChatMessages(session.id, inspection ? undefined : limit);
+        const first = visibleMessagesRef.current.find(msg => !isTransientMessage(msg));
+        const needsAnchor = !inspection && page.length === limit && first && page.findIndex(msg => msg.id === first.id) <= 0;
+        applyStoredMessageWindow(needsAnchor ? loadChatMessages(session.id) : page);
+    }, [applyStoredMessageWindow, session.id, !!inspection]);
 
     const closeContextMenu = () => {
         setActiveMessageId(null);
@@ -2006,23 +2020,17 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
         setEditingOfflineContent("");
         setOfflineTurns(loadChatOfflineTurns(session.id));
 
-        // Prewarm sticker cache for all relevant characters, then load messages
+        // Show history immediately. Only mounted sticker bubbles need their images.
         const allMsgs = loadChatMessages(session.id, inspection ? undefined : INITIAL_LOAD + 1);
         const inspectionMessages = inspection ? allMsgs.filter(message => ["user", "assistant"].includes(message.role) && !message.isRetracted && !["tool_call", "tool_result", "memory_write_request"].includes(message.mediaType ?? "")).slice(-20) : allMsgs;
         const msgs = inspection ? inspectionMessages : allMsgs.length > INITIAL_LOAD ? allMsgs.slice(-INITIAL_LOAD) : allMsgs;
         const nextHasMore = !inspection && allMsgs.length > INITIAL_LOAD;
         hasMoreRef.current = nextHasMore;
         setHasMore(nextHasMore);
-        const charIds = session.isGroup && session.participantIds
-            ? session.participantIds
-            : [session.contactId];
-        Promise.all(charIds.map(id => prewarmStickerCache(id))).then(() => {
-            setStickerReady(true);
-            needsInitialScrollRef.current = true;
-            prevMsgCountRef.current = 0;
-            visibleMessagesRef.current = msgs;
-            setMessages(msgs);
-        });
+        needsInitialScrollRef.current = true;
+        prevMsgCountRef.current = 0;
+        visibleMessagesRef.current = msgs;
+        setMessages(msgs);
 
         // If a background generation is still in progress, show loading indicator.
         // Old or expired locks are cleared so the room cannot stay frozen forever.
@@ -2213,8 +2221,8 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
             setFirstRenderedId(start ? messages[start].id : null);
             return;
         }
-        const allMsgs = loadChatMessages(session.id);
         const currentCount = messages.length;
+        const allMsgs = loadChatMessages(session.id, currentCount + LOAD_MORE_COUNT + 1);
         const nextCount = Math.min(currentCount + LOAD_MORE_COUNT, allMsgs.length);
         if (nextCount <= currentCount) {
             hasMoreRef.current = false;
@@ -2367,11 +2375,11 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
     // 卸载时清理挂起的流式预览 rAF 帧，防止切会话后回调残留触发 setState
     useEffect(() => {
         return () => {
-            if (streamParseFrameRef.current) cancelAnimationFrame(streamParseFrameRef.current);
-            if (offlineStreamFrameRef.current) cancelAnimationFrame(offlineStreamFrameRef.current);
+            streamParseCancelRef.current?.();
+            offlineStreamCancelRef.current?.();
             if (streamFollowRef.current) cancelAnimationFrame(streamFollowRef.current);
-            streamParseFrameRef.current = 0;
-            offlineStreamFrameRef.current = 0;
+            streamParseCancelRef.current = null;
+            offlineStreamCancelRef.current = null;
             streamFollowRef.current = 0;
         };
     }, []);
@@ -3001,8 +3009,8 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
     };
 
     const resetOnlinePreview = () => {
-        if (streamParseFrameRef.current) window.cancelAnimationFrame(streamParseFrameRef.current);
-        streamParseFrameRef.current = 0;
+        streamParseCancelRef.current?.();
+        streamParseCancelRef.current = null;
         streamAccumRef.current = "";
         setStreamPreview(null);
     };
@@ -3035,8 +3043,8 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
     };
 
     const resetOfflineGeneration = () => {
-        if (offlineStreamFrameRef.current) window.cancelAnimationFrame(offlineStreamFrameRef.current);
-        offlineStreamFrameRef.current = 0;
+        offlineStreamCancelRef.current?.();
+        offlineStreamCancelRef.current = null;
         offlineStreamAccumRef.current = "";
         setOfflineStreamPreview(null);
         setPendingOfflineUserText("");
@@ -3700,9 +3708,9 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
                             if (!isCurrentGeneration()) return;
                             streamAccumRef.current += delta;
                             // 群聊全文解析较重：合并到 rAF 下一帧执行，避免一帧多段增量重复解析
-                            if (streamParseFrameRef.current) return;
-                            streamParseFrameRef.current = window.requestAnimationFrame(() => {
-                                streamParseFrameRef.current = 0;
+                            if (streamParseCancelRef.current) return;
+                            streamParseCancelRef.current = scheduleStreamPreview(() => {
+                                streamParseCancelRef.current = null;
                                 if (!isCurrentGeneration()) return;
                                 const nameToId = groupIdsByName;
                                 const rawParts = parseGroupChatResponse(streamAccumRef.current, nameToId);
@@ -3717,9 +3725,9 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
                             });
                         },
                         onTextPart: () => {
-                            if (streamParseFrameRef.current) {
-                                cancelAnimationFrame(streamParseFrameRef.current);
-                                streamParseFrameRef.current = 0;
+                            if (streamParseCancelRef.current) {
+                                streamParseCancelRef.current();
+                                streamParseCancelRef.current = null;
                             }
                             streamAccumRef.current = "";
                             setStreamPreview(null);
@@ -3747,17 +3755,17 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
                             if (!isCurrentGeneration()) return;
                             streamAccumRef.current += delta;
                             // 预览更新合并到 rAF 下一帧：每帧最多一次全文净化+setState，避免高频增量卡顿
-                            if (streamParseFrameRef.current) return;
-                            streamParseFrameRef.current = window.requestAnimationFrame(() => {
-                                streamParseFrameRef.current = 0;
+                            if (streamParseCancelRef.current) return;
+                            streamParseCancelRef.current = scheduleStreamPreview(() => {
+                                streamParseCancelRef.current = null;
                                 if (!isCurrentGeneration()) return;
                                 setStreamPreview({ texts: splitStreamPreviewSegments(cleanStreamText(stripForcedStoryPreview(streamAccumRef.current), { stripXmlTags: streamPreviewTagConfig.online, stripLiterals: streamPreviewTagConfig.stripTexts })) });
                             });
                         },
                         onTextPart: () => {
-                            if (streamParseFrameRef.current) {
-                                cancelAnimationFrame(streamParseFrameRef.current);
-                                streamParseFrameRef.current = 0;
+                            if (streamParseCancelRef.current) {
+                                streamParseCancelRef.current();
+                                streamParseCancelRef.current = null;
                             }
                             streamAccumRef.current = "";
                             setStreamPreview(null);
@@ -4060,9 +4068,9 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
                         if (!isCurrentGeneration()) return;
                         streamAccumRef.current += delta;
                         // 群聊全文解析较重：合并到 rAF 下一帧执行，避免一帧多段增量重复解析
-                        if (streamParseFrameRef.current) return;
-                        streamParseFrameRef.current = window.requestAnimationFrame(() => {
-                            streamParseFrameRef.current = 0;
+                        if (streamParseCancelRef.current) return;
+                        streamParseCancelRef.current = scheduleStreamPreview(() => {
+                            streamParseCancelRef.current = null;
                             if (!isCurrentGeneration()) return;
                             const nameToId = groupIdsByName;
                             const rawParts = parseGroupChatResponse(streamAccumRef.current, nameToId);
@@ -4079,9 +4087,9 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
                     onTextPart: async (text, senderInfo, options) => {
                         if (!isCurrentGeneration()) return;
                         // 本轮群聊内容经 onTextPart 落库后重置，供下一轮（工具轮）重新预览
-                        if (streamParseFrameRef.current) {
-                            cancelAnimationFrame(streamParseFrameRef.current);
-                            streamParseFrameRef.current = 0;
+                        if (streamParseCancelRef.current) {
+                            streamParseCancelRef.current();
+                            streamParseCancelRef.current = null;
                         }
                         streamAccumRef.current = "";
                         setStreamPreview(null);
@@ -4236,9 +4244,9 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
                         if (!isCurrentGeneration()) return;
                         streamAccumRef.current += delta;
                         // 预览更新合并到 rAF 下一帧：每帧最多一次全文净化+setState，避免高频增量卡顿
-                        if (streamParseFrameRef.current) return;
-                        streamParseFrameRef.current = window.requestAnimationFrame(() => {
-                            streamParseFrameRef.current = 0;
+                        if (streamParseCancelRef.current) return;
+                        streamParseCancelRef.current = scheduleStreamPreview(() => {
+                            streamParseCancelRef.current = null;
                             if (!isCurrentGeneration()) return;
                             setStreamPreview({ texts: splitStreamPreviewSegments(cleanStreamText(stripForcedStoryPreview(streamAccumRef.current), { stripXmlTags: streamPreviewTagConfig.online, stripLiterals: streamPreviewTagConfig.stripTexts })) });
                         });
@@ -4247,9 +4255,9 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
                         if (!isCurrentGeneration()) return;
                         // 本轮流式已结束且内容经 splitAndSaveAIMessages 落库：清掉预览、重置累积，
                         // 供下一轮（工具轮）重新累积预览
-                        if (streamParseFrameRef.current) {
-                            cancelAnimationFrame(streamParseFrameRef.current);
-                            streamParseFrameRef.current = 0;
+                        if (streamParseCancelRef.current) {
+                            streamParseCancelRef.current();
+                            streamParseCancelRef.current = null;
                         }
                         streamAccumRef.current = "";
                         setStreamPreview(null);
@@ -4811,9 +4819,9 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
                     if (!isCurrentOfflineRun()) return;
                     offlineStreamAccumRef.current += delta;
                     // 线下预览解析合并到 rAF 下一帧：每帧最多一次全文解析+setState
-                    if (offlineStreamFrameRef.current) return;
-                    offlineStreamFrameRef.current = window.requestAnimationFrame(() => {
-                        offlineStreamFrameRef.current = 0;
+                    if (offlineStreamCancelRef.current) return;
+                    offlineStreamCancelRef.current = scheduleStreamPreview(() => {
+                        offlineStreamCancelRef.current = null;
                         if (!isCurrentOfflineRun()) return;
                         // 与引擎顺序一致：先按预设 strip_texts 清洗原文，再解析（避免剔除文本影响 XML 结构时预览与最终结果不一致）
                         const previewRaw = stripLiteralTexts(offlineStreamAccumRef.current, streamPreviewTagConfig.stripTexts);
@@ -7023,7 +7031,6 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
 	                theaterMode={theaterMode}
 	                enterToSendEnabled={enterToSendEnabled}
 	                storyEntryEnabled={storyEntryEnabled}
-                stickerSuggestionsEnabled={stickerSuggestionsEnabled}
 	                quotingMessage={quotingMessage}
                 showEmojiPanel={showEmojiPanel}
                 showStickerPanel={showStickerPanel}
@@ -7600,66 +7607,12 @@ export function ChatRoom({ roomVisible = true, session, onBack, onDeleted, onUse
             )}
 
 
-
-            {showMusicPanel && (
-                <ChatMusicPanel
-                    sessionId={session.id}
-                    characterId={session.contactId}
-                    name={session.isGroup ? (session as any).groupName || "群聊" : character?.name || "对方"}
-                    avatar={session.isGroup ? (session as any).groupAvatar : (resolveChatCharacterAvatar(character) || character?.avatar || undefined)}
-                    busy={isGenerating}
-                    onClose={() => setShowMusicPanel(false)}
-                    onInvite={(customTrack) => {
-                        const snapshot = getMusicControlBridge()?.getState();
-                        const track = customTrack || snapshot?.currentTrack;
-                        if (!track?.title) {
-                            showChatToast("请先选择一首歌播放，再发起一起听");
-                            return;
-                        }
-                        try {
-                            const invitation = session.isGroup
-                                ? inviteGroupListeningRoom(session.id)
-                                : startDirectListeningRoom(session.id, session.contactId, {
-                                    title: track.title,
-                                    artist: track.artist,
-                                    coverUrl: track.coverUrl,
-                                });
-                            pushChatMessage({
-                                sessionId: session.id,
-                                role: "user",
-                                content: `邀请你一起听《${track.title}》。`,
-                                mediaType: "listening_invite",
-                                mediaData: {
-                                    listeningInvite: {
-                                        roomId: invitation.id,
-                                        initiator: "user",
-                                        response: "accepted",
-                                        title: track.title,
-                                        artist: track.artist,
-                                        coverUrl: track.coverUrl,
-                                    }
-                                }
-                            });
-                            pushChatMessage({
-                                sessionId: session.id,
-                                role: "system",
-                                content: `你和${session.isGroup ? (session as any).groupName || "大家" : character?.name || "对方"}开始了一起听。`
-                            });
-                            setMessages(loadChatMessages(session.id));
-                            setShowMusicPanel(false);
-                            showChatToast("已开启一起听，播放中");
-                        } catch (error) {
-                            leaveListeningRoom(session.id);
-                            throw error;
-                        }
-                    }}
-                    onLeave={() => {
-                        leaveListeningRoom(session.id);
-                        pushChatMessage({ sessionId: session.id, role: "system", content: session.isGroup ? "用户退出了一起听或取消了邀请。" : "用户结束了一起听或取消了邀请。" });
-                        setMessages(loadChatMessages(session.id));
-                    }}
-                    onRetry={() => { if (!isGeneratingRef.current) void triggerAIResponse(); }}
-                />
+            {musicInstalled && !inspection && !offlineMode && <ListeningStatus sessionId={session.id} name={session.isGroup ? session.groupName || "群聊" : character?.name || "对方"} avatar={effectiveCharacterAvatar || undefined} onOpen={() => setShowMusicPanel(true)} />}
+            {musicInstalled && showMusicPanel && !inspection && wrapperRef.current?.parentElement && createPortal(
+                <ChatMusicPanel sessionId={session.id} characterId={session.contactId}
+                    name={session.isGroup ? session.groupName || "群聊" : character?.name || "对方"}
+                    avatar={effectiveCharacterAvatar || undefined} onClose={() => setShowMusicPanel(false)} />,
+                wrapperRef.current.parentElement,
             )}
 
         </div >

@@ -3,7 +3,7 @@ import { useRef, useState } from "react";
 import { ScanLine, Download, Upload } from "lucide-react";
 import { createImageBackup, importImageBackup, scanImageBackup, IMAGE_BACKUP_MODULES, type ImageBackupSelection, type ImageScan } from "@/lib/image-backup";
 import { formatBytes } from "@/lib/data-management/backup";
-import { downloadFile } from "@/lib/download-utils";
+import { downloadFile, isIOSBrowser } from "@/lib/download-utils";
 import "@/styles/image-backup.css";
 
 export function ImageBackupPanel({ selection, onChange, attached, onAttach, disabled, onBusy }: {
@@ -51,7 +51,8 @@ export function ImageBackupPanel({ selection, onChange, attached, onAttach, disa
       <label className="image-backup-attach"><input type="checkbox" disabled={blocked} checked={attached} onChange={event=>onAttach(event.target.checked)}/>随常规备份一起导出图片</label>
       <p className="menu-desc">勾选后，下方“导出备份”会加入这里选择的图片，文件会增大。</p>
       {status&&<p role="status">{status}</p>}{error&&<p className="image-backup-error" role="alert">{error}</p>}
-      {ready&&<button type="button" className="ui-btn ui-btn-primary" disabled={blocked} onClick={()=>void downloadFile(ready.blob,ready.name).catch(cause=>setError(cause instanceof Error?cause.message:"保存失败，请重试。"))}>保存图片备份文件（{formatBytes(ready.blob.size)}）</button>}
+      {ready&&<button type="button" className="ui-btn ui-btn-primary" disabled={blocked} onClick={()=>void downloadFile(ready.blob,ready.name,{nativeShareOnly:isIOSBrowser()}).catch(cause=>setError(cause instanceof Error?cause.message:"保存失败，请重试。"))}>保存图片备份文件（{formatBytes(ready.blob.size)}）</button>}
+      {ready && isIOSBrowser() && <button type="button" className="ui-btn ui-btn-outline" disabled={blocked} onClick={() => void downloadFile(ready.blob,ready.name, {disableNativeShare:true}).catch(e => setError(String(e)))}>备用下载</button>}
     </div>
   </div>;
 }

@@ -24,7 +24,7 @@ async function main() {
     assert.match(roomCode, /<ChatUnreadPill[^>]+onBack=\{handleChatBack\}/);
     assert.match(roomCode, /data-reverse-target="back" onClick=\{handleChatBack\}/);
     const context = {
-        window, CustomEvent, ...story, ...chatScope, findChatSessionById: chat.findChatSessionById,
+        window, CustomEvent, ...load("lib/optional-apps.ts"), ...story, ...chatScope, findChatSessionById: chat.findChatSessionById,
         customAppIdFromIconId: () => null,
         setCustomAppLaunchContext() {}, setAppMarketLaunchContext() {}, setStoryEntryMigrationOpen() {}, setOfflineTurns() {},
         loadChatOfflineTurns: () => [],
